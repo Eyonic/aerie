@@ -74,7 +74,7 @@ export default function Join() {
   return <div className="min-h-full grid place-items-center bg-ink-950 p-5">
     <form onSubmit={submit} className="card w-full max-w-lg p-6 sm:p-8">
       <div className="flex items-center gap-3">
-        <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-2xl border border-white/10 bg-ink-900"><img src="/logo.svg?v=2" alt="Aerie" className="h-full w-full object-contain" /></div>
+        <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-2xl border border-white/10 bg-ink-900"><img src="/logo.png?v=3" alt="Aerie" className="h-full w-full object-contain" /></div>
         <div><p className="text-xs font-semibold uppercase tracking-wider text-brand-300">Private household invitation</p><h1 className="text-2xl font-bold text-white">Create your Aerie account</h1></div>
       </div>
       <p className="mt-4 text-sm muted">Choose your own username and password. This link expires {new Date(invite.expiresAt).toLocaleString()} and can be used only once.</p>
