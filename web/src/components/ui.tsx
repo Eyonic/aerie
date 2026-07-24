@@ -63,8 +63,17 @@ function visibleFocusableElements(container: HTMLElement) {
     .filter(element => !element.hidden && element.getAttribute('aria-hidden') !== 'true' && element.getClientRects().length > 0);
 }
 
-export function Modal({ open, onClose, title, children, footer, size = 'md', dismissible = true, ariaLabel = 'Dialog' }:
-  { open: boolean; onClose: () => void; title?: string; children: React.ReactNode; footer?: React.ReactNode; size?: 'sm' | 'md' | 'lg' | 'xl'; dismissible?: boolean; ariaLabel?: string }) {
+export type ModalMotion = 'scale' | 'fade';
+
+export function modalAnimationClasses(motion: ModalMotion) {
+  return {
+    overlay: motion === 'scale' ? 'animate-fade-in' : 'animate-opacity-in',
+    surface: motion === 'scale' ? 'animate-scale-in' : '',
+  } as const;
+}
+
+export function Modal({ open, onClose, title, children, footer, size = 'md', dismissible = true, ariaLabel = 'Dialog', motion = 'scale' }:
+  { open: boolean; onClose: () => void; title?: string; children: React.ReactNode; footer?: React.ReactNode; size?: 'sm' | 'md' | 'lg' | 'xl'; dismissible?: boolean; ariaLabel?: string; motion?: ModalMotion }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const dismissibleRef = useRef(dismissible);
@@ -134,21 +143,22 @@ export function Modal({ open, onClose, title, children, footer, size = 'md', dis
   }, [open]);
   if (!open) return null;
   const w = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' }[size];
+  const animation = modalAnimationClasses(motion);
   // Portal to <body> so the modal is positioned relative to the viewport, not a
   // page ancestor with a CSS transform (animate-fade-in) — that was shifting/clipping
   // modals off-center. max-h + inner scroll keeps tall modals inside the screen.
   return createPortal(
-    <div className="fixed inset-0 z-[200] grid place-items-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in" onClick={dismissible ? onClose : undefined}>
+    <div className={cx('fixed inset-0 z-[200] grid place-items-center p-4 bg-black/60 backdrop-blur-sm', animation.overlay)} onClick={dismissible ? onClose : undefined}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={title ? titleId : undefined}
         aria-label={title ? undefined : ariaLabel} tabIndex={-1}
-        className={cx('glass-strong rounded-2xl shadow-float w-full max-h-[92vh] flex flex-col animate-scale-in', w)} onClick={e => e.stopPropagation()}>
+        className={cx('glass-strong rounded-2xl shadow-float w-full max-h-[92vh] flex flex-col', w, animation.surface)} onClick={e => e.stopPropagation()}>
         {title && (
           <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.06] shrink-0">
             <h2 id={titleId} className="font-semibold text-white">{title}</h2>
             {dismissible && <button type="button" className="icon-btn" onClick={onClose} aria-label="Close dialog"><Icon.Close size={18} /></button>}
           </div>
         )}
-        <div className="p-5 overflow-y-auto">{children}</div>
+        <div className="min-h-0 p-5 overflow-y-auto [scrollbar-gutter:stable]">{children}</div>
         {footer && <div className="flex justify-end gap-2 px-5 py-4 border-t border-white/[0.06] shrink-0">{footer}</div>}
       </div>
     </div>,

@@ -164,8 +164,8 @@ function SeriesDetail({ series, onClose, onPlay, watched, onToggleWatched, isWat
     : (nextEp && typeof nextEp.progressPct === 'number' && nextEp.progressPct > 0 && nextEp.progressPct < 99 ? 'Resume' : 'Play');
 
   return (
-    <Modal open onClose={onClose} size="xl">
-      <div className="-m-5 sm:-m-6 w-[calc(100vw-2rem)] sm:w-auto max-h-[90vh] sm:max-h-[85vh] overflow-y-auto overflow-x-hidden">
+    <Modal open onClose={onClose} size="xl" motion="fade">
+      <div className="-m-5 w-[calc(100vw-2rem)] sm:w-auto overflow-x-hidden">
         {/* Cinematic header */}
         <div className="relative h-56 sm:h-72 overflow-hidden">
           {backdrop ? (

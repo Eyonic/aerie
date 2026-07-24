@@ -433,9 +433,9 @@ export default function Movies() {
       </div>
 
       {/* ---- Detail modal ---- */}
-      <Modal open={!!selected} onClose={() => setSelected(null)} size="xl">
+      <Modal open={!!selected} onClose={() => setSelected(null)} size="xl" motion="fade">
         {selected && (
-          <div className="-m-5 sm:-m-6 w-[calc(100vw-2rem)] sm:w-auto max-h-[90vh] sm:max-h-[85vh] overflow-y-auto overflow-x-hidden">
+          <div className="-m-5 w-[calc(100vw-2rem)] sm:w-auto overflow-x-hidden">
             <div className="relative h-52 sm:h-72 overflow-hidden rounded-t-2xl">
               {(selected.backdropUrl || selected.posterUrl)
                 ? <img src={selected.backdropUrl || selected.posterUrl} srcSet={imageSrcSet(selected.backdropUrl || selected.posterUrl, [640, 960, 1280])} sizes="(max-width: 640px) 100vw, 896px" decoding="async" className="w-full h-full object-cover" />
@@ -448,9 +448,9 @@ export default function Movies() {
               ><Icon.Close size={18} /></button>
             </div>
             <div className="px-5 sm:px-8 pb-7 -mt-20 sm:-mt-24 relative flex flex-col sm:flex-row gap-5 sm:gap-6">
-              <div className="w-28 sm:w-44 shrink-0 rounded-xl overflow-hidden shadow-float bg-ink-800 aspect-[2/3]">
+              <div className="w-28 sm:w-44 shrink-0 self-start rounded-xl overflow-hidden shadow-float bg-ink-800 aspect-[2/3]">
                 {(selected.posterUrl || selected.thumbUrl)
-                  ? <img src={selected.posterUrl || selected.thumbUrl} srcSet={imageSrcSet(selected.posterUrl || selected.thumbUrl, [240, 480])} sizes="(max-width: 640px) 112px, 176px" decoding="async" className="w-full h-full object-cover" />
+                  ? <img src={selected.posterUrl || selected.thumbUrl} srcSet={imageSrcSet(selected.posterUrl || selected.thumbUrl, [240, 480])} sizes="(max-width: 640px) 112px, 176px" decoding="async" className="block w-full h-full object-cover" />
                   : <div className="w-full h-full grid place-items-center text-slate-600"><Icon.Movie size={32} /></div>}
               </div>
               <div className="flex-1 min-w-0 sm:pt-24">
