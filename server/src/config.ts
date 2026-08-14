@@ -58,6 +58,9 @@ export const config = {
   get versionsDir() { return path.join(this.dataDir, 'versions'); },
   get generatedDir() { return path.join(this.dataDir, 'generated'); },
   get subtitlesDir() { return path.join(this.dataDir, 'subtitles'); },
+  get stereoDir() { return path.join(this.dataDir, 'stereo'); },
+  get stereoEnabled() { return env.AERIE_STEREO_ENABLED === '1'; },
+  get stereoPython() { return env.AERIE_STEREO_PYTHON || '/opt/iw3-venv/bin/python'; },
   get thumbsDir() { return path.join(this.dataDir, 'thumbs'); },
   get downloadsDir() { return env.DOWNLOADS_DIR || path.join(this.dataDir, 'downloads'); },
 

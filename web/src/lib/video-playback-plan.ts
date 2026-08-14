@@ -13,6 +13,7 @@ export type PlaybackVariant = {
 
 export type VideoPlaybackPlan = {
   streamUrl: string;
+  playSessionId: string | null;
   hls: boolean;
   mime: string;
   delivery: VideoDelivery;
@@ -58,6 +59,10 @@ function safeStreamUrl(value: unknown): string | null {
   } catch { return null; }
 }
 
+function safePlaySessionId(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value) ? value : null;
+}
+
 function dimensions(value: unknown) {
   const raw = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   return {
@@ -76,6 +81,8 @@ export function parseVideoPlaybackPlan(value: unknown): VideoPlaybackPlan | null
   const quality = QUALITY_SET.has(raw.quality) ? raw.quality as PlaybackQuality : null;
   const delivery = DELIVERY_SET.has(raw.delivery) ? raw.delivery as VideoDelivery : null;
   if (!streamUrl || !quality || !delivery || typeof raw.hls !== 'boolean' || typeof raw.adaptive !== 'boolean') return null;
+  const playSessionId = raw.hls ? safePlaySessionId(raw.playSessionId) : null;
+  if (raw.hls && !playSessionId) return null;
   const sourceRaw = raw.source && typeof raw.source === 'object' && !Array.isArray(raw.source) ? raw.source : {};
   const output = dimensions(raw.output);
   const sourceDimensions = dimensions(sourceRaw);
@@ -98,7 +105,7 @@ export function parseVideoPlaybackPlan(value: unknown): VideoPlaybackPlan | null
   });
   const audioRaw = raw.audio && typeof raw.audio === 'object' && !Array.isArray(raw.audio) ? raw.audio : {};
   return {
-    streamUrl, hls: raw.hls, mime: boundedText(raw.mime, 120) || (raw.hls ? 'application/vnd.apple.mpegurl' : 'video/mp4'),
+    streamUrl, playSessionId, hls: raw.hls, mime: boundedText(raw.mime, 120) || (raw.hls ? 'application/vnd.apple.mpegurl' : 'video/mp4'),
     delivery, adaptive: raw.adaptive, quality,
     source: {
       id: sourceId, name: boundedText(sourceRaw.name, 160), container: boundedText(sourceRaw.container, 40) || 'unknown',

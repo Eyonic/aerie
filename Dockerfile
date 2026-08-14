@@ -33,12 +33,36 @@ RUN npm run check \
 # ---- Stage 3: minimal non-root runtime -------------------------------------
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
-    PORT=8200
+    PORT=8200 \
+    PYTHONPATH=/opt/nunif \
+    NUNIF_HOME=/data/iw3-cache \
+    IW3_DEBUG=1
+ARG NUNIF_COMMIT=d23721f1b5f0a4c92c3ee1be013180bf298730c5
+ARG VDA_IW3_COMMIT=1758a70d841cef480bf1532e5707f0dab2e1401b
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg tini \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg tini git python3 python3-venv libgl1 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data /files /downloads /media \
     && chown node:node /data /files /downloads
+
+# Pinned, MIT-licensed iw3 supplies the production stereo warp. Its VDA-small
+# checkpoint is the permissively licensed tier; base/large non-commercial
+# checkpoints are deliberately neither downloaded nor selected by Aerie.
+RUN python3 -m venv /opt/iw3-venv \
+    && git init /opt/nunif \
+    && git -C /opt/nunif remote add origin https://github.com/nagadomi/nunif.git \
+    && git -C /opt/nunif fetch --depth 1 origin "$NUNIF_COMMIT" \
+    && git -C /opt/nunif checkout --detach FETCH_HEAD \
+    && git init /opt/Video-Depth-Anything_iw3 \
+    && git -C /opt/Video-Depth-Anything_iw3 remote add origin https://github.com/nagadomi/Video-Depth-Anything_iw3.git \
+    && git -C /opt/Video-Depth-Anything_iw3 fetch --depth 1 origin "$VDA_IW3_COMMIT" \
+    && git -C /opt/Video-Depth-Anything_iw3 checkout --detach FETCH_HEAD \
+    && /opt/iw3-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/iw3-venv/bin/pip install --no-cache-dir -r /opt/nunif/requirements-torch.txt \
+    && /opt/iw3-venv/bin/pip install --no-cache-dir 'numpy<2' pillow opencv-python-headless -r /opt/nunif/requirements.txt \
+    && /opt/iw3-venv/bin/pip check \
+    && test "$(git -C /opt/nunif rev-parse HEAD)" = "$NUNIF_COMMIT" \
+    && test "$(git -C /opt/Video-Depth-Anything_iw3 rev-parse HEAD)" = "$VDA_IW3_COMMIT"
 
 WORKDIR /app/server
 COPY --from=server-build --chown=node:node /app/server/package.json /app/server/package-lock.json ./

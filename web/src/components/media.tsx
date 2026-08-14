@@ -8,7 +8,7 @@ import { api } from '../lib/api';
 import type { MediaItem, TranslationCapabilities, TranslationPreferences } from '../lib/model';
 import { toast, useAuth, usePlayer } from '../lib/store';
 import { Spinner } from './ui';
-import { VideoUpscaler, upscaleSupported } from '../lib/upscaler';
+import { VideoUpscaler, upscaleSupported, type UpscaleTarget } from '../lib/upscaler';
 import { publicUrlSync } from '../lib/serverinfo';
 import { imageSrcSet } from '../lib/images';
 import { downloads } from '../lib/downloads';
@@ -54,8 +54,9 @@ import {
   type VideoPlaybackPlan,
 } from '../lib/video-playback-plan';
 
-// 2K GPU upscaling is desktop-only (Windows/Linux): phone GPUs and Android's
-// WebView can't sustain per-frame FSR at 1440p, and macOS stays on AirPlay.
+// 2K/4K GPU upscaling is desktop-only (Windows/Linux): phone GPUs and
+// Android's WebView cannot sustain the per-frame FSR workload, while macOS
+// keeps its native AirPlay-oriented path.
 const UPSCALE_PLATFORM = typeof navigator !== 'undefined'
   && /Windows NT|Linux/.test(navigator.userAgent)
   && !/Android|Mobile/.test(navigator.userAgent);
@@ -107,6 +108,13 @@ function browserPlaybackQuery(video: HTMLVideoElement, nativeHls: boolean, audio
   const pixelRatio = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
   const maxWidth = Math.max(320, Math.min(7680, Math.round((window.screen?.width || window.innerWidth || 1920) * pixelRatio)));
   const maxHeight = Math.max(240, Math.min(4320, Math.round((window.screen?.height || window.innerHeight || 1080) * pixelRatio)));
+  const measuredDownlink = Number((navigator as any).connection?.downlink);
+  // Auto is a single reliable Jellyfin rendition. Give it a bounded network
+  // target instead of creating several simultaneous GPU transcodes and letting
+  // the browser race them. Explicit quality choices remove this ceiling below.
+  const maxBitrate = Number.isFinite(measuredDownlink) && measuredDownlink > 0
+    ? Math.max(1_000_000, Math.min(80_000_000, Math.round(measuredDownlink * 800_000)))
+    : 20_000_000;
   return {
     containers: (containers.length ? containers : ['mp4', 'm4v', 'mov']).join(','),
     videoCodecs: (videoCodecs.length ? videoCodecs : ['h264']).join(','),
@@ -114,6 +122,7 @@ function browserPlaybackQuery(video: HTMLVideoElement, nativeHls: boolean, audio
     audioChannels,
     maxWidth,
     maxHeight,
+    maxBitrate,
     direct: 1,
     native: nativeHls ? 1 : 0,
   };
@@ -190,12 +199,24 @@ const ExpandIcon = () => <Svg><path d="M8 3H5a2 2 0 0 0-2 2v3" /><path d="M16 3h
 const ShrinkIcon = () => <Svg><path d="M3 8h3a2 2 0 0 0 2-2V3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path d="M21 16h-3a2 2 0 0 0-2 2v3" /><path d="M3 16h3a2 2 0 0 1 2 2v3" /></Svg>;
 const CcIcon = () => <Svg><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="M10 10.5a2.2 2.2 0 1 0 0 3" /><path d="M17 10.5a2.2 2.2 0 1 0 0 3" /></Svg>;
 const TwoKIcon = () => <Svg><rect x="2.5" y="5" width="19" height="14" rx="2.5" /><text x="12" y="15.5" textAnchor="middle" fontSize="8" fontWeight="700" fill="currentColor" stroke="none">2K</text></Svg>;
+const FourKIcon = () => <Svg><rect x="2.5" y="5" width="19" height="14" rx="2.5" /><text x="12" y="15.5" textAnchor="middle" fontSize="8" fontWeight="700" fill="currentColor" stroke="none">4K</text></Svg>;
+const StereoIcon = () => <Svg><path d="M3.5 9.5 5 7h14l1.5 2.5" /><path d="M4 10h6l1 2h2l1-2h6" /><circle cx="7.5" cy="13.5" r="3.5" /><circle cx="16.5" cy="13.5" r="3.5" /><path d="M7.5 10v7" className="text-red-400" /><path d="M16.5 10v7" className="text-cyan-300" /></Svg>;
 const MutedIcon = () => <Svg size={20}><path d="M11 5 6 9H3v6h3l5 4z" /><path d="m16 9 5 6" /><path d="m21 9-5 6" /></Svg>;
 const AudioTrackIcon = () => <Svg><path d="M3 10v4" /><path d="M7.5 6v12" /><path d="M12 3v18" /><path d="M16.5 6v12" /><path d="M21 10v4" /></Svg>;
 
 // Dropdown used by the CC / audio-track pickers in the player top bar. Anchored
 // under the top control cluster; a full-screen scrim closes it on outside tap.
 type SubSel = number | string | null;
+type StereoRendition = {
+  id: string;
+  itemId: string;
+  kind: 'preview' | 'full';
+  profile: string;
+  startSec: number;
+  durationSec: number;
+  sizeBytes: number;
+  createdAt: string;
+};
 
 function handlePopupListKeyDown(event: React.KeyboardEvent<HTMLElement>, onClose: () => void) {
   if (event.key === 'Escape') {
@@ -615,6 +636,16 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const mediaTimelineItemIdRef = useRef<string | null>(null);
   const trackLoadToken = useRef(0);
   const playbackPlanRef = useRef<{ itemId: string; plan: VideoPlaybackPlan } | null>(null);
+  const stoppedPlaybackSessionsRef = useRef(new Set<string>());
+  const stopPlaybackPlan = (record: typeof playbackPlanRef.current) => {
+    const playSessionId = record?.plan.hls ? record.plan.playSessionId : null;
+    if (!record || !playSessionId || stoppedPlaybackSessionsRef.current.has(playSessionId)) return;
+    stoppedPlaybackSessionsRef.current.add(playSessionId);
+    api.media.stopPlayback(record.itemId, playSessionId).catch(() => {
+      // A later cleanup path may retry if the first request lost the network.
+      stoppedPlaybackSessionsRef.current.delete(playSessionId);
+    });
+  };
   const recoveryRef = useRef({ network: 0, media: 0 });
   const [loading, setLoading] = useState(true);
   const [buffering, setBuffering] = useState(false);
@@ -677,11 +708,18 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const [audioIdx, setAudioIdx] = useState<number | null>(null);
   const [subIdx, setSubIdx] = useState<SubSel>(null); // null = Off
   const [subJob, setSubJob] = useState<{ id: string; action: string; status: string; progress: number } | null>(null);
+  const [stereoAvailable, setStereoAvailable] = useState(false);
+  const [stereoRenditions, setStereoRenditions] = useState<StereoRendition[]>([]);
+  const [stereoActiveId, setStereoActiveId] = useState<string | null>(null);
+  const stereoActiveRef = useRef<string | null>(null);
+  stereoActiveRef.current = stereoActiveId;
+  const [stereoJob, setStereoJob] = useState<{ id: string; kind: 'preview' | 'full'; status: string; progress: number } | null>(null);
   const [translationPrefs, setTranslationPrefs] = useState<TranslationPreferences | null>(null);
   const [translationCaps, setTranslationCaps] = useState<TranslationCapabilities | null>(null);
   const [translationLoadState, setTranslationLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [translationAiAllowed, setTranslationAiAllowed] = useState<boolean | null>(null);
   const [ccOpen, setCcOpen] = useState(false);
+  const [stereoOpen, setStereoOpen] = useState(false);
   const [audioOpen, setAudioOpen] = useState(false);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [qualityOpen, setQualityOpen] = useState(false);
@@ -773,14 +811,19 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     onSelect: onEpisodeSelect,
   } : undefined);
 
-  // ---- 2K GPU upscaling (desktop Windows/Linux only) ----
+  // ---- 2K/4K GPU upscaling (desktop Windows/Linux only) ----
   // The <video> keeps decoding as usual but turns invisible; each frame is
-  // re-rendered through FSR (EASU+RCAS) shaders onto a 2560×1440 canvas by the
-  // viewer's own GPU. Aerie's controls and subtitle overlay work identically
-  // with the native video and the upscaled canvas.
+  // re-rendered through FSR (EASU+RCAS) shaders onto a 1440p or 2160p canvas
+  // by the viewer's own GPU. Aerie's controls and subtitle overlay work
+  // identically with the native video and the upscaled canvas.
   const upscaleOk = !audio && UPSCALE_PLATFORM && upscaleSupported();
-  const [upscale, setUpscale] = useState(() => {
-    try { return upscaleOk && localStorage.getItem('cb_upscale2k') === '1'; } catch { return false; }
+  const [upscale, setUpscale] = useState<UpscaleTarget | null>(() => {
+    try {
+      if (!upscaleOk) return null;
+      const saved = localStorage.getItem('cb_upscale');
+      if (saved === '2k' || saved === '4k') return saved;
+      return localStorage.getItem('cb_upscale2k') === '1' ? '2k' : null;
+    } catch { return null; }
   });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [upRes, setUpRes] = useState<{ sw: number; sh: number; dw: number; dh: number } | null>(null);
@@ -805,11 +848,15 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     return sec > 0 ? Math.round(sec * 1e7) : (item.runtimeTicks || 0);
   };
 
-  const toggleUpscale = () => {
-    const next = !upscale;
+  const toggleUpscale = (target: UpscaleTarget) => {
+    const next: UpscaleTarget | null = upscale === target ? null : target;
     setUpscale(next);
-    try { localStorage.setItem('cb_upscale2k', next ? '1' : '0'); } catch { /* */ }
-    if (next) toast('2K upscaling on', 'success', 'Your GPU now upscales this video to 1440p.');
+    try {
+      if (next) localStorage.setItem('cb_upscale', next);
+      else localStorage.removeItem('cb_upscale');
+      localStorage.removeItem('cb_upscale2k');
+    } catch { /* */ }
+    if (next) toast(`${next.toUpperCase()} upscaling on`, 'success', `Your GPU now upscales this video to ${next === '4k' ? '2160p' : '1440p'}.`);
   };
   const togglePlay = () => {
     const v = videoRef.current; if (!v) return;
@@ -892,13 +939,13 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     if (!v || !c) return;
     let u: VideoUpscaler;
     try {
-      u = new VideoUpscaler(v, c);
+      u = new VideoUpscaler(v, c, upscale);
     } catch (e: any) {
-      setUpscale(false);
+      setUpscale(null);
       toast('GPU upscaling unavailable', 'error', String(e?.message || 'WebGL2 init failed'));
       return;
     }
-    u.onError = m => { setUpscale(false); toast('GPU upscaling stopped', 'error', m); };
+    u.onError = m => { setUpscale(null); toast('GPU upscaling stopped', 'error', m); };
     u.onResize = (sw, sh, dw, dh) => setUpRes({ sw, sh, dw, dh });
     u.start();
     return () => { setUpRes(null); u.destroy(); };
@@ -1011,6 +1058,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   // avoid playing locally while an unreachable receiver may still be audible.
   const loadStream = async (audioStream?: number | null, startAt = 0, autoplay = true) => {
     const v = videoRef.current; if (!v) return;
+    const previousPlaybackPlan = playbackPlanRef.current;
+    stopPlaybackPlan(previousPlaybackPlan);
+    playbackPlanRef.current = null;
     startAt = Number.isFinite(startAt) && startAt >= 0 ? startAt : 0;
     streamIntentRef.current = { itemId: item.id, startAt, autoplay };
     mediaTimelineItemIdRef.current = null;
@@ -1021,11 +1071,16 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     setActivePlaybackVariant(null);
     setError(null); setLoading(true); setBuffering(false); setBufferedEnd(0); setEnded(false);
     const canNative = !!v.canPlayType('application/vnd.apple.mpegurl');
-    let src = api.media.streamUrl(item.id, audio);
-    let useHls = !audio;
-    let compatibilityStream = !audio && playbackPlanSupported === false;
+    const stereoId = !audio ? stereoActiveRef.current : null;
+    let src = stereoId ? api.stereo.fileUrl(stereoId) : api.media.streamUrl(item.id, audio);
+    let useHls = !audio && !stereoId;
+    let compatibilityStream = !audio && !stereoId && playbackPlanSupported === false;
     let selectedPlan: VideoPlaybackPlan | null = null;
-    if (!audio && playbackPlanSupported !== false) {
+    if (stereoId) {
+      setPlaybackPlan(null);
+      playbackPlanRef.current = null;
+      setPlannedAudioOutput(null);
+    } else if (!audio && playbackPlanSupported !== false) {
       try {
         const quality = videoPreferencesRef.current.quality;
         const requestedAudioOutput = videoPreferencesRef.current.audioOutput;
@@ -1036,12 +1091,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         // Auto uses the physical display as a sensible bandwidth ceiling. A
         // user-selected cap (including Original) is explicit and must not be
         // silently lowered to the current window/screen size.
-        if (quality !== 'auto') { delete capabilities.maxWidth; delete capabilities.maxHeight; }
+        if (quality !== 'auto') { delete capabilities.maxWidth; delete capabilities.maxHeight; delete capabilities.maxBitrate; }
         const rawPlan = await api.media.playbackPlan(item.id, {
           ...capabilities,
           quality,
           ...(audioStream != null ? { audioStream } : {}),
-          ...(playbackPlanRef.current?.itemId === item.id ? { source: playbackPlanRef.current.plan.source.id } : {}),
+          ...(previousPlaybackPlan?.itemId === item.id ? { source: previousPlaybackPlan.plan.source.id } : {}),
         });
         if (token !== loadToken.current) return;
         const plan = parseVideoPlaybackPlan(rawPlan);
@@ -1155,6 +1210,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         setError(data.type === Hls.ErrorTypes.NETWORK_ERROR
           ? 'The connection to the video was interrupted.'
           : 'The video decoder could not continue playback.');
+        if (selectedPlan) stopPlaybackPlan({ itemId: item.id, plan: selectedPlan });
         setLoading(false); setBuffering(false);
       });
     } else {
@@ -1217,6 +1273,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     audioIdxRef.current = null;
     subIdxRef.current = null;
     subTracksRef.current = [];
+    stereoActiveRef.current = null;
+    setStereoActiveId(null); setStereoRenditions([]); setStereoAvailable(false); setStereoJob(null);
+    stopPlaybackPlan(playbackPlanRef.current);
     playbackPlanRef.current = null;
     trackLoadToken.current++;
     cueBaseTimesRef.current = new WeakMap();
@@ -1224,7 +1283,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
     setAudioTracks([]); setSubTracks([]); setAudioIdx(null); setSubIdx(null);
     setSegments([]); setChapters(sanitizeVideoChapters((item as any).chapters, runtimeSec)); setPlaybackPlan(null); setPlannedAudioOutput(null); setCueText(''); setSeekPreview(null); setDownloadPct(null);
-    setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setActionsOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+    setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setActionsOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false);
     setAutoplayCountdown(null); setAutoplayCancelledForItem(null); setAutoplayWaitingForInteraction(false);
     setEpisodeSwitching(false); setCastSwitchError(null); setCurTime(startAt); setDur(runtimeSec); setBufferedEnd(0); setCtrlShow(true);
     if (tvCastRef.current) {
@@ -1252,6 +1311,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     api.media.chapters(item.id).then(r => {
       if (active) setChapters(sanitizeVideoChapters(r.chapters, runtimeSec));
     }).catch(() => { /* old servers and chapter-less media keep embedded metadata, if any */ });
+    Promise.all([api.stereo.list(item.id), api.stereo.active(item.id)]).then(([library, running]) => {
+      if (!active) return;
+      setStereoAvailable(library.available);
+      setStereoRenditions(library.renditions || []);
+      if (running.job) setStereoJob(running.job);
+    }).catch(() => { if (active) setStereoAvailable(false); });
     // Only save a position once playback has meaningfully advanced (>5s) so we never
     // clobber a real saved position with a near-zero value before the seek lands.
     // While casting, the local video is paused/detached — its stale position must
@@ -1288,6 +1353,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       v.removeEventListener('pause', onTime);
       if ((window as any).__cbVideo?.itemId === item.id) (window as any).__cbVideo = null;
       try { hlsRef.current?.destroy(); } catch {}
+      stopPlaybackPlan(playbackPlanRef.current);
+      playbackPlanRef.current = null;
     };
   }, [item.id]);
 
@@ -1399,6 +1466,91 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     t = setInterval(poll, 2000);
     return () => { settled = true; if (t) clearInterval(t); };
   }, [subJob?.id]);
+
+  const refreshStereo = async () => {
+    const result = await api.stereo.list(item.id);
+    setStereoAvailable(result.available);
+    setStereoRenditions(result.renditions || []);
+    return result.renditions || [];
+  };
+  const chooseStereo = (value: SubSel) => {
+    const next = typeof value === 'string' ? value : null;
+    const intent = currentStreamReloadIntent();
+    stereoActiveRef.current = next;
+    setStereoActiveId(next);
+    setStereoOpen(false);
+    void loadStream(audioIdxRef.current, next && stereoRenditions.find(r => r.id === next)?.kind === 'preview' ? 0 : intent.startAt, intent.autoplay);
+    toast(next ? 'Red/cyan 3D on' : 'Original video restored', 'success', next ? 'Put on your red/cyan anaglyph glasses.' : item.name);
+  };
+  const startStereo = async () => {
+    const confirmed = window.confirm('Create a high-quality red/cyan 3D copy of this entire video? The RTX GPU will work in the background and the new file will use additional storage. The original is never changed.');
+    if (!confirmed) return;
+    try {
+      const result = await api.stereo.generate(item.id, 'full');
+      setStereoJob({ id: result.jobId, kind: result.kind, status: 'queued', progress: 0 });
+      setStereoOpen(false);
+      toast('3D conversion queued', 'success', 'You can keep watching or close the player. Aerie will notify you when it is ready.');
+    } catch (error: any) {
+      toast('Could not start 3D conversion', 'error', String(error?.message || 'stereo_generation_failed'));
+    }
+  };
+  const cancelStereo = async () => {
+    if (!stereoJob) return;
+    try {
+      await api.stereo.cancel(stereoJob.id);
+      setStereoJob(null);
+      setStereoOpen(false);
+      toast('3D conversion cancelled', 'info', 'No partial movie was kept.');
+    } catch (error: any) { toast('Could not cancel conversion', 'error', String(error?.message || 'request_failed')); }
+  };
+  const removeStereo = async (rendition: StereoRendition) => {
+    if (!window.confirm('Remove this generated 3D copy? The original movie will stay untouched.')) return;
+    const wasActive = stereoActiveRef.current === rendition.id;
+    const intent = currentStreamReloadIntent();
+    try {
+      await api.stereo.remove(rendition.id);
+      if (wasActive) {
+        stereoActiveRef.current = null;
+        setStereoActiveId(null);
+        void loadStream(audioIdxRef.current, intent.startAt, intent.autoplay);
+      }
+      await refreshStereo();
+      setStereoOpen(false);
+      toast('3D copy removed', 'success', 'The original movie is unchanged.');
+    } catch (error: any) { toast('Could not remove 3D copy', 'error', String(error?.message || 'request_failed')); }
+  };
+  useEffect(() => {
+    if (!stereoJob) return;
+    let settled = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const poll = async () => {
+      try {
+        const job = await api.stereo.job(stereoJob.id);
+        if (settled) return;
+        if (job.status === 'done') {
+          settled = true; if (timer) clearInterval(timer); setStereoJob(null);
+          const renditions = await refreshStereo();
+          const created = renditions.find(rendition => rendition.id === job.renditionId);
+          if (created?.kind === 'full') {
+            const intent = currentStreamReloadIntent();
+            stereoActiveRef.current = created.id;
+            setStereoActiveId(created.id);
+            void loadStream(audioIdxRef.current, intent.startAt, intent.autoplay);
+          }
+          toast('3D movie ready', 'success', 'Dubois red/cyan mode is ready for your glasses.');
+        } else if (job.status === 'error' || job.status === 'cancelled') {
+          settled = true; if (timer) clearInterval(timer); setStereoJob(null);
+          if (job.status === 'error') toast('3D conversion failed', 'error', String(job.error || 'stereo_generation_failed'));
+        } else {
+          setStereoJob(current => current ? { ...current, kind: job.kind, status: job.status, progress: Math.max(current.progress, job.progress || 0) } : current);
+        }
+      } catch { /* keep polling through short network interruptions */ }
+    };
+    void poll();
+    timer = setInterval(poll, 3000);
+    return () => { settled = true; if (timer) clearInterval(timer); };
+  }, [stereoJob?.id]);
+
   const chooseAudio = (value: SubSel) => {
     const index = typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
     audioIdxRef.current = index; setAudioIdx(index); setAudioOpen(false);
@@ -1637,7 +1789,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     // Switching devices resumes from the old TV's live position, else from local.
     const pos = Math.floor((prev ? (tvState?.currentTime || 0) + tvOffset.current : v?.currentTime || 0));
     try {
-      const r = await api.cast.play(d.ip, item.id, pos, loadLease.controllerGeneration);
+      const r = await api.cast.play(d.ip, item.id, pos, loadLease.controllerGeneration, stereoActiveRef.current || undefined);
       if (r.controllerGeneration !== loadLease.controllerGeneration) throw new Error('cast_generation_mismatch');
       if (requestToken !== castRequestTokenRef.current || !ownsCastLoad(loadLease)) {
         // The player closed or a newer device request won while this LOAD was
@@ -1656,6 +1808,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       loadToken.current++;
       try { hlsRef.current?.destroy(); } catch { /* */ }
       hlsRef.current = null;
+      stopPlaybackPlan(playbackPlanRef.current);
+      playbackPlanRef.current = null;
       // Guard onTime before the next React render, then clear the handoff hint —
       // else an origin hop would resume the movie locally while the TV plays it.
       tvCastRef.current = d;
@@ -1701,6 +1855,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     tvFinishedItemIdRef.current = null;
     tvControllerGenerationRef.current = null;
     if (device && controllerGeneration) api.cast.control(device.ip, 'quit', undefined, controllerGeneration).catch(() => {});
+    stopPlaybackPlan(playbackPlanRef.current);
+    playbackPlanRef.current = null;
     onClose();
   };
 
@@ -1974,13 +2130,13 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       const target = event.target;
       const editing = target instanceof HTMLElement && target.matches('input, textarea, select, button, [contenteditable="true"]');
       if (event.key === 'Escape') {
-        if (ccOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) {
+        if (ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) {
           event.preventDefault();
-          setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setActionsOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+          setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setActionsOpen(false); setSettingsOpen(false); setChaptersOpen(false);
         } else if (!document.fullscreenElement) closePlayer();
         return;
       }
-      if (editing || ccOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) return;
+      if (editing || ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) return;
 
       const v = videoRef.current;
       const key = event.key.toLowerCase();
@@ -2001,7 +2157,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         event.preventDefault(); v.muted = !v.muted;
       } else if (key === 'c' && !audio) {
         event.preventDefault();
-        setActionsOpen(false); setAudioOpen(false); setCastOpen(false); setCcOpen(true);
+        setActionsOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(false); setCcOpen(true);
       } else if (event.shiftKey && key === 'n' && activeEpisodeNavigation?.next) {
         event.preventDefault(); void selectEpisode(activeEpisodeNavigation.next);
       } else if (event.shiftKey && key === 'p' && activeEpisodeNavigation
@@ -2018,7 +2174,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actionsOpen, audio, audioOpen, speedOpen, qualityOpen, castOpen, ccOpen, settingsOpen, chaptersOpen, chapters, activeEpisodeNavigation?.next?.id, activeEpisodeNavigation?.previous?.id,
+  }, [actionsOpen, audio, audioOpen, speedOpen, qualityOpen, castOpen, ccOpen, stereoOpen, settingsOpen, chaptersOpen, chapters, activeEpisodeNavigation?.next?.id, activeEpisodeNavigation?.previous?.id,
     activeEpisodeNavigation?.onSelect, episodeSwitching, item.id, item.name, item.runtimeTicks, item.seriesId,
     onClose, tvCanSeek, tvCast, tvState?.currentTime, tvState?.duration, tvState?.playerState]);
   const subJobPct = subJob ? Math.max(0, Math.min(99, Math.round(subJob.progress * 100))) : 0;
@@ -2081,6 +2237,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         onClick: () => { const source = currentSource(); if (source) startSubJob('Translating', () => api.subtitles.translate(item.id, source, language)); },
       }));
   const aiToolsAllowed = translationAiAllowed !== false;
+  const stereoFull = stereoRenditions.find(rendition => rendition.kind === 'full');
+  const stereoJobPct = Math.max(0, Math.min(99, Math.round((stereoJob?.progress || 0) * 100)));
   const playerActions: PlayerAction[] = [];
   if (!audio && downloads.supported()) {
     playerActions.push({
@@ -2093,22 +2251,38 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   }
   if (upscaleOk) {
     playerActions.push({
-      key: 'upscale', label: upscale ? '2K GPU upscaling on' : 'Upscale to 2K', icon: <TwoKIcon />, active: upscale,
-      onClick: () => { setActionsOpen(false); toggleUpscale(); },
+      key: 'upscale-2k', label: upscale === '2k' ? '2K GPU upscaling on' : 'Upscale to 2K', icon: <TwoKIcon />, active: upscale === '2k',
+      onClick: () => { setActionsOpen(false); toggleUpscale('2k'); },
+    });
+    playerActions.push({
+      key: 'upscale-4k', label: upscale === '4k' ? '4K GPU upscaling on' : 'Upscale to 4K', icon: <FourKIcon />, active: upscale === '4k',
+      onClick: () => { setActionsOpen(false); toggleUpscale('4k'); },
+    });
+  }
+  if (!audio && (stereoAvailable || stereoFull || stereoJob)) {
+    playerActions.push({
+      key: 'stereo',
+      label: stereoJob ? `Creating 3D… ${stereoJobPct}%` : stereoActiveId ? 'Red/cyan 3D on' : stereoFull ? 'Red/cyan 3D available' : 'Create red/cyan 3D',
+      icon: <StereoIcon />, active: !!stereoActiveId,
+      popup: 'dialog', expanded: stereoOpen,
+      onClick: () => {
+        setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+        setStereoOpen(open => !open);
+      },
     });
   }
   if (!audio) {
     playerActions.push({
       key: 'subtitles', label: subIdx == null ? 'Subtitles (C)' : 'Subtitles on (C)', icon: <CcIcon />, active: subIdx != null,
       popup: 'dialog', expanded: ccOpen,
-      onClick: () => { setActionsOpen(false); setAudioOpen(false); setCastOpen(false); setCcOpen(o => !o); },
+      onClick: () => { setActionsOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(false); setCcOpen(o => !o); },
     });
   }
   if (!audio && audioTracks.length > 1) {
     playerActions.push({
       key: 'audio', label: 'Audio track', icon: <AudioTrackIcon />,
       popup: 'dialog', expanded: audioOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setCastOpen(false); setAudioOpen(o => !o); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setCastOpen(false); setAudioOpen(o => !o); },
     });
   }
   if (!audio && chapters.length > 0) {
@@ -2116,7 +2290,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     playerActions.push({
       key: 'chapters', label: `Chapters · ${chapter.name}`, icon: <Icon.List size={20} />, active: chaptersOpen,
       popup: 'dialog', expanded: chaptersOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setQualityOpen(false); setSettingsOpen(false); setChaptersOpen(open => !open); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setQualityOpen(false); setSettingsOpen(false); setChaptersOpen(open => !open); },
     });
   }
   if (!audio && playbackPlan) {
@@ -2127,7 +2301,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       icon: <span className="text-[10px] font-bold tabular-nums">{videoPreferences.quality === 'auto' ? 'AUTO' : videoPreferences.quality.replace('p', '')}</span>,
       active: videoPreferences.quality !== 'auto',
       popup: 'dialog', expanded: qualityOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setSettingsOpen(false); setChaptersOpen(false); setQualityOpen(open => !open); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setSettingsOpen(false); setChaptersOpen(false); setQualityOpen(open => !open); },
     });
   }
   if (!audio) {
@@ -2135,14 +2309,14 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       key: 'speed', label: `Playback speed · ${playbackRateLabel(playbackRate)}`, active: playbackRate !== 1,
       icon: <span className="text-[11px] font-bold tabular-nums">{playbackRateLabel(playbackRate)}</span>,
       popup: 'dialog', expanded: speedOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setCastOpen(false); setSpeedOpen(true); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(false); setSpeedOpen(true); },
     });
   }
   if (castDevices.length > 0 || canRemote) {
     playerActions.push({
       key: 'cast', label: tvCast ? `Playing on ${tvCast.name}` : 'Cast to TV', icon: <CastIcon />, active: casting || !!tvCast,
       popup: 'dialog', expanded: castOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setCastOpen(o => !o); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(o => !o); },
     });
   } else if (!audio && remoteBlocked) {
     playerActions.push({
@@ -2160,10 +2334,10 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     playerActions.push({
       key: 'preferences', label: 'Player preferences', icon: <Icon.Settings size={20} />, active: settingsOpen,
       popup: 'dialog', expanded: settingsOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setChaptersOpen(false); setSettingsOpen(open => !open); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setChaptersOpen(false); setSettingsOpen(open => !open); },
     });
   }
-  const controlsVisible = ctrlShow || !playing || controlsFocused || actionsOpen || ccOpen || audioOpen || speedOpen || qualityOpen || castOpen || settingsOpen || chaptersOpen || !!subJob;
+  const controlsVisible = ctrlShow || !playing || controlsFocused || actionsOpen || ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || settingsOpen || chaptersOpen || !!subJob || !!stereoJob;
   const mediaDuration = dur || (item.runtimeTicks ? item.runtimeTicks / 1e7 : 0) || 0;
   const playedPct = mediaDuration ? Math.max(0, Math.min(100, (curTime / mediaDuration) * 100)) : 0;
   const bufferedPct = mediaDuration ? Math.max(playedPct, Math.min(100, (bufferedEnd / mediaDuration) * 100)) : 0;
@@ -2244,12 +2418,39 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           </div>
           {playerActions.length > 0 && (
             <div className="lg:hidden shrink-0">
-              <CtrlBtn onClick={() => { setCcOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setActionsOpen(o => !o); }}
+              <CtrlBtn onClick={() => { setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setActionsOpen(o => !o); }}
                 title="More playback options" active={actionsOpen} popup="menu" expanded={actionsOpen}><Icon.More size={22} /></CtrlBtn>
             </div>
           )}
         </div>
         <PlayerActionMenu open={actionsOpen} actions={playerActions} onClose={() => setActionsOpen(false)} />
+        <TrackMenu open={stereoOpen} onClose={() => setStereoOpen(false)} heading="Red/cyan 3D" current={stereoActiveId} onPick={chooseStereo}
+          options={[
+            { key: 'stereo-original', label: 'Original 2D video', value: null },
+            ...stereoRenditions.filter(rendition => rendition.kind === 'full').map(rendition => ({
+              key: rendition.id,
+              label: 'Dubois red/cyan 3D · high quality',
+              value: rendition.id,
+            })),
+          ]}
+          footer={<p className="px-3 py-2 text-[11px] leading-snug text-slate-500">Made locally on your RTX GPU with temporally stable depth and occlusion-aware stereo warping. Use universal red/cyan glasses.</p>}
+          tools={[
+            ...(stereoJob ? [{
+              key: 'stereo-cancel', label: `Cancel conversion · ${stereoJobPct}%`,
+              detail: stereoJob.status === 'queued' ? 'Waiting for the GPU worker' : 'Stops safely and removes the partial file',
+              onClick: cancelStereo,
+            }] : [{
+              key: 'stereo-create', label: stereoFull ? 'Re-create full 3D movie' : 'Create full 3D movie',
+              detail: 'High-quality Dubois red/cyan MP4 · original remains read-only',
+              disabled: !stereoAvailable,
+              onClick: startStereo,
+            }]),
+            ...(stereoFull ? [{
+              key: 'stereo-remove', label: 'Remove generated 3D copy',
+              detail: 'Frees its storage; the original movie is untouched',
+              onClick: () => removeStereo(stereoFull),
+            }] : []),
+          ]} />
         <TrackMenu open={ccOpen} onClose={() => setCcOpen(false)} heading="Subtitles" current={subIdx} onPick={chooseSub}
           options={[{ key: 'off', label: 'Off', value: null }, ...subTracks.map((s, i) => ({ key: `s${s.index ?? i}`, label: s.name || s.lang || `Subtitle ${i + 1}`, value: s.index }))]}
           footer={(
@@ -2342,6 +2543,27 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             <div className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-brand-600 to-brand-400 transition-[width] duration-500"
               style={{ width: `${subJobPct}%` }} />
             {subJobPct === 0 && <div className="absolute inset-y-0 left-0 w-1/4 rounded-full bg-brand-400/70 animate-pulse" />}
+          </div>
+        </div>
+      )}
+      {stereoJob && (
+        <div className={cx('absolute left-1/2 -translate-x-1/2 z-20 w-[calc(100%-2rem)] max-w-md rounded-2xl border border-white/10 bg-black/80 backdrop-blur-xl px-4 py-3 shadow-float',
+          subJob ? 'top-[calc(env(safe-area-inset-top)+11.5rem)]' : 'top-[calc(env(safe-area-inset-top)+4.75rem)]')}
+          role="progressbar" aria-label="Creating red/cyan 3D movie" aria-valuemin={0} aria-valuemax={100} aria-valuenow={stereoJobPct}>
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/20 text-cyan-300 grid place-items-center shrink-0"><StereoIcon /></div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-white truncate">Creating red/cyan 3D</p>
+                <span className="text-sm font-semibold text-cyan-300 tabular-nums shrink-0">{stereoJobPct}%</span>
+              </div>
+              <p className="text-xs text-slate-400 truncate mt-0.5">{stereoJob.status === 'queued' ? 'Waiting for the RTX GPU…' : stereoJobPct < 8 ? 'Detecting scene cuts and stabilizing depth…' : 'Rendering the stereoscopic movie…'}</p>
+            </div>
+          </div>
+          <div className="relative h-2 mt-3 rounded-full overflow-hidden bg-white/10">
+            <div className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-red-500 via-fuchsia-500 to-cyan-400 transition-[width] duration-500"
+              style={{ width: `${stereoJobPct}%` }} />
+            {stereoJobPct === 0 && <div className="absolute inset-y-0 left-0 w-1/4 rounded-full bg-cyan-400/70 animate-pulse" />}
           </div>
         </div>
       )}
@@ -2480,7 +2702,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         onDoubleClick={toggleFs}
         className={cx('w-full h-full object-contain bg-black', upscale && 'opacity-0')}
         poster={item.backdropUrl || item.posterUrl} aria-label={`Playing ${item.name}`} />
-      {/* 2K upscale output: FSR-rendered frames from the (invisible) video */}
+      {/* 2K/4K upscale output: FSR-rendered frames from the invisible video. */}
       {upscale && (
         <canvas ref={canvasRef} className="absolute inset-0 z-[2] w-full h-full object-contain bg-black pointer-events-none" />
       )}
@@ -2569,7 +2791,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             )}
             {upscale && (
               <span className="hidden xl:inline-flex chip !py-0.5 !px-2 text-[10px] bg-brand-600/25 text-brand-300 border border-brand-500/30 whitespace-nowrap">
-                {upRes ? `${upRes.sw}×${upRes.sh} → ${upRes.dw}×${upRes.dh} · GPU` : '2K · GPU'}
+                {upRes ? `${upRes.sw}×${upRes.sh} → ${upRes.dw}×${upRes.dh} · GPU` : `${upscale.toUpperCase()} · GPU`}
               </span>
             )}
             <button type="button" onClick={() => { const v = videoRef.current; if (v) v.muted = !v.muted; }}

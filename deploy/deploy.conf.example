@@ -25,7 +25,7 @@ SRC_DIR=/root/aerie-src
 # Required release gate. run.sh refuses to build unless the server, web and
 # desktop package + lockfile versions all match this exact value, and refuses
 # to promote a candidate whose /api/health reports anything else.
-EXPECTED_VERSION=1.8.3
+EXPECTED_VERSION=1.9.1
 
 # Host path of your shared media library (mounted read-mostly at /media).
 MEDIA_DIR=/mnt/user/Media
@@ -40,6 +40,10 @@ AERIE_GID=100
 # seconds or the deploy script atomically restores the pre-migration database
 # before restarting the previous container.
 DEPLOY_HEALTH_TIMEOUT=120
+
+# GPU-backed, removable red/cyan 3D renditions. Requires the NVIDIA Container
+# Toolkit and a CUDA-capable NVIDIA GPU. run.sh passes --gpus all only when on.
+AERIE_STEREO_ENABLED=0
 
 # Optional: public HTTPS address of this Aerie (shown in UI hints for
 # casting / mic / PWA install, which need a secure context). Leave empty

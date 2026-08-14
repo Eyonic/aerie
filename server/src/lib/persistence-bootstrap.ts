@@ -26,6 +26,7 @@ export function bootstrapPersistenceDirectories(): void {
     config.versionsDir,
     config.generatedDir,
     config.subtitlesDir,
+    config.stereoDir,
     config.thumbsDir,
     config.downloadsDir,
     config.filesRoot,

@@ -13,10 +13,11 @@
 - **Sync Fabric** — true two-way desktop and Android folders with stable file identities, rename/delete propagation, resumable transfers and conflict copies; camera backup stays safely add-only
 - **Cloud Time Machine** — immutable, deduplicated snapshots with a browsable timeline, diffs, retention and staged file/folder restore
 - **Aerie Drive** — mount private files in Windows, macOS and Linux over WebDAV, or open them as a native Android document source
-- **Movies, TV & Videos** — capability-aware Direct Play, adaptive/manual quality, stereo or 5.1 audio, chapters, remembered language/caption preferences and reliable cross-season next-episode navigation, backed by [Jellyfin](https://jellyfin.org)
+- **Movies, TV & Videos** — capability-aware Direct Play, automatic/manual quality, stereo or 5.1 audio, chapters, remembered language/caption preferences and reliable cross-season next-episode navigation, backed by [Jellyfin](https://jellyfin.org)
 - **AI subtitles** — generate subtitles from the audio itself with automatic language detection (local Whisper), translate any track into your selected languages with your chosen local or external provider, fix timing with one click, and clean up broken files
 - **Watch & listening history** — per-member history for movies, TV, music, audiobooks and podcasts, with real hours spent and weekly totals
-- **2K GPU upscaling** — a WebGL2 port of AMD FidelityFX Super Resolution 1.0 upscales 1080p to 1440p *on the viewer's own GPU* (Windows/Linux desktops)
+- **2K / 4K GPU upscaling** — a WebGL2 port of AMD FidelityFX Super Resolution 1.0 upscales toward 1440p or 2160p *on the viewer's own GPU* (Windows/Linux desktops)
+- **Removable red/cyan 3D** — attach a high-quality Dubois anaglyph rendition to any movie or episode, play it locally or cast it to a TV, switch back to the original instantly, and delete only the generated copy
 - **TV casting** — server-side Google Cast: send any movie to a Chromecast straight from the web app, with pause/seek controls
 - **Music** — albums, artists, AI "made for you" mixes, editable Play Next/upcoming queues, shuffle-safe history, low-gap handoff and opt-in clipping-safe loudness normalization
 - **Audiobooks & Podcasts** — multi-file books, resume across devices, backed by [Audiobookshelf](https://www.audiobookshelf.org)
@@ -172,9 +173,17 @@ Generation and translation run as background jobs with live progress in the menu
 
 ![AI subtitle tools](docs/screenshots/subtitles-ai.png)
 
-## The 2K GPU upscaler
+## Removable red/cyan 3D renditions
 
-Movies stored in 1080p can be rendered at 2560×1440 by the *viewing* machine: the player pipes every decoded frame through a WebGL2 port of AMD FidelityFX Super Resolution 1.0 (EASU + RCAS). Toggle it with the **2K** button in the player — the badge shows the live pipeline (`1920×800 → 2560×1067 · GPU`). Desktop Windows/Linux only; the server never transcodes for it, so it costs the server nothing.
+Open the player's **Red/cyan 3D** menu and choose **Create full 3D movie**. Aerie runs the conversion locally on an NVIDIA GPU, stores the result under `/data/stereo`, and leaves the media library mounted read-only. The selected profile uses Video Depth Anything Small across time, resets depth state at detected scene cuts, smooths depth normalization between frames, uses iw3's learned `row_flow_v3` stereo warp with edge handling, caps disparity at a conservative 2%, and applies the Dubois red/cyan color transform. The master stays in 4:4:4 chroma because 4:2:0 noticeably increases red/cyan crosstalk.
+
+The conversion is a durable background job: its progress survives closing the player and restarts safely after a deployment. You can cancel it without keeping a partial file. When ready, choose either **Original 2D video** or the 3D attachment in the same menu; **Remove generated 3D copy** frees its storage without touching the original. The generated file is private to the account that created it and counts toward that account's storage quota. Aerie preserves the 4:4:4 master for direct playback and also creates a high-bitrate, maximum-1080p H.264 compatibility copy for Google Cast devices; both are removed as one attachment.
+
+Set `AERIE_STEREO_ENABLED=1` and start the container with NVIDIA GPU access (`--gpus all`). The first conversion downloads the pinned small-model weights into `/data/iw3-cache`; later jobs reuse them. The bundled Aerie deployment script adds GPU access automatically when the setting is on.
+
+## The 2K / 4K GPU upscaler
+
+Lower-resolution movies can be rendered toward 2560×1440 or 3840×2160 by the *viewing* machine: the player pipes every decoded frame through a WebGL2 port of AMD FidelityFX Super Resolution 1.0 (EASU + RCAS). Choose **2K** or **4K** in the player — the badge shows the live source and destination dimensions. Aspect ratio is preserved and Aerie never downscales a source that already exceeds the chosen target. Desktop Windows/Linux only; the server never transcodes for it, so it costs the server nothing.
 
 ## Security notes
 

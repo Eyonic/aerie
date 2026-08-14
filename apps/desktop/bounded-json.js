@@ -4,7 +4,6 @@ const DEFAULT_IDLE_MS = 5000;
 function idleRead(reader, idleMs) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('response_idle_timeout')), idleMs);
-    timer.unref?.();
     reader.read().then(
       value => { clearTimeout(timer); resolve(value); },
       error => { clearTimeout(timer); reject(error); },

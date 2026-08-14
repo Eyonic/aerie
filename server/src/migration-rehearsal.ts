@@ -44,6 +44,7 @@ try {
     path.join(stageDir, 'versions'),
     path.join(stageDir, 'generated'),
     path.join(stageDir, 'subtitles'),
+    path.join(stageDir, 'stereo'),
     path.join(stageDir, 'thumbs'),
     path.join(stageDir, 'downloads'),
     path.join(stageDir, 'files'),

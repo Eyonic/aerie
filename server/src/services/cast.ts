@@ -8,6 +8,7 @@ import tls from 'node:tls';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { config, cfgVal } from '../config.js';
 
 const RECEIVER_NS = 'urn:x-cast:com.google.cast.receiver';
@@ -504,6 +505,7 @@ async function doDiscover(): Promise<CastDevice[]> {
 // which proxies the real Jellyfin URL server-side.
 export type CastStreamToken = {
   url: string;
+  localPath?: string;
   contentType: string;
   userId: number;
   feature: 'videos' | 'movies' | 'tv' | 'music' | 'audiobooks';
@@ -516,6 +518,20 @@ export function mintStreamToken(url: string, contentType: string, userId: number
   while (streamTokens.size >= 10_000) streamTokens.delete(streamTokens.keys().next().value!);
   const token = crypto.randomBytes(16).toString('hex');
   streamTokens.set(token, { url, contentType, userId, feature, expires: Date.now() + 12 * 3600_000 });
+  return token;
+}
+
+export function mintLocalStreamToken(file: string, contentType: string, userId: number, feature: CastStreamToken['feature']): string {
+  const root = path.resolve(config.stereoDir);
+  const target = path.resolve(file);
+  const relative = path.relative(root, target);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error('invalid_local_cast_path');
+  }
+  for (const [token, value] of streamTokens) if (value.expires < Date.now()) streamTokens.delete(token);
+  while (streamTokens.size >= 10_000) streamTokens.delete(streamTokens.keys().next().value!);
+  const token = crypto.randomBytes(16).toString('hex');
+  streamTokens.set(token, { url: '', localPath: target, contentType, userId, feature, expires: Date.now() + 12 * 3600_000 });
   return token;
 }
 

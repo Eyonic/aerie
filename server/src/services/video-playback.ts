@@ -19,6 +19,7 @@ export interface PlaybackRequest {
   quality: PlaybackQuality;
   audioStreamIndex: number | null;
   sourceId: string | null;
+  playSessionId: string | null;
   nativeHls: boolean;
   capabilities: PlaybackCapabilities;
 }
@@ -72,6 +73,7 @@ export interface PlaybackVariant {
 
 export interface PlaybackPlan {
   streamUrl: string;
+  playSessionId: string | null;
   hls: boolean;
   mime: string;
   delivery: VideoDelivery;
@@ -129,6 +131,7 @@ const CONTAINERS = new Set(['mp4', 'm4v', 'mov', 'webm']);
 const VIDEO_CODECS = new Set(['h264', 'hevc', 'vp9', 'av1']);
 const AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'ac3', 'eac3']);
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,256}$/;
+const SAFE_PLAY_SESSION_ID = /^[a-f0-9]{32}$/;
 
 function badOptions(): never {
   throw Object.assign(new Error('invalid_playback_options'), { status: 400 });
@@ -167,6 +170,8 @@ export function parsePlaybackRequest(query: Record<string, unknown>): PlaybackRe
   if (audioChannels !== 2 && audioChannels !== 6) badOptions();
   const sourceId = scalar(query.source) || null;
   if (sourceId && !SAFE_ID.test(sourceId)) badOptions();
+  const playSessionId = scalar(query.playSession) || null;
+  if (playSessionId && !SAFE_PLAY_SESSION_ID.test(playSessionId)) badOptions();
   const direct = scalar(query.direct);
   const native = scalar(query.native);
   if (direct !== undefined && direct !== '0' && direct !== '1') badOptions();
@@ -175,6 +180,7 @@ export function parsePlaybackRequest(query: Record<string, unknown>): PlaybackRe
     quality,
     audioStreamIndex: integer(query.audioStream, 0, 512) ?? null,
     sourceId,
+    playSessionId,
     nativeHls: native === '1',
     capabilities: {
       containers: list(query.containers, CONTAINERS, ['mp4', 'm4v', 'mov']),
@@ -407,18 +413,13 @@ export function playbackVariants(source: VideoMediaSource, request: PlaybackRequ
     const preset = request.quality === 'original' ? null : QUALITY_PRESETS[request.quality];
     return [variantFor(source, request, topHeight, Math.min(sourceVideoBitrate, preset?.videoBitrate || sourceVideoBitrate))];
   }
-  const candidates = QUALITY_ORDER.filter(preset => preset.height < topHeight);
-  const rungs = [
-    // Auto keeps an original-quality copy-capable top rung. Lower rungs carry
-    // the real adaptation; arbitrarily squeezing the top to a preset would turn
-    // many ordinary Blu-ray sources into unnecessary full video transcodes.
-    { height: topHeight, videoBitrate: sourceVideoBitrate },
-    ...candidates.map(({ height, videoBitrate }) => ({ height, videoBitrate })),
-  ];
-  const unique = rungs.filter((rung, index, all) => all.findIndex(other => other.height === rung.height) === index)
-    .slice(0, 5)
-    .map(rung => variantFor(source, request, rung.height, rung.videoBitrate));
-  return unique.sort((a, b) => a.bitrate - b.bitrate);
+  // Jellyfin implements each HLS resolution as a separate FFmpeg job. Exposing
+  // a client-side ladder therefore lets one title consume several hardware
+  // encoder sessions while hls.js probes/switches levels. On bounded NVENC
+  // hardware the later jobs fail and an otherwise valid movie stops playing.
+  // Auto still chooses the best display/network-bounded rendition; manual
+  // quality options remain available, but one player now owns at most one job.
+  return [variantFor(source, request, topHeight, sourceVideoBitrate)];
 }
 
 function qualityOptions(source: VideoMediaSource): PlaybackPlan['qualityOptions'] {
@@ -437,6 +438,7 @@ function directMime(source: VideoMediaSource): string {
 
 function planQuery(request: PlaybackRequest, source: VideoMediaSource): URLSearchParams {
   const query = new URLSearchParams({ quality: request.quality, source: source.id, audioChannels: String(request.capabilities.maxAudioChannels) });
+  if (request.playSessionId) query.set('playSession', request.playSessionId);
   if (request.audioStreamIndex !== null) query.set('audioStream', String(request.audioStreamIndex));
   if (request.nativeHls) query.set('native', '1');
   if (request.capabilities.maxStreamingBitrate) query.set('maxBitrate', String(request.capabilities.maxStreamingBitrate));
@@ -464,7 +466,7 @@ export function buildPlaybackPlan(itemId: string, sources: VideoMediaSource[], r
     if (cap.height && (source.video.height || 0) > cap.height) reasons.push('resolution_limit');
     if (cap.bitrate && (source.bitrate || 0) > cap.bitrate) reasons.push('bitrate_limit');
     if (request.audioStreamIndex !== null) reasons.push('selected_audio');
-    if (!reasons.length) reasons.push('adaptive_delivery');
+    if (!reasons.length) reasons.push('hls_delivery');
   }
   const query = planQuery(request, source);
   const pathId = encodeURIComponent(itemId);
@@ -472,6 +474,7 @@ export function buildPlaybackPlan(itemId: string, sources: VideoMediaSource[], r
     streamUrl: direct
       ? `/api/media/direct/${pathId}?source=${encodeURIComponent(source.id)}`
       : `/api/media/stream/${pathId}?${query}`,
+    playSessionId: direct ? null : request.playSessionId,
     hls: !direct,
     mime: direct ? directMime(source) : 'application/vnd.apple.mpegurl',
     delivery: direct ? 'direct_play' : top?.delivery || 'transcode',

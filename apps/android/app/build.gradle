@@ -21,8 +21,8 @@ android {
         applicationId "org.aerie.app"
         minSdk 24
         targetSdk 36
-        versionCode 11
-        versionName "1.8.0"
+        versionCode 13
+        versionName "1.9.1"
 
         buildConfigField 'String', 'DEFAULT_URL', aerieUrl('aerieDefaultUrl', 'AERIE_DEFAULT_URL')
         buildConfigField 'String', 'LAN_URL', aerieUrl('aerieLanUrl', 'AERIE_LAN_URL')

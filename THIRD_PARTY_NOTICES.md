@@ -42,6 +42,23 @@ to the [OSMF tile usage policy](https://operations.osmfoundation.org/policies/ti
 Operators deploying Aerie at scale should configure their own tile source
 rather than relying on the OSMF public tile servers for heavy use.
 
+## nunif / iw3
+
+Aerie's optional red/cyan 3D worker runs the `iw3` converter from
+[nagadomi/nunif](https://github.com/nagadomi/nunif), pinned at commit
+`d23721f1b5f0a4c92c3ee1be013180bf298730c5`. nunif is licensed under the MIT
+License, Copyright (C) 2019-2023 nagadomi. The complete upstream license is
+included in the container at `/opt/nunif/LICENSE`.
+
+The iw3-specific Video Depth Anything helper is likewise fetched at an exact
+commit (`1758a70d841cef480bf1532e5707f0dab2e1401b`) and loaded from the local
+container path, never from a mutable GitHub branch at runtime.
+
+The configured `Video-Depth-Anything-Small` checkpoint is published under
+Apache-2.0. Aerie deliberately does not select or bundle the base/large
+checkpoints that upstream labels CC-BY-NC-4.0. Model files downloaded on first
+use remain in the operator's `/data/iw3-cache` volume.
+
 ## Dependency licenses
 
 | Package     | License                                                    |

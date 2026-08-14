@@ -480,6 +480,35 @@ export const AERIE_MIGRATIONS: DatabaseMigration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    name: 'removable-stereo-renditions',
+    fingerprint: [
+      'stereo_renditions:v1',
+      'kind:preview|full',
+      'one-rendition-per-user-item-kind:v1',
+      'creator-item-index:v1',
+    ].join('|'),
+    up(database) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS stereo_renditions (
+          id TEXT PRIMARY KEY,
+          item_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('preview','full')),
+          filename TEXT NOT NULL UNIQUE,
+          profile TEXT NOT NULL,
+          start_sec REAL NOT NULL DEFAULT 0,
+          duration_sec REAL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(item_id,created_by,kind)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stereo_renditions_creator_item
+          ON stereo_renditions(created_by,item_id,created_at DESC);
+      `);
+    },
+  },
 ];
 
 export function migrateDatabase(

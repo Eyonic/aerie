@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   CastSessionRegistry,
   mediaControllerGeneration,
+  mintLocalStreamToken,
   mintStreamToken,
   receiverGenerationMatches,
   resolveStreamToken,
@@ -25,6 +26,13 @@ test('cast stream capabilities carry owner and feature and can be revoked per ac
   assert.equal(resolveStreamToken(first), null);
   assert.equal(resolveStreamToken(second)?.userId, 42);
   revokeStreamTokensForUser(42);
+});
+
+test('local 3D cast capabilities are confined to the stereo data directory', () => {
+  const token = mintLocalStreamToken('/data/stereo/movie.mp4', 'video/mp4', 41, 'movies');
+  assert.equal(resolveStreamToken(token)?.localPath, '/data/stereo/movie.mp4');
+  assert.throws(() => mintLocalStreamToken('/media/original.mkv', 'video/mp4', 41, 'movies'), /invalid_local_cast_path/);
+  revokeStreamTokensForUser(41);
 });
 
 test('cast sessions permit only their owner while administrators can intervene', () => {

@@ -128,6 +128,13 @@ export async function chargedUsageBytes(user: Pick<User, 'id' | 'username'>): Pr
   for (const item of music) total += await fileBytes(path.join(config.dataDir, 'music', path.basename(String(item.filename))));
   const subtitles = db.prepare('SELECT filename FROM subtitles WHERE created_by=?').all(user.id) as any[];
   for (const item of subtitles) total += await fileBytes(path.join(config.subtitlesDir, path.basename(String(item.filename))));
+  if (tableExists('stereo_renditions')) {
+    const stereo = db.prepare('SELECT id,filename,kind FROM stereo_renditions WHERE created_by=?').all(user.id) as any[];
+    for (const item of stereo) {
+      total += await fileBytes(path.join(config.stereoDir, path.basename(String(item.filename))));
+      if (item.kind === 'full') total += await fileBytes(path.join(config.stereoDir, `${path.basename(String(item.id))}.cast.mp4`));
+    }
+  }
   total += await timeMachineUsageBytes(user.id);
   return total;
 }

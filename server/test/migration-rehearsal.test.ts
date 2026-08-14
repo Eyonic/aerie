@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 
 const execute = promisify(execFile);
 
-test('migration rehearsal runs canonical v7 schema and directory bootstrap without the HTTP server', async () => {
+test('migration rehearsal runs canonical v8 schema and directory bootstrap without the HTTP server', async () => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aerie-rehearsal-'));
   const sourceDir = path.join(root, 'source');
   const stageDir = path.join(root, 'stage');
@@ -32,11 +32,11 @@ test('migration rehearsal runs canonical v7 schema and directory bootstrap witho
       timeout: 30_000,
     });
     const output = result.stdout.trim().split('\n').at(-1) || '{}';
-    assert.deepEqual(JSON.parse(output), { ok: true, userVersion: 7, bootstrapDirectories: 11 });
+    assert.deepEqual(JSON.parse(output), { ok: true, userVersion: 8, bootstrapDirectories: 12 });
     assert.doesNotMatch(result.stdout + result.stderr, /listening|scheduler started/i);
 
     for (const directory of [
-      'versions', 'generated', 'subtitles', 'thumbs', 'downloads', 'files',
+      'versions', 'generated', 'subtitles', 'stereo', 'thumbs', 'downloads', 'files',
       'time-machine/manifests', 'time-machine/objects', 'time-machine/tmp',
       'files/.aerie-time-machine-tmp',
     ]) {
@@ -44,8 +44,8 @@ test('migration rehearsal runs canonical v7 schema and directory bootstrap witho
     }
     const migrated = new Database(path.join(stageDir, 'cloudbox.db'), { readonly: true });
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 7);
-      for (const table of ['trusted_devices', 'device_presence', 'time_machine_snapshots']) {
+      assert.equal(migrated.pragma('user_version', { simple: true }), 8);
+      for (const table of ['trusted_devices', 'device_presence', 'time_machine_snapshots', 'stereo_renditions']) {
         assert.ok(migrated.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table), table);
       }
     } finally { migrated.close(); }

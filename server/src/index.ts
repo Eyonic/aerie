@@ -41,6 +41,7 @@ import castRouter, { castStreamRouter } from './routes/cast.js';
 import tilesRouter from './routes/tiles.js';
 import historyRouter from './routes/history.js';
 import subtitlesRouter from './routes/subtitles.js';
+import stereoRouter from './routes/stereo.js';
 import syncRouter from './routes/sync.js';
 import dedupRouter from './routes/dedup.js';
 import jobsRouter from './routes/jobs.js';
@@ -53,6 +54,7 @@ import capabilitiesRouter from './routes/capabilities.js';
 import { reconcilePolicyState, requireAiPolicy } from './services/policy.js';
 import { reconcileInterruptedStorageOperations } from './services/storage-write.js';
 import { recoverMusicJobs } from './services/music-jobs.js';
+import { recoverStereoJobs } from './services/stereo.js';
 import { db } from './lib/db.js';
 import { AERIE_VERSION } from './version.js';
 import { closeAllStreams as closeNotificationStreams } from './services/events.js';
@@ -167,6 +169,7 @@ app.use('/api/music-gen', requireFeature('ai'), requireAiPolicy, musicGenRouter)
 app.use('/api/cast', castRouter);
 app.use('/api/history', historyRouter);
 app.use('/api/subtitles', requireFeature('ai'), requireAiPolicy, subtitlesRouter);
+app.use('/api/stereo', requireFeature('ai'), requireAiPolicy, stereoRouter);
 app.use('/api/sync', requireFeature('sync'), syncRouter);
 app.use('/api/dedup', requireFeature('sync'), dedupRouter);
 app.use('/api/jobs', jobsRouter);
@@ -229,6 +232,7 @@ async function start() {
   if (!privateCanary) {
     await reconcileInterruptedStorageOperations();
     recoverMusicJobs();
+    recoverStereoJobs();
   }
   let schedulerModule: Promise<typeof import('./services/scheduler.js')> | undefined;
   let shutdownStarted = false;
