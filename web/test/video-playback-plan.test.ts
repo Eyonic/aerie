@@ -4,15 +4,16 @@ import { parseVideoPlaybackPlan, playbackStatusLabel, playbackVariantForHlsLevel
 function plan(overrides: Record<string, unknown> = {}) {
   return {
     streamUrl: '/api/media/stream/item-1?quality=auto&source=source-1',
+    playSessionId: '0123456789abcdef0123456789abcdef',
     hls: true,
     mime: 'application/vnd.apple.mpegurl',
     delivery: 'remux',
-    adaptive: true,
+    adaptive: false,
     quality: 'auto',
     source: { id: 'source-1', name: 'Main', container: 'mkv', width: 1920, height: 1080, bitrate: 8_000_000, videoCodec: 'h264', audioCodec: 'aac', audioChannels: 2 },
     output: { width: 1920, height: 1080, bitrate: 8_192_000, videoCodec: 'h264', audioCodec: 'aac', audioChannels: 2 },
     audio: { selectedStreamIndex: 1, surroundAvailable: true, stereoFallback: false },
-    reasons: ['adaptive_delivery'],
+    reasons: ['hls_delivery'],
     variants: [{ id: '1080p', label: '1080p', width: 1920, height: 1080, videoBitrate: 8_000_000, bitrate: 8_192_000, delivery: 'remux' }],
     qualityOptions: [{ id: 'auto', label: 'Auto', height: null }, { id: '720p', label: '720p', height: 720 }],
     ...overrides,
@@ -24,13 +25,13 @@ describe('credential-free video playback plans', () => {
     const parsed = parseVideoPlaybackPlan(plan());
     expect(parsed).toMatchObject({
       streamUrl: '/api/media/stream/item-1?quality=auto&source=source-1',
-      delivery: 'remux', adaptive: true, quality: 'auto',
+      delivery: 'remux', adaptive: false, quality: 'auto',
       source: { id: 'source-1', height: 1080 },
       output: { height: 1080 },
       audio: { selectedStreamIndex: 1, surroundAvailable: true, stereoFallback: false },
     });
-    expect(playbackStatusLabel(parsed!)).toBe('Adaptive · Remux · 1080p · 8.2 Mbps');
-    expect(playbackStatusLabel(parsed!, parsed!.variants[0])).toBe('Adaptive · Remux · 1080p · 8.2 Mbps');
+    expect(playbackStatusLabel(parsed!)).toBe('Remux · 1080p · 8.2 Mbps');
+    expect(playbackStatusLabel(parsed!, parsed!.variants[0])).toBe('Remux · 1080p · 8.2 Mbps');
   });
 
   it('rejects cross-origin, credential-bearing and malformed stream targets', () => {
@@ -38,6 +39,7 @@ describe('credential-free video playback plans', () => {
     expect(parseVideoPlaybackPlan(plan({ streamUrl: '/api/media/stream/item?api_key=secret' }))).toBeNull();
     expect(parseVideoPlaybackPlan(plan({ streamUrl: '/api/media/stream/item?token=secret' }))).toBeNull();
     expect(parseVideoPlaybackPlan(plan({ delivery: 'magic' }))).toBeNull();
+    expect(parseVideoPlaybackPlan(plan({ playSessionId: 'not-a-server-session' }))).toBeNull();
   });
 
   it('reports truthful direct-play and transcode status', () => {

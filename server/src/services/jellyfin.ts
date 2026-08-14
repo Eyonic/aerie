@@ -353,6 +353,18 @@ export async function videoPlaybackSources(id: string, request?: PlaybackRequest
   return normalizeVideoSources(response?.MediaSources);
 }
 
+/** Tell Jellyfin that an Aerie HLS session is over so its VOD transcode does
+ * not keep consuming a hardware encoder after the browser disconnects. */
+export async function stopVideoPlayback(id: string, playSessionId: string): Promise<void> {
+  const url = new URL(`${base()}/Sessions/Playing/Stopped`);
+  await jfVoid(url, {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ItemId: id, PlaySessionId: playSessionId }),
+    timeoutMs: 10_000,
+  });
+}
+
 export function directSubtitleUrl(id: string, mediaSourceId: string, index: number): string {
   return `${base()}/Videos/${id}/${mediaSourceId}/Subtitles/${index}/0/Stream.vtt?api_key=${key()}`;
 }

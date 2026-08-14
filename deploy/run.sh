@@ -21,6 +21,7 @@ AERIE_UID="${AERIE_UID:-99}"
 AERIE_GID="${AERIE_GID:-100}"
 DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-120}"
 EXPECTED_VERSION="${EXPECTED_VERSION:-}"
+AERIE_STEREO_ENABLED="${AERIE_STEREO_ENABLED:-0}"
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
 command -v realpath >/dev/null 2>&1 || die "realpath is required for safe path validation"
@@ -46,6 +47,10 @@ case "$DEPLOY_HEALTH_TIMEOUT" in
   *[!0-9]*|"") die "DEPLOY_HEALTH_TIMEOUT must be a number of seconds" ;;
 esac
 [ "$DEPLOY_HEALTH_TIMEOUT" -ge 30 ] || die "DEPLOY_HEALTH_TIMEOUT must be at least 30 seconds"
+case "$AERIE_STEREO_ENABLED" in 0|1) ;; *) die "AERIE_STEREO_ENABLED must be 0 or 1" ;; esac
+if [ "$AERIE_STEREO_ENABLED" -eq 1 ]; then
+  command -v nvidia-smi >/dev/null 2>&1 || die "3D is enabled but nvidia-smi is unavailable on the host"
+fi
 
 # Refuse a stale or mixed source tree before generating live configuration or
 # asking Docker to build. The source hash labels the exact server/web inputs.
@@ -194,8 +199,10 @@ create_application_container() {
   local private_canary="$4"
   local -a publish_args=()
   local -a canary_args=()
+  local -a gpu_args=()
   if [ "$publish" -eq 1 ]; then publish_args=(-p 8200:8200); fi
   if [ "$private_canary" -eq 1 ]; then canary_args=(-e AERIE_PRIVATE_CANARY=1); fi
+  if [ "$AERIE_STEREO_ENABLED" -eq 1 ]; then gpu_args=(--gpus all); fi
   docker create --name "$name" --restart "$restart_policy" \
     --label "org.aerie.deploy-id=$BUILD_ID" \
     --label "org.opencontainers.image.version=$EXPECTED_VERSION" \
@@ -215,6 +222,7 @@ create_application_container() {
     --health-retries 3 \
     "${publish_args[@]}" \
     "${canary_args[@]}" \
+    "${gpu_args[@]}" \
     --env-file "$APPDIR/aerie.env" \
     -v "$APPDIR/data:/data:rw" \
     -v "$APPDIR/files:/files:rw" \

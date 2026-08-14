@@ -1,6 +1,8 @@
 // Cast to TV — server-side Google Cast (works from any client, incl. the app).
 import { Router } from 'express';
 import { pipeline, Readable, Transform } from 'node:stream';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { findUserById, rowToUser, type AuthedRequest } from '../lib/auth.js';
 import { config } from '../config.js';
 import { audit } from '../lib/db.js';
@@ -42,7 +44,7 @@ r.get('/devices', async (req, res, next) => {
 
 r.post('/play', async (req: AuthedRequest, res, next) => {
   try {
-    const { ip, itemId, positionSec } = req.body || {};
+    const { ip, itemId, positionSec, stereoId } = req.body || {};
     const requestedGeneration = optionalControllerGeneration(req.body?.controllerGeneration);
     if (!isPrivateLanIp(String(ip || '')) || !itemId) return res.status(400).json({ error: 'missing_device_or_item' });
     if (!(await cast.isKnownDevice(String(ip)))) return res.status(400).json({ error: 'unknown_device' });
@@ -53,20 +55,33 @@ r.post('/play', async (req: AuthedRequest, res, next) => {
     const subtitle = (item as any).seriesName
       ? `${(item as any).seriesName} · S${(item as any).seasonNumber}E${(item as any).episodeNumber}`
       : (item.year ? String(item.year) : '');
-    const source = await jellyfin.castSource(String(itemId), startSec);
-    const streamToken = cast.mintStreamToken(source.url, source.contentType, req.user!.id, feature);
+    let source: { url: string; contentType: string; canSeek: boolean };
+    let streamToken: string;
+    if (stereoId) {
+      const stereo = await import('../services/stereo.js');
+      const rendition = stereo.ownedRendition(String(stereoId), req.user!.id, String(itemId));
+      if (!rendition || rendition.kind !== 'full') return res.status(404).json({ error: 'stereo_rendition_not_found' });
+      const file = stereo.castRenditionPath(rendition);
+      try { await fsp.access(file); }
+      catch { return res.status(409).json({ error: 'stereo_cast_copy_unavailable' }); }
+      streamToken = cast.mintLocalStreamToken(file, 'video/mp4', req.user!.id, feature);
+      source = { url: file, contentType: 'video/mp4', canSeek: true };
+    } else {
+      source = await jellyfin.castSource(String(itemId), startSec);
+      streamToken = cast.mintStreamToken(source.url, source.contentType, req.user!.id, feature);
+    }
     const artToken = cast.mintStreamToken(jellyfin.directImageUrl(String(itemId)), 'image/jpeg', req.user!.id, feature);
     const controllerGeneration = await cast.play(String(ip), {
       url: `${lanBase()}/api/cast-stream/${streamToken}.mp4`,
       contentType: source.contentType,
-      title,
+      title: stereoId ? `${title} · Red/cyan 3D` : title,
       subtitle,
       imageUrl: `${lanBase()}/api/cast-stream/${artToken}`,
       // Transcoded streams resume via StartTimeTicks server-side; the TV's own
       // timeline then starts at 0 and the client compensates with `offset`.
       startTime: source.canSeek ? startSec : 0,
     }, req.user!.id, req.user!.role === 'admin', requestedGeneration);
-    audit(req.user!.id, req.user!.username, 'cast_play', `${itemId} -> ${ip}`);
+    audit(req.user!.id, req.user!.username, 'cast_play', `${itemId} -> ${ip}`, req.ip, stereoId ? { stereo: true } : undefined);
     res.json({ ok: true, canSeek: source.canSeek, offset: source.canSeek ? 0 : startSec, controllerGeneration });
   } catch (e) { next(e); }
 });
@@ -181,6 +196,22 @@ castStreamRouter.get('/:token', async (req, res) => {
       catch { return false; }
     };
     if (!authorized()) return res.status(404).end();
+    if (t.localPath) {
+      const expectedRoot = path.resolve(config.stereoDir);
+      const target = path.resolve(t.localPath);
+      const relative = path.relative(expectedRoot, target);
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return res.status(404).end();
+      try {
+        const stat = await fsp.stat(target);
+        if (!stat.isFile()) return res.status(404).end();
+      } catch { return res.status(404).end(); }
+      res.setHeader('Content-Type', t.contentType);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Accept-Ranges', 'bytes');
+      return res.sendFile(target, error => {
+        if (error && !res.headersSent) res.status((error as any).statusCode || 500).end();
+      });
+    }
     const upstream = new URL(t.url);
     const allowedOrigins = [config.jellyfin.url, config.audiobookshelf.url].flatMap(value => {
       try { return value ? [new URL(value).origin] : []; } catch { return []; }

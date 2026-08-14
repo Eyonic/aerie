@@ -125,7 +125,6 @@ function waitForRead(reader, idleMs, signal) {
     };
     const onAbort = () => finish(reject, signalError(signal, new Error('request_aborted')));
     const timer = setTimeout(() => finish(reject, new Error('response_idle_timeout')), idleMs);
-    timer.unref?.();
     if (signal?.aborted) return onAbort();
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     reader.read().then(value => finish(resolve, value), error => finish(reject, error));
@@ -174,7 +173,6 @@ function createIdleAbort(idleMs, code) {
     clearTimeout(timer);
     if (controller.signal.aborted) return;
     timer = setTimeout(() => controller.abort(new Error(code)), idleMs);
-    timer.unref?.();
   };
   const stop = () => clearTimeout(timer);
   touch();
@@ -195,7 +193,6 @@ function createDownloadMonitor(maxBytes, idleMs = TRANSFER_IDLE_MS) {
   const arm = () => {
     clearTimeout(timer);
     timer = setTimeout(() => monitor.destroy(new Error('download_idle_timeout')), idleMs);
-    timer.unref?.();
   };
   monitor.once('close', () => clearTimeout(timer));
   arm();

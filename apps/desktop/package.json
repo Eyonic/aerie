@@ -1,7 +1,7 @@
 {
   "name": "aerie-desktop",
-  "version": "1.8.3",
-  "aerieBuild": 13,
+  "version": "1.9.1",
+  "aerieBuild": 15,
   "license": "MIT",
   "description": "Aerie — your private cloud, on your desktop",
   "author": "Aerie contributors",

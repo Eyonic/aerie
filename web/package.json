@@ -1,7 +1,7 @@
 {
   "name": "aerie-web",
   "private": true,
-  "version": "1.8.3",
+  "version": "1.9.1",
   "description": "Aerie web app",
   "license": "MIT",
   "repository": {

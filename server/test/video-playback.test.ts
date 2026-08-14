@@ -42,6 +42,7 @@ test('playback query defaults are conservative and all inputs are bounded', () =
     quality: '1080p', audioStream: '7', audioChannels: '6', containers: 'webm,mp4',
     videoCodecs: 'vp9,h264', audioCodecs: 'opus,aac', maxWidth: '3840', maxHeight: '2160',
     maxBitrate: '30000000', direct: '0', native: '1', source: 'version:uhd-1',
+    playSession: '0123456789abcdef0123456789abcdef',
   });
   assert.equal(parsed.quality, '1080p');
   assert.equal(parsed.audioStreamIndex, 7);
@@ -49,9 +50,11 @@ test('playback query defaults are conservative and all inputs are bounded', () =
   assert.equal(parsed.capabilities.allowDirectPlay, false);
   assert.equal(parsed.nativeHls, true);
   assert.equal(parsed.sourceId, 'version:uhd-1');
+  assert.equal(parsed.playSessionId, '0123456789abcdef0123456789abcdef');
   for (const invalid of [
     { quality: '8k' }, { audioStream: '' }, { audioChannels: '4' }, { maxBitrate: '499999' },
     { containers: 'mkv' }, { videoCodecs: 'mpeg2' }, { source: '../other' }, { direct: 'yes' },
+    { playSession: 'predictable-or-malformed' },
     { quality: ['auto', '720p'] },
   ]) assert.throws(() => request(invalid), /invalid_playback_options/);
 });
@@ -130,24 +133,34 @@ test('quality caps and unsupported video codecs produce bounded transcodes', () 
   assert.deepEqual(plan.variants.map(variant => variant.height), [720]);
 });
 
-test('automatic HLS exposes a real ascending bitrate ladder with mixed processing status', () => {
+test('automatic HLS selects one bounded rendition so one player owns at most one encoder job', () => {
   const remuxable = source({ containers: ['mkv'] });
-  const req = request({ direct: '0', quality: 'auto' });
+  const req = request({ direct: '0', quality: 'auto', playSession: '0123456789abcdef0123456789abcdef' });
   const variants = playbackVariants(remuxable, req);
-  assert.deepEqual(variants.map(variant => variant.height), [360, 480, 720, 1080]);
-  assert.ok(variants.every((variant, index) => index === 0 || variant.bitrate > variants[index - 1].bitrate));
-  assert.equal(variants.at(-1)?.delivery, 'remux');
-  assert.ok(variants.slice(0, -1).every(variant => variant.delivery === 'transcode'));
+  assert.deepEqual(variants.map(variant => variant.height), [1080]);
+  assert.equal(variants[0].delivery, 'remux');
   const master = adaptiveMasterPlaylist('movie-1', remuxable, req, variants);
   assert.ok(master.startsWith('#EXTM3U\n'));
-  assert.equal((master.match(/#EXT-X-STREAM-INF/g) || []).length, 4);
+  assert.equal((master.match(/#EXT-X-STREAM-INF/g) || []).length, 1);
   assert.ok(master.includes('/api/media/stream/movie-1?'));
+  assert.ok(master.includes('playSession=0123456789abcdef0123456789abcdef'));
   assert.equal(master.includes('api_key'), false);
   assert.equal(master.includes('jellyfin'), false);
-  assert.equal(variantFromRequest(remuxable, req, '720').height, 720);
+  assert.equal(variantFromRequest(remuxable, req, '1080').height, 1080);
+  assert.throws(() => variantFromRequest(remuxable, req, '720'), /invalid_playback_options/);
   assert.throws(() => variantFromRequest(remuxable, req, '900'), /invalid_playback_options/);
   const stereoOnSurroundHardware = playbackVariants(remuxable, request({ direct: '0', audioChannels: '6' }));
   assert.equal(stereoOnSurroundHardware.at(-1)?.bitrate, 8_192_000, 'Stereo does not reserve a wasteful 5.1 bitrate');
+
+  const hevc = source({
+    containers: ['mkv'],
+    video: { ...source().video, codec: 'hevc', bitDepth: 10 },
+  });
+  const plan = buildPlaybackPlan('movie-hevc', [hevc], req);
+  assert.equal(plan.adaptive, false);
+  assert.equal(plan.variants.length, 1);
+  assert.equal(plan.playSessionId, '0123456789abcdef0123456789abcdef');
+  assert.match(plan.streamUrl, /playSession=0123456789abcdef0123456789abcdef/);
 });
 
 test('the best compatible alternate source is selected without trusting arbitrary source ids', () => {

@@ -52,7 +52,10 @@ mock.module(new URL('../src/services/outbound-http.js', import.meta.url).href, {
   namedExports: {
     OutboundHttpError: TestOutboundError,
     outboundJson,
-    outboundVoid: async () => response(undefined, 204),
+    outboundVoid: async (value: string | URL, options: any = {}) => {
+      calls.push({ url: String(value), options });
+      return response(undefined, 204);
+    },
   },
 });
 
@@ -114,6 +117,18 @@ test('audio track metadata includes bounded channel and bitrate status', async (
   assert.equal(alternate.audio[0].index, 3);
   assert.equal(alternate.audio[0].channels, 2);
   await assert.rejects(jellyfin.mediaStreams('movie-1', 'not-a-source'), /invalid_media_source/);
+});
+
+test('playback stop reports the exact bounded session to Jellyfin without query credentials', async () => {
+  await jellyfin.stopVideoPlayback('movie-1', '0123456789abcdef0123456789abcdef');
+  const call = calls.find(entry => entry.url.includes('/Sessions/Playing/Stopped'))!;
+  assert.ok(call);
+  assert.equal(call.options.method, 'POST');
+  assert.equal(call.options.headers['X-Emby-Token'], 'server-only-key');
+  assert.deepEqual(JSON.parse(call.options.body), {
+    ItemId: 'movie-1', PlaySessionId: '0123456789abcdef0123456789abcdef',
+  });
+  assert.equal(call.url.includes('server-only-key'), false);
 });
 
 test.after(() => mock.reset());

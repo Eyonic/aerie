@@ -26,6 +26,10 @@ import {
 
 const r = Router();
 const hlsCapabilities = new HlsCapabilityStore(config.jwtSecret);
+// Jellyfin emits VOD playlists containing every segment. Long recordings and
+// high-frame-rate media can legitimately exceed the old 2 MiB ceiling, while
+// 8 MiB remains a strict authenticated-response bound.
+const MAX_HLS_PLAYLIST_BYTES = 8 * 1024 * 1024;
 const itemTypeCache = new Map<string, { type: string; expires: number }>();
 function featureForType(type: string): 'videos' | 'movies' | 'tv' | 'music' {
   if (type === 'Movie') return 'movies';
@@ -408,9 +412,10 @@ function jellyfinHlsMaster(id: string, source: VideoMediaSource, request: Playba
   target.searchParams.set('EnableAutoStreamCopy', 'True');
   target.searchParams.set('AllowVideoStreamCopy', 'True');
   target.searchParams.set('AllowAudioStreamCopy', 'True');
-  // A distinct session is required for audio-track and quality changes; Jellyfin
-  // otherwise may attach to an older transcode with different parameters.
-  target.searchParams.set('PlaySessionId', crypto.randomBytes(8).toString('hex'));
+  // Every request in one player load shares a server-issued session. Randomizing
+  // this per playlist/variant leaves orphaned FFmpeg jobs behind and prevents
+  // Jellyfin from retiring the previous job during a quality or item change.
+  target.searchParams.set('PlaySessionId', request.playSessionId || crypto.randomBytes(16).toString('hex'));
   if (!request.nativeHls) target.searchParams.set('BreakOnNonKeyFrames', 'True');
   if (request.audioStreamIndex !== null) target.searchParams.set('AudioStreamIndex', String(request.audioStreamIndex));
   return target;
@@ -428,7 +433,7 @@ async function sendJellyfinHls(req: AuthedRequest, res: any, id: string, source:
   request: PlaybackRequest, variant: PlaybackVariant, mediaPlaylist: boolean) {
   const base = jf.jellyfinBase();
   const masterUrl = jellyfinHlsMaster(id, source, request, variant);
-  const upstream = await mediaText(masterUrl, base, { timeoutMs: 15_000, maxBytes: 2 * 1024 * 1024, requireOk: false });
+  const upstream = await mediaText(masterUrl, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
   if (upstream.status < 200 || upstream.status >= 300) {
     if (upstream.status === 404) progress.remove(req.user!.id, id);
     return res.status(upstream.status === 404 ? 404 : 503).json({ error: 'stream_unavailable' });
@@ -443,7 +448,7 @@ async function sendJellyfinHls(req: AuthedRequest, res: any, id: string, source:
     // are added back for the one upstream fetch.
     const clean = credentialFreeHlsTarget(child, base, id, source.id);
     const authenticated = withJellyfinHlsAuth(clean, jf.jellyfinKey());
-    const media = await mediaText(authenticated, base, { timeoutMs: 15_000, maxBytes: 2 * 1024 * 1024, requireOk: false });
+    const media = await mediaText(authenticated, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
     if (media.status < 200 || media.status >= 300) {
       if (media.status === 404) progress.remove(req.user!.id, id);
       return res.status(media.status === 404 ? 404 : 503).json({ error: 'stream_unavailable' });
@@ -468,9 +473,23 @@ r.get('/playback/:id', async (req: AuthedRequest, res, next) => {
   try {
     const id = String(req.params.id);
     const request = playbackRequest(req);
+    request.playSessionId = crypto.randomBytes(16).toString('hex');
     const sources = await jf.videoPlaybackSources(id, request);
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildPlaybackPlan(id, sources, request));
+  } catch (e) { next(e); }
+});
+
+// Retire Jellyfin's transcode as soon as the Aerie player changes source or
+// closes. Transport cancellation alone is insufficient for Jellyfin VOD HLS:
+// FFmpeg can otherwise continue encoding the entire movie with no viewer.
+r.post('/playback/:id/stop', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id);
+    const playSessionId = parsePlaybackRequest({ playSession: req.body?.playSessionId }).playSessionId;
+    if (!playSessionId) return res.status(400).json({ error: 'invalid_playback_options' });
+    await jf.stopVideoPlayback(id, playSessionId);
+    res.json({ ok: true });
   } catch (e) { next(e); }
 });
 
@@ -492,7 +511,7 @@ r.get('/direct/:id', async (req: AuthedRequest, res, next) => {
   } catch (e) { next(e); }
 });
 
-// Stream entrypoint: video -> adaptive/limited rewritten HLS; audio -> progressive stream.
+// Stream entrypoint: video -> one bounded rewritten HLS rendition; audio -> progressive stream.
 r.get('/stream/:id', async (req: AuthedRequest, res, next) => {
   try {
     const id = String(req.params.id);
@@ -540,7 +559,7 @@ r.get('/hls/:id', async (req: AuthedRequest, res, next) => {
     const mediaSourceId = target.searchParams.get('MediaSourceId') || id;
     const isPlaylist = target.pathname.endsWith('.m3u8');
     if (isPlaylist) {
-      const upstream = await mediaText(abs, base, { timeoutMs: 15_000, maxBytes: 2 * 1024 * 1024, requireOk: false });
+      const upstream = await mediaText(abs, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
       if (upstream.status < 200 || upstream.status >= 300) {
         if (upstream.status === 404) progress.remove(req.user!.id, id);
         return res.status(upstream.status === 404 ? 404 : 503).end();

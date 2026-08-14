@@ -148,6 +148,7 @@ async function req<T>(method: string, path: string, body?: any, opts: {
   form?: FormData;
   signal?: AbortSignal;
   surviveAccountChange?: boolean;
+  keepalive?: boolean;
 } = {}, nativeRetry = true): Promise<T> {
   const account = opts.surviveAccountChange ? null : captureAccountGeneration();
   const headers: Record<string, string> = {};
@@ -156,7 +157,7 @@ async function req<T>(method: string, path: string, body?: any, opts: {
   if (opts.form) { payload = opts.form; }
   else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
   const signal = account ? accountSignal(opts.signal, account.signal) : opts.signal;
-  const res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin', signal });
+  const res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin', signal, keepalive: opts.keepalive });
   if (account) assertAccountGeneration(account.generation);
   if (res.status === 401 && !path.includes('/auth/')) {
     // Paired native clients use short-lived, proof-bound sessions. Renew once
@@ -411,6 +412,9 @@ export const api = {
       for (const [key, value] of Object.entries(query)) params.set(key, String(value));
       return req<VideoPlaybackPlan>('GET', `/api/media/playback/${id}${params.size ? `?${params}` : ''}`);
     },
+    stopPlayback: (id: string, playSessionId: string) => req<{ ok: true }>(
+      'POST', `/api/media/playback/${id}/stop`, { playSessionId }, { keepalive: true },
+    ),
     subtitleUrl: (url: string) => api.url(url),
     search: (q: string) => req<MediaItem[]>('GET', `/api/media/search?q=${encodeURIComponent(q)}`).then(tokMediaList),
     streamUrl: (id: string, audio = false) => api.url(`/api/media/stream/${id}${audio ? '?audio=1' : ''}`),
@@ -448,6 +452,26 @@ export const api = {
     active: (itemId: string) => req<{ job: { id: string; action: string; status: string; progress: number } | null }>('GET', `/api/subtitles/active/${itemId}`),
     fileUrl: (id: string) => api.url(`/api/subtitles/file/${id}`),
     remove: (id: string) => req('DELETE', `/api/subtitles/${id}`),
+  },
+
+  // ---- removable red/cyan 3D renditions ----
+  stereo: {
+    status: () => req<{ available: boolean; profile: string }>('GET', '/api/stereo/status'),
+    list: (itemId: string) => req<{
+      available: boolean;
+      renditions: { id: string; itemId: string; kind: 'preview' | 'full'; profile: string; startSec: number; durationSec: number; sizeBytes: number; createdAt: string }[];
+    }>('GET', `/api/stereo/item/${itemId}`),
+    generate: (itemId: string, kind: 'preview' | 'full', startSec = 0) =>
+      req<{ jobId: string; kind: 'preview' | 'full' }>('POST', '/api/stereo/generate', { itemId, kind, startSec }),
+    active: (itemId: string) => req<{ job: { id: string; kind: 'preview' | 'full'; status: string; progress: number } | null }>(
+      'GET', `/api/stereo/active/${itemId}`,
+    ),
+    job: (id: string) => req<{ id: string; kind: 'preview' | 'full'; status: string; progress: number; error?: string; renditionId?: string }>(
+      'GET', `/api/stereo/job/${id}`,
+    ),
+    cancel: (id: string) => req<{ ok: true }>('POST', `/api/stereo/job/${id}/cancel`),
+    fileUrl: (id: string) => api.url(`/api/stereo/file/${id}`),
+    remove: (id: string) => req<{ ok: true }>('DELETE', `/api/stereo/${id}`),
   },
 
   // ---- photos ----
@@ -675,9 +699,9 @@ export const api = {
   // ---- Cast to TV (server-side Google Cast — works from the app too) ----
   cast: {
     devices: (refresh = false) => req<{ ip: string; name: string }[]>('GET', `/api/cast/devices${refresh ? '?refresh=1' : ''}`),
-    play: (ip: string, itemId: string, positionSec = 0, controllerGeneration?: string) =>
+    play: (ip: string, itemId: string, positionSec = 0, controllerGeneration?: string, stereoId?: string) =>
       req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>('POST', '/api/cast/play', {
-        ip, itemId, positionSec, ...(controllerGeneration ? { controllerGeneration } : {}),
+        ip, itemId, positionSec, ...(controllerGeneration ? { controllerGeneration } : {}), ...(stereoId ? { stereoId } : {}),
       }),
     playAudio: (ip: string, track: { source: 'jellyfin' | 'audiobookshelf'; itemId: string; fileId?: string }, positionSec = 0,
       controllerGeneration?: string) => req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>(

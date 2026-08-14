@@ -4,15 +4,28 @@
 // Licensed under the MIT License (see THIRD_PARTY_NOTICES.md).
 // SPDX-License-Identifier: MIT
 //
-// Client-side GPU video upscaling (1080p → 2K) — AMD FidelityFX Super
+// Client-side GPU video upscaling (1080p → 2K/4K) — AMD FidelityFX Super
 // Resolution 1.0 (EASU upscale + RCAS sharpen) ported to WebGL2 GLSL.
 // The server keeps streaming the original bits untouched; every decoded
-// <video> frame is re-rendered by the VIEWER's own GPU onto a 2560×1440
+// <video> frame is re-rendered by the VIEWER's own GPU onto a 1440p/2160p
 // canvas. Desktop-only by design (phone GPUs + WebViews don't keep up).
 
-const TARGET_W = 2560;
-const TARGET_H = 1440;
+export type UpscaleTarget = '2k' | '4k';
+
+const TARGETS: Record<UpscaleTarget, { width: number; height: number }> = {
+  '2k': { width: 2560, height: 1440 },
+  '4k': { width: 3840, height: 2160 },
+};
 const RCAS_SHARPNESS = 0.2; // FSR scale: 0 = sharpest; 0.2 is AMD's film default
+
+export function upscaleDimensions(sw: number, sh: number, target: UpscaleTarget): { width: number; height: number } {
+  if (!Number.isFinite(sw) || !Number.isFinite(sh) || sw <= 0 || sh <= 0) return { width: 0, height: 0 };
+  const bounds = TARGETS[target];
+  // Preserve cinemascope/4:3 geometry and never turn a native higher-resolution
+  // source into a downscale merely because the viewer selected an upscale mode.
+  const scale = Math.max(1, Math.min(bounds.width / sw, bounds.height / sh));
+  return { width: Math.round(sw * scale), height: Math.round(sh * scale) };
+}
 
 const VERT = `#version 300 es
 precision highp float;
@@ -218,7 +231,7 @@ export class VideoUpscaler {
   private vfc = 0;
   private raf = 0;
 
-  constructor(private video: HTMLVideoElement, private canvas: HTMLCanvasElement) {
+  constructor(private video: HTMLVideoElement, private canvas: HTMLCanvasElement, private target: UpscaleTarget = '2k') {
     const gl = canvas.getContext('webgl2', {
       alpha: false, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: false, powerPreference: 'high-performance',
@@ -247,7 +260,12 @@ export class VideoUpscaler {
   start() {
     if (this.running) return;
     this.running = true;
-    this.draw();
+    try { this.draw(); }
+    catch (error) {
+      this.stop();
+      this.onError?.(String((error as Error)?.message || error));
+      return;
+    }
     this.schedule();
   }
 
@@ -277,17 +295,25 @@ export class VideoUpscaler {
 
   private frame() {
     if (!this.running) return;
-    this.draw();
+    try { this.draw(); }
+    catch (error) {
+      this.stop();
+      this.onError?.(String((error as Error)?.message || error));
+      return;
+    }
     this.schedule();
   }
 
   private resize(sw: number, sh: number) {
     const gl = this.gl;
     this.sw = sw; this.sh = sh;
-    // 2K target; never downscale (a >1440p source just passes through 1:1).
-    const scale = Math.max(1, Math.min(TARGET_W / sw, TARGET_H / sh));
-    this.dw = Math.round(sw * scale);
-    this.dh = Math.round(sh * scale);
+    const output = upscaleDimensions(sw, sh, this.target);
+    this.dw = output.width;
+    this.dh = output.height;
+    const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
+    if (!this.dw || !this.dh || this.dw > maxTextureSize || this.dh > maxTextureSize) {
+      throw new Error(`${this.target.toUpperCase()} output exceeds this GPU's texture limit`);
+    }
     this.canvas.width = this.dw;
     this.canvas.height = this.dh;
     gl.bindTexture(gl.TEXTURE_2D, this.midTex);
