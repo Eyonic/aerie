@@ -1,23 +1,30 @@
 // Reusable media components: poster/cover cards, horizontal rails, and a
 // fullscreen HLS video player. Shared by Movies, TV, Videos, Music.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from '../lib/icons';
 import { cx, ticksToTime, formatDuration } from '../lib/utils';
 import { api } from '../lib/api';
 import type { MediaItem, TranslationCapabilities, TranslationPreferences } from '../lib/model';
 import { toast, useAuth, usePlayer } from '../lib/store';
-import { Spinner } from './ui';
+import { Menu, railStyle, Spinner } from './ui';
 import { VideoUpscaler, upscaleSupported, type UpscaleTarget } from '../lib/upscaler';
-import { publicUrlSync } from '../lib/serverinfo';
 import { imageSrcSet } from '../lib/images';
 import { downloads } from '../lib/downloads';
-import { episodeNeighbors, episodeNumberLabel, orderEpisodes } from '../lib/episodes';
+import { episodeCode, episodeNeighbors, episodeNumberLabel, episodeRange, episodeWatched, orderEpisodes } from '../lib/episodes';
 import { applyPlaybackRate, playbackRateLabel, stepPlaybackRate, VIDEO_PLAYBACK_RATES } from '../lib/playback-rate';
+import { ownsDialogKey } from '../lib/dialog-stack';
+import { tapSide, TouchTaps } from '../lib/touch-taps';
+import { useBackToClose } from '../lib/back-close';
+import { freshResumeItem, type PlaybackCloseProgress } from '../lib/playback-progress';
 import { popupNavigationIndex, popupTabNavigationIndex, usePlayerDialog, usePopupFocusReturn, type PopupNavigationKey } from '../lib/player-dialog';
-import { resolveStreamReloadIntent, whenMediaMetadataReady, type StreamReloadIntent } from '../lib/media-lifecycle';
+import { rewoundPosition } from '../lib/resume-rewind';
+import { VideoSession, type HlsClass, type VideoSessionHost } from '../lib/video-session';
 import { loadVideoVolume, saveVideoVolume, type VideoVolumePreference } from '../lib/video-volume';
+import { currentHlsEnvironment, preferNativeHls } from '../lib/native-hls';
+import { browserEfficientVideoCodecs, noteDecoderTrouble } from '../lib/decode-capabilities';
 import {
+  castTotalSeconds,
   castProgressSnapshot,
   episodeProgressSnapshot,
   episodeResumeSeconds,
@@ -26,6 +33,7 @@ import {
   type CastPlaybackResponse,
   type EpisodeSessionProgress,
 } from '../lib/cast-episode';
+import { CAST_DEVICES_CHANGED, castErrorText, noCastDeviceText } from '../lib/castError';
 import { beginCastLoad, ownsCastLoad, releaseCastLoad, type CastLoadLease } from '../lib/cast-load-lease';
 import {
   activeVideoChapterIndex,
@@ -34,21 +42,24 @@ import {
   loadVideoPlaybackPreferences,
   matcherForTrack,
   normalizeTrackLanguage,
+  sameTrackLabel,
   parseVideoPlaybackPreferences,
   sanitizeVideoChapters,
   saveVideoPlaybackPreferences,
   selectPreferredAudioTrack,
-  selectPreferredSubtitleTrack,
+  burnSubtitleIndex, matcherForPickedSubtitle, selectPreferredSubtitleTrack,
   type SubtitleAppearance,
   type SubtitleMode,
   type VideoChapter,
   type VideoPlaybackPreferences,
 } from '../lib/video-preferences';
+import { subtitleCueText } from '../lib/media-tracks';
+import { useImagePriority } from '../lib/image-priority';
 import {
   PLAYBACK_QUALITY_IDS,
-  parseVideoPlaybackPlan,
   playbackStatusLabel,
-  playbackVariantForHlsLevel,
+  displayPlaybackLimits,
+  autoBitrateCap,
   type PlaybackVariant,
   type PlaybackQuality,
   type VideoPlaybackPlan,
@@ -60,6 +71,14 @@ import {
 const UPSCALE_PLATFORM = typeof navigator !== 'undefined'
   && /Windows NT|Linux/.test(navigator.userAgent)
   && !/Android|Mobile/.test(navigator.userAgent);
+
+/** Preview above the seek bar. Waits for the pointer to rest: every frame passed
+ * on the way would otherwise queue up on the server, ahead of the one wanted. */
+function SeekFrame({ src }: { src: string }) {
+  const [shown, setShown] = useState(src);
+  useEffect(() => { const timer = setTimeout(() => setShown(src), 100); return () => clearTimeout(timer); }, [src]);
+  return <img src={shown} alt="" className="w-40 aspect-video object-cover rounded-lg border border-edge bg-black shadow-float" />;
+}
 
 let automaticAudioChannelsProbe: Promise<2 | 6> | null = null;
 function automaticAudioChannels(): Promise<2 | 6> {
@@ -89,10 +108,15 @@ function browserPlaybackQuery(video: HTMLVideoElement, nativeHls: boolean, audio
   const containers = [
     ...(supports('video/mp4') ? ['mp4', 'm4v', 'mov'] : []),
     ...(supports('video/webm') ? ['webm'] : []),
+    // Stream v2: Chrome/Edge (and newer Firefox) play Matroska directly; probe it with a real codec.
+    ...(supports('video/x-matroska; codecs="avc1.640028"') ? ['mkv'] : []),
   ];
   const videoCodecs = [
     ...(supports('video/mp4; codecs="avc1.42E01E"') ? ['h264'] : []),
-    ...(supports('video/mp4; codecs="hvc1"') ? ['hevc'] : []),
+    // Stream v2: HEVC is remuxed as-is, so require Main10 up to 4K (most library HEVC is 10-bit); hls.js goes
+    // through MSE, native HLS (Safari) through the element. A browser that fails this gets the H.264 transcode.
+    ...(supports('video/mp4; codecs="hvc1.2.4.L153.B0"')
+      && (nativeHls || !window.MediaSource || MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"')) ? ['hevc'] : []),
     ...(supports('video/webm; codecs="vp9"') || supports('video/mp4; codecs="vp09.00.10.08"') ? ['vp9'] : []),
     ...(supports('video/mp4; codecs="av01.0.05M.08"') || supports('video/webm; codecs="av1"') ? ['av1'] : []),
   ];
@@ -106,15 +130,14 @@ function browserPlaybackQuery(video: HTMLVideoElement, nativeHls: boolean, audio
     ...(supportsAudio('audio/mp4; codecs="ec-3"') ? ['eac3'] : []),
   ];
   const pixelRatio = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-  const maxWidth = Math.max(320, Math.min(7680, Math.round((window.screen?.width || window.innerWidth || 1920) * pixelRatio)));
-  const maxHeight = Math.max(240, Math.min(4320, Math.round((window.screen?.height || window.innerHeight || 1080) * pixelRatio)));
-  const measuredDownlink = Number((navigator as any).connection?.downlink);
-  // Auto is a single reliable Jellyfin rendition. Give it a bounded network
-  // target instead of creating several simultaneous GPU transcodes and letting
-  // the browser race them. Explicit quality choices remove this ceiling below.
-  const maxBitrate = Number.isFinite(measuredDownlink) && measuredDownlink > 0
-    ? Math.max(1_000_000, Math.min(80_000_000, Math.round(measuredDownlink * 800_000)))
-    : 20_000_000;
+  const display = displayPlaybackLimits(window.screen?.width || window.innerWidth || 1920,
+    window.screen?.height || window.innerHeight || 1080, pixelRatio);
+  const maxWidth = display.maxWidth;
+  const maxHeight = display.maxHeight;
+  // No guess from the browser's bandwidth estimate (see autoBitrateCap): Auto
+  // starts at the best rendition the display allows; only Data Saver caps it.
+  // Explicit quality choices remove this ceiling below.
+  const maxBitrate = autoBitrateCap((navigator as any).connection);
   return {
     containers: (containers.length ? containers : ['mp4', 'm4v', 'mov']).join(','),
     videoCodecs: (videoCodecs.length ? videoCodecs : ['h264']).join(','),
@@ -122,15 +145,16 @@ function browserPlaybackQuery(video: HTMLVideoElement, nativeHls: boolean, audio
     audioChannels,
     maxWidth,
     maxHeight,
-    maxBitrate,
+    ...(maxBitrate ? { maxBitrate } : {}),
     direct: 1,
     native: nativeHls ? 1 : 0,
   };
 }
 
 function translatedLanguageName(code: string): string {
-  try { return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code; }
-  catch { return code; }
+  let name = code;
+  try { name = new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code; } catch { /* already a name */ }
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 function subtitleJobError(value: unknown): string {
@@ -145,28 +169,74 @@ function subtitleJobError(value: unknown): string {
 
 export function PosterCard({ item, onClick, aspect = 'portrait' }: { item: MediaItem; onClick?: () => void; aspect?: 'portrait' | 'landscape' | 'square' }) {
   const ar = aspect === 'portrait' ? 'aspect-[2/3]' : aspect === 'landscape' ? 'aspect-video' : 'aspect-square';
-  const img = item.posterUrl || item.thumbUrl || item.backdropUrl;
+  const img = aspect === 'landscape' ? item.thumbUrl || item.backdropUrl || item.posterUrl : item.posterUrl || item.thumbUrl || item.backdropUrl;
   const widths = aspect === 'landscape' ? [320, 640, 960] : [240, 480];
   const sizes = aspect === 'landscape' ? '(max-width: 640px) 80vw, 256px' : '(max-width: 640px) 44vw, 144px';
+  const priority = useImagePriority();
   return (
-    <button onClick={onClick} className="group text-left w-full">
-      <div className={cx('relative rounded-xl overflow-hidden bg-ink-800 shadow-card card-hover', ar)}>
-        {img ? <img src={img} srcSet={imageSrcSet(img, widths)} sizes={sizes} loading="lazy" decoding="async" className="w-full h-full object-cover" /> :
+    <button onClick={onClick} className="tile group text-left w-full">
+      <div className={cx('tile-art relative rounded-xl overflow-hidden bg-ink-700', ar)}>
+        {img ? <img src={img} srcSet={imageSrcSet(img, widths)} sizes={sizes} alt="" {...priority} decoding="async" className="w-full h-full object-cover" /> :
           <div className="w-full h-full grid place-items-center text-slate-600"><Icon.Movie size={30} /></div>}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+        <div className="absolute inset-0 bg-ink-950/50 opacity-0 group-hover:opacity-100 transition-opacity" />
         <div className="absolute inset-0 grid place-items-center opacity-0 group-hover:opacity-100 transition-opacity">
-          <div className="w-12 h-12 rounded-full bg-white/90 text-ink-900 grid place-items-center shadow-float scale-90 group-hover:scale-100 transition-transform">
+          <div className="play-btn w-12 h-12">
             <Icon.Play size={22} />
           </div>
         </div>
         {typeof item.progressPct === 'number' && item.progressPct > 0 && item.progressPct < 99 && (
-          <div className="absolute bottom-0 inset-x-0 h-1 bg-black/40"><div className="h-full bg-brand-500" style={{ width: `${item.progressPct}%` }} /></div>
+          <div className="absolute bottom-0 inset-x-0 h-[5px] bg-ink-950/85"><div className="h-full bg-brand-500" style={{ width: `${item.progressPct}%` }} /></div>
         )}
-        {item.communityRating && <div className="absolute top-2 right-2 chip !py-0.5 !px-2 text-[10px] bg-black/50">★ {item.communityRating.toFixed(1)}</div>}
+        {item.communityRating && <div className="absolute top-0 right-0 h-6 px-2 flex items-center gap-1 rounded-bl-xl bg-ink-950 text-xs font-bold text-white"><Icon.Star size={11} filled /> {item.communityRating.toFixed(1)}</div>}
       </div>
-      <p className="text-sm font-medium text-white truncate mt-2">{item.name}</p>
+      <p className="text-sm font-semibold text-white truncate mt-2">{item.name}</p>
       <p className="text-xs muted truncate">{item.year || item.seriesName || (item.runtimeMinutes ? `${item.runtimeMinutes} min` : '')}</p>
     </button>
+  );
+}
+
+// Continue-watching / Next-up tile. Unlike PosterCard (one big button) the
+// artwork PLAYS while the text leads to the title's own page — an episode tile
+// must not be a dead end that can only resume.
+export function ResumeTile({ item, onPlay, onOpen, actions }: {
+  item: MediaItem;
+  onPlay: () => void;
+  onOpen: () => void;
+  actions?: { label: string; icon?: React.ReactNode; onClick: () => void; danger?: boolean }[];
+}) {
+  const img = item.thumbUrl || item.backdropUrl || item.posterUrl;
+  const episode = item.type === 'Episode';
+  const title = episode && item.seriesName ? item.seriesName : item.name;
+  const subtitle = episode
+    ? [episodeCode(item), item.seriesName ? item.name : ''].filter(Boolean).join(' · ')
+    : String(item.year || (item.runtimeMinutes ? `${item.runtimeMinutes} min` : ''));
+  const pct = typeof item.progressPct === 'number' ? item.progressPct : 0;
+  const priority = useImagePriority();
+  return (
+    <div className="group w-full text-left">
+      <button type="button" onClick={onPlay} aria-label={`${pct > 0 && pct < 99 ? 'Resume' : 'Play'} ${[title, subtitle].filter(Boolean).join(', ')}`}
+        className="relative block w-full aspect-video rounded-xl overflow-hidden bg-ink-700">
+        {img ? <img src={img} srcSet={imageSrcSet(img, [320, 640, 960])} sizes="(max-width: 640px) 80vw, 256px" {...priority} decoding="async" alt="" className="w-full h-full object-cover" />
+          : <div className="w-full h-full grid place-items-center text-slate-600">{episode ? <Icon.TV size={28} /> : <Icon.Movie size={28} />}</div>}
+        <div className="absolute inset-0 bg-ink-950/50 opacity-0 group-hover:opacity-100 transition-opacity" />
+        <div className="absolute inset-0 grid place-items-center opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+          <div className="play-btn w-11 h-11"><Icon.Play size={20} /></div>
+        </div>
+        {pct > 0 && pct < 99 && (
+          <div className="absolute bottom-0 inset-x-0 h-[5px] bg-ink-950/85"><div className="h-full bg-brand-500" style={{ width: `${pct}%` }} /></div>
+        )}
+      </button>
+      <div className="mt-1.5 flex items-start gap-1">
+        <button type="button" onClick={onOpen} title={episode ? `Go to ${title}` : `Open ${title}`}
+          className="group/title min-w-0 flex-1 text-left rounded-md py-0.5">
+          <p className="text-sm font-semibold text-white truncate group-hover/title:underline underline-offset-4">{title}</p>
+          <p className="text-xs muted truncate">{subtitle || ' '}</p>
+        </button>
+        {actions && actions.length > 0 && (
+          <Menu trigger={<button type="button" className="icon-btn !w-10 !h-10 shrink-0 -mr-1.5 -mt-0.5" aria-label={`More options for ${title}`}><Icon.More size={18} /></button>} items={actions} />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -174,8 +244,8 @@ export function Rail({ title, items, onOpen, aspect }: { title: string; items: M
   if (!items.length) return null;
   return (
     <div className="mb-8">
-      <h2 className="section-title mb-3">{title}</h2>
-      <div className="flex gap-4 overflow-x-auto pb-2 -mx-1 px-1 snap-x">
+      <h2 className="rail-title mb-3">{title}</h2>
+      <div className="flex gap-4 overflow-x-auto py-2 -mt-2 -mx-2 px-2 scroll-px-2 snap-x">
         {items.map(it => (
           <div key={it.id} className={cx('snap-start shrink-0', aspect === 'landscape' ? 'w-64' : 'w-36')}>
             <PosterCard item={it} onClick={() => onOpen(it)} aspect={aspect} />
@@ -225,7 +295,8 @@ function handlePopupListKeyDown(event: React.KeyboardEvent<HTMLElement>, onClose
     onClose();
     return;
   }
-  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+    .filter(item => item.getClientRects().length > 0); // entries that are in the bar on a large screen
   if (event.key === 'Tab') {
     const nextIndex = popupTabNavigationIndex(
       items.findIndex(item => item === document.activeElement),
@@ -288,7 +359,7 @@ function TrackMenu({ open, onClose, heading, options, current, onPick, tools, fo
       <div ref={popupRef} role="dialog" aria-label={`${heading} menu`} tabIndex={-1}
         onKeyDown={event => handlePopupListKeyDown(event, onClose)}
         className="absolute right-2 top-[max(3.75rem,calc(env(safe-area-inset-top)+3.25rem))] z-[320] w-80 max-w-[86vw] glass-strong rounded-xl shadow-float overflow-hidden animate-fade-in">
-        <p className="px-3 py-2 text-[11px] uppercase tracking-wide text-slate-400 border-b border-white/10">{heading}</p>
+        <p className="px-3 py-2 text-sm font-semibold text-slate-300 border-b border-ink-600">{heading}</p>
         <div className="max-h-[52vh] overflow-y-auto py-1">
           {options.map(o => (
             <button key={o.key} type="button" onClick={() => onPick(o.value)}
@@ -301,7 +372,7 @@ function TrackMenu({ open, onClose, heading, options, current, onPick, tools, fo
           {footer}
           {tools && (
             <div className="mt-1 pt-1 border-t border-white/10">
-              <p className="px-3 py-2 text-[11px] uppercase tracking-wide text-slate-400">AI tools</p>
+              <p className="px-3 py-2 text-sm font-semibold text-slate-300">AI tools</p>
               {tools.map(t => (
                 <button key={t.key} type="button" disabled={t.disabled} onClick={t.onClick}
                   className={cx('w-full min-h-11 text-left px-3 py-2.5 text-sm flex items-start gap-2 hover:bg-white/10 active:bg-white/15 text-white disabled:text-slate-500 disabled:hover:bg-transparent')}>
@@ -329,8 +400,8 @@ function CtrlBtn({ onClick, title, active, dim, popup, expanded, children }: {
   return (
     <button type="button" onClick={onClick} title={title} aria-label={title}
       aria-haspopup={popup} aria-expanded={popup ? expanded === true : undefined}
-      className={cx('w-11 h-11 grid place-items-center rounded-full transition-colors shrink-0',
-        active ? 'bg-brand-500 text-white shadow-glow'
+      className={cx('w-11 h-11 grid place-items-center rounded-xl transition-colors shrink-0',
+        active ? 'control-on bg-ink-950/75 hover:bg-ink-950 active:bg-ink-950'
           : dim ? 'text-slate-500 hover:bg-white/10 active:bg-white/15'
           : 'text-white hover:bg-white/15 active:bg-white/25')}>
       {children}
@@ -349,6 +420,12 @@ type PlayerAction = {
   expanded?: boolean;
 };
 
+/** Always in view on a large screen; everything else waits behind the "more" button. */
+const PINNED_ACTIONS = new Set(['episodes', 'subtitles', 'cast']);
+/** Menu order: what people use often first, the special tools last. */
+const MENU_ORDER = ['episodes', 'subtitles', 'cast', 'airplay', 'quality', 'speed', 'audio', 'chapters', 'pip', 'offline', 'preferences', 'upscale-2k', 'upscale-4k', 'stereo'];
+const menuRank = (key: string) => { const rank = MENU_ORDER.indexOf(key); return rank < 0 ? MENU_ORDER.length : rank; };
+
 function PlayerActionMenu({ open, actions, onClose }: { open: boolean; actions: PlayerAction[]; onClose: () => void }) {
   const popupRef = useRef<HTMLDivElement>(null);
   usePopupFocusReturn(open, popupRef);
@@ -359,15 +436,16 @@ function PlayerActionMenu({ open, actions, onClose }: { open: boolean; actions: 
       <div ref={popupRef} role="menu" aria-label="Playback options" aria-orientation="vertical" tabIndex={-1}
         onKeyDown={event => handlePopupListKeyDown(event, onClose)}
         className="absolute right-2 top-[max(3.75rem,calc(env(safe-area-inset-top)+3.25rem))] z-[320] w-64 max-w-[86vw] glass-strong rounded-xl shadow-float overflow-hidden animate-fade-in">
-        <p className="px-3 py-2 text-[11px] uppercase tracking-wide text-slate-400 border-b border-white/10">Playback options</p>
+        <p className="px-3 py-2 text-sm font-semibold text-slate-300 border-b border-ink-600">Playback options</p>
         <div className="max-h-[62vh] overflow-y-auto py-1">
-          {actions.map(action => (
+          {[...actions].sort((a, b) => menuRank(a.key) - menuRank(b.key)).map(action => (
             <button key={action.key} type="button" role="menuitem" onClick={action.onClick}
               aria-haspopup={action.popup} aria-expanded={action.popup ? action.expanded === true : undefined}
               className={cx('w-full min-h-11 px-3 py-2.5 text-sm flex items-center gap-3 text-left hover:bg-white/10 active:bg-white/15',
+                PINNED_ACTIONS.has(action.key) && 'lg:hidden',
                 action.active ? 'text-brand-300' : action.dim ? 'text-slate-500' : 'text-white')}>
               <span className="w-6 shrink-0 grid place-items-center">{action.icon}</span>
-              <span className="min-w-0 flex-1 leading-snug">{action.label}</span>
+              <span className="min-w-0 flex-1 leading-snug">{action.key === 'subtitles' ? action.label.replace(' (C)', '') : action.label}</span>
               {action.active && <Icon.Check size={16} className="shrink-0" />}
             </button>
           ))}
@@ -381,8 +459,8 @@ function PlayerSwitch({ label, checked, onChange }: { label: string; checked: bo
   return (
     <button type="button" role="switch" aria-label={label} aria-checked={checked} onClick={() => onChange(!checked)}
       className="relative h-11 w-14 shrink-0 rounded-xl">
-      <span aria-hidden="true" className={cx('absolute inset-x-1 top-2 h-7 rounded-full transition-colors', checked ? 'bg-brand-500' : 'bg-white/15')}>
-        <span className={cx('absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-all', checked ? 'left-6' : 'left-1')} />
+      <span aria-hidden="true" className={cx('absolute inset-x-1 top-2 h-7 rounded-full transition-colors', checked ? 'bg-brand-500' : 'bg-ink-600 ring-1 ring-inset ring-edge')}>
+        <span className={cx('absolute top-1 h-5 w-5 rounded-full transition-all', checked ? 'left-6 bg-ink-950' : 'left-1 bg-white')} />
       </span>
     </button>
   );
@@ -429,8 +507,8 @@ function PlayerPreferencesMenu({ open, onClose, preferences, audioTracks, subtit
         onKeyDown={event => handlePopupDialogKeyDown(event, onClose)}
         className="absolute right-2 top-[max(3.75rem,calc(env(safe-area-inset-top)+3.25rem))] z-[320] w-[23rem] max-w-[calc(100vw-1rem)] glass-strong rounded-xl shadow-float overflow-hidden animate-fade-in">
         <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-          <p className="text-[11px] uppercase tracking-wide text-slate-400">Player preferences</p>
-          <button type="button" className="w-11 h-11 grid place-items-center rounded-full text-slate-300 hover:bg-white/10" onClick={onClose} aria-label="Close player preferences"><Icon.Close size={17} /></button>
+          <p className="text-sm font-semibold text-slate-300">Player preferences</p>
+          <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-slate-300 hover:bg-white/10" onClick={onClose} aria-label="Close player preferences"><Icon.Close size={17} /></button>
         </div>
         <div className="max-h-[70vh] overflow-y-auto p-3 space-y-4 text-sm">
           <label className="block">
@@ -449,7 +527,7 @@ function PlayerPreferencesMenu({ open, onClose, preferences, audioTracks, subtit
               <option value="stereo">Stereo</option>
               <option value="surround">5.1 surround</option>
             </select>
-            <span className="block mt-1 text-[11px] leading-snug text-slate-500">Auto enables 5.1 only when the browser reports a six-channel output and smooth decoding. Choosing 5.1 requests it explicitly.</span>
+            <span className="block mt-1 text-[11px] leading-snug text-slate-500">Auto uses 5.1 surround sound only when this device can play it well. Choose 5.1 to always ask for it.</span>
             {playbackPlan?.audio.stereoFallback && <span className="block mt-1 text-[11px] leading-snug text-amber-300">This stream is being converted to stereo for the current output setting.</span>}
           </label>
           <div className="grid grid-cols-2 gap-3">
@@ -505,7 +583,7 @@ function PlayerPreferencesMenu({ open, onClose, preferences, audioTracks, subtit
             </div>
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-white/10 pt-3">
-            <div className="min-w-0"><p className="text-xs font-medium text-slate-200">Autoplay next episode</p><p className="text-[11px] text-slate-500 leading-snug">Off by default. Stops after two hours without interaction.</p></div>
+            <div className="min-w-0"><p className="text-xs font-medium text-slate-200">Autoplay next episode</p><p className="text-[11px] text-slate-500 leading-snug">Stops after two hours without interaction.</p></div>
             <PlayerSwitch label="Autoplay next episode" checked={preferences.autoplayNextEpisode}
               onChange={autoplayNextEpisode => onChange({ autoplayNextEpisode })} />
           </div>
@@ -534,10 +612,10 @@ function ChapterMenu({ open, onClose, chapters, currentIndex, onSeek, onPrevious
         onKeyDown={event => handlePopupListKeyDown(event, onClose)}
         className="absolute right-2 top-[max(3.75rem,calc(env(safe-area-inset-top)+3.25rem))] z-[320] w-80 max-w-[86vw] glass-strong rounded-xl shadow-float overflow-hidden animate-fade-in">
         <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-          <p className="text-[11px] uppercase tracking-wide text-slate-400">Chapters</p>
+          <p className="text-sm font-semibold text-slate-300">Chapters</p>
           <div className="flex gap-1">
-            <button type="button" className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/10 disabled:text-slate-600" disabled={currentIndex < 0} onClick={onPrevious} aria-label="Previous chapter"><Icon.Prev size={17} /></button>
-            <button type="button" className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/10 disabled:text-slate-600" disabled={currentIndex >= chapters.length - 1} onClick={onNext} aria-label="Next chapter"><Icon.Next size={17} /></button>
+            <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/10 disabled:text-slate-600" disabled={currentIndex < 0} onClick={onPrevious} aria-label="Previous chapter"><Icon.Prev size={17} /></button>
+            <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/10 disabled:text-slate-600" disabled={currentIndex >= chapters.length - 1} onClick={onNext} aria-label="Next chapter"><Icon.Next size={17} /></button>
           </div>
         </div>
         <div className="max-h-[62vh] overflow-y-auto py-1">
@@ -561,16 +639,152 @@ export type EpisodeNavigation = {
   next?: MediaItem | null;
   loading?: boolean;
   complete?: boolean;
+  /** Ordered series queue; feeds the in-player Episodes drawer. */
+  queue?: MediaItem[];
   onSelect: (episode: MediaItem) => void;
 };
 
+// In-player episode picker: right-side sheet on desktop, bottom sheet on phones.
+function EpisodeDrawer({ open, onClose, queue, currentId, loading, disabled, onPick }: {
+  open: boolean;
+  onClose: () => void;
+  queue: MediaItem[];
+  currentId: string;
+  loading?: boolean;
+  disabled?: boolean;
+  onPick: (episode: MediaItem) => void;
+}) {
+  const popupRef = useRef<HTMLDivElement>(null);
+  usePopupFocusReturn(open, popupRef);
+  // Its own Back layer above the player's: on a phone Back closes the drawer first
+  // (like Escape) instead of the whole player.
+  useBackToClose(open, onClose);
+  const seasons = useMemo(() => {
+    const groups: { key: string; label: string; episodes: MediaItem[] }[] = [];
+    for (const episode of queue) {
+      const key = episode.seasonNumber == null ? 'none' : String(episode.seasonNumber);
+      let group = groups.find(candidate => candidate.key === key);
+      if (!group) {
+        group = { key, label: episode.seasonNumber == null ? 'Episodes' : episode.seasonNumber === 0 ? 'Specials' : `Season ${episode.seasonNumber}`, episodes: [] };
+        groups.push(group);
+      }
+      group.episodes.push(episode);
+    }
+    return groups;
+  }, [queue]);
+  const currentKey = seasons.find(group => group.episodes.some(episode => episode.id === currentId))?.key;
+  const [seasonKey, setSeasonKey] = useState<string | null>(null);
+  useEffect(() => { if (open) setSeasonKey(null); }, [open, currentId]);
+  const active = seasons.find(group => group.key === (seasonKey ?? currentKey)) || seasons[0];
+  useEffect(() => {
+    if (open) popupRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: 'center' });
+  }, [open, active?.key, queue.length]);
+  // Keyboard users start on the episode that is playing, not at the top of a long season.
+  useEffect(() => {
+    if (open) popupRef.current?.querySelector<HTMLElement>('[aria-current="true"]')?.focus({ preventScroll: true });
+  }, [open]);
+  if (!open) return null;
+  return (
+    <>
+      <div className="fixed inset-0 z-[310] bg-ink-950/50" aria-hidden="true" onClick={onClose} />
+      <div ref={popupRef} role="dialog" aria-label="Episodes" tabIndex={-1}
+        onKeyDown={event => handlePopupDialogKeyDown(event, onClose)}
+        className="fixed z-[320] inset-x-0 bottom-0 max-h-[72vh] rounded-t-2xl pb-[env(safe-area-inset-bottom)] sm:inset-x-auto sm:right-0 sm:top-0 sm:max-h-none sm:w-[24rem] sm:rounded-none sm:rounded-l-2xl glass-strong shadow-float flex flex-col overflow-hidden animate-fade-in">
+        <div className="flex items-center justify-between gap-2 border-b border-white/10 pl-4 pr-2 py-1.5 sm:pt-[max(0.375rem,env(safe-area-inset-top))] shrink-0">
+          <p className="min-w-0 truncate text-sm font-semibold text-white">Episodes</p>
+          <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-slate-300 hover:bg-white/10 shrink-0" onClick={onClose} aria-label="Close episodes"><Icon.Close size={17} /></button>
+        </div>
+        {seasons.length > 1 && (
+          <div className="flex gap-2 overflow-x-auto px-3 py-2 border-b border-white/10 shrink-0" role="group" aria-label="Seasons">
+            {seasons.map(group => (
+              <button key={group.key} type="button" onClick={() => setSeasonKey(group.key)} aria-pressed={group.key === active?.key}
+                className={cx('chip shrink-0 whitespace-nowrap min-h-9 transition-colors', group.key === active?.key && 'chip-on')}>
+                {group.label}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+          {!active && <p className="px-4 py-6 text-sm text-slate-400">{loading ? 'Loading episodes…' : 'No other episodes found.'}</p>}
+          {active?.episodes.map(episode => {
+            const current = episode.id === currentId;
+            const pct = typeof episode.progressPct === 'number' ? episode.progressPct : 0;
+            const watched = episodeWatched(episode);
+            return (
+              <button key={episode.id} type="button" disabled={disabled && !current} aria-current={current ? 'true' : undefined}
+                onClick={() => { onClose(); if (!current) onPick(episode); }}
+                className={cx('w-full min-h-[3.25rem] px-4 py-2 flex items-center gap-3 text-left hover:bg-white/10 active:bg-white/15 disabled:opacity-50',
+                  current ? 'bg-white/[0.07] text-brand-300' : 'text-white')}>
+                <span className="w-9 shrink-0 text-xs tabular-nums text-slate-400">{episodeRange(episode) || '·'}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 break-words text-sm font-medium">{episode.name}</span>
+                  <span className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-400">
+                    {current ? <span className="text-brand-300">Now playing</span> : null}
+                    {episode.runtimeMinutes ? <span>{episode.runtimeMinutes}m</span> : null}
+                    {!watched && pct > 0 && (
+                      <span className="h-1 w-14 rounded-full bg-white/15 overflow-hidden" aria-label={`${Math.round(pct)}% watched`}>
+                        <span className="block h-full bg-brand-500" style={{ width: `${pct}%` }} />
+                      </span>
+                    )}
+                  </span>
+                </span>
+                {watched && <Icon.Check size={16} className="shrink-0 text-accent-green" aria-label="Watched" />}
+              </button>
+            );
+          })}
+          {loading && active && <p className="px-4 py-2 text-[11px] text-slate-500">Loading the rest of the series…</p>}
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** Where to go on after being away for `awayMs`. Going back never undoes "watched"
+ * (95%) or "finished" (last 12 seconds of an own video). */
+export function continuePosition(positionSec: number, awayMs: number, durationSec: number): number {
+  const marks = [durationSec * 0.95 + 0.1, durationSec - 11.9].filter(mark => mark <= positionSec);
+  return rewoundPosition(positionSec, awayMs, Math.max(0, ...marks));
+}
+
+/** Goes back a little when a film continues after a long pause. It listens to the element,
+ * so buttons, keys, taps and media keys all count, and buffering never does. */
+export function watchLongPauses(video: HTMLVideoElement, counts: () => boolean): { forget: () => void; detach: () => void } {
+  let pause: { at: number; position: number } | null = null;
+  const inPlace = () => !!pause && Math.abs(video.currentTime - pause.position) <= 1;
+  const forget = () => { pause = null; };
+  const paused = () => {
+    pause = counts() && video.readyState >= 1 && !video.ended ? { at: Date.now(), position: video.currentTime } : null;
+  };
+  // A stream that is replaced during the pause comes back to the same second; the viewer moves further.
+  const moved = () => { if (!inPlace()) forget(); };
+  const resumed = () => {
+    const awayMs = pause && inPlace() && counts() ? Date.now() - pause.at : 0;
+    forget();
+    const target = continuePosition(video.currentTime, awayMs, video.duration);
+    if (target < video.currentTime) video.currentTime = target;
+  };
+  video.addEventListener('pause', paused);
+  video.addEventListener('seeking', moved);
+  video.addEventListener('play', resumed);
+  return {
+    forget,
+    detach: () => {
+      video.removeEventListener('pause', paused);
+      video.removeEventListener('seeking', moved);
+      video.removeEventListener('play', resumed);
+    },
+  };
+}
+
 // Fullscreen player for movies/episodes/videos (HLS via proxy)
-export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, onEpisodeSelect }: {
+export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, onEpisodeSelect, onOpenSeries }: {
   item: MediaItem;
   audio?: boolean;
-  onClose: () => void;
+  onClose: (progress?: PlaybackCloseProgress) => void;
   episodeNavigation?: EpisodeNavigation;
   onEpisodeSelect?: (episode: MediaItem) => void;
+  /** Makes the "Series · S2E3" line a button: the player closes first, then this runs with the episode. */
+  onOpenSeries?: (episode: MediaItem) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -630,28 +844,15 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   useEffect(() => {
     if (!audio && usePlayer.getState().playing) usePlayer.getState().setPlaying(false);
   }, [audio]);
-  const hlsRef = useRef<any>(null);
-  const loadToken = useRef(0);
-  const streamIntentRef = useRef<StreamReloadIntent>({ itemId: item.id, startAt: 0, autoplay: true });
-  const mediaTimelineItemIdRef = useRef<string | null>(null);
   const trackLoadToken = useRef(0);
-  const playbackPlanRef = useRef<{ itemId: string; plan: VideoPlaybackPlan } | null>(null);
-  const stoppedPlaybackSessionsRef = useRef(new Set<string>());
-  const stopPlaybackPlan = (record: typeof playbackPlanRef.current) => {
-    const playSessionId = record?.plan.hls ? record.plan.playSessionId : null;
-    if (!record || !playSessionId || stoppedPlaybackSessionsRef.current.has(playSessionId)) return;
-    stoppedPlaybackSessionsRef.current.add(playSessionId);
-    api.media.stopPlayback(record.itemId, playSessionId).catch(() => {
-      // A later cleanup path may retry if the first request lost the network.
-      stoppedPlaybackSessionsRef.current.delete(playSessionId);
-    });
-  };
-  const recoveryRef = useRef({ network: 0, media: 0 });
+  const sessionHostRef = useRef<VideoSessionHost>(null as unknown as VideoSessionHost); // filled in below, every render
+  const session = useState(() => new VideoSession(() => sessionHostRef.current))[0];
+  // Which item the `playbackPlan` state belongs to.
+  const playbackPlanStateItemIdRef = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [canRemote, setCanRemote] = useState(false);   // a Cast/DLNA device is available (Remote Playback API)
-  const [remoteBlocked, setRemoteBlocked] = useState(false); // Remote Playback exists in theory but needs HTTPS
   const [canAirplay, setCanAirplay] = useState(false); // Safari AirPlay
   const [canPip, setCanPip] = useState(false);
   const [casting, setCasting] = useState(false);
@@ -661,7 +862,6 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const [playbackPlan, setPlaybackPlan] = useState<VideoPlaybackPlan | null>(null);
   const [activePlaybackVariant, setActivePlaybackVariant] = useState<PlaybackVariant | null>(null);
   const [plannedAudioOutput, setPlannedAudioOutput] = useState<VideoPlaybackPreferences['audioOutput'] | null>(null);
-  const [playbackPlanSupported, setPlaybackPlanSupported] = useState<boolean | null>(null);
   const [seekPreview, setSeekPreview] = useState<{ sec: number; leftPct: number } | null>(null);
   const [downloadPct, setDownloadPct] = useState<number | null>(null);
 
@@ -726,6 +926,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const [actionsOpen, setActionsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chaptersOpen, setChaptersOpen] = useState(false);
+  const [episodesOpen, setEpisodesOpen] = useState(false);
   const [autoplayCountdown, setAutoplayCountdown] = useState<number | null>(null);
   const [autoplayCancelledForItem, setAutoplayCancelledForItem] = useState<string | null>(null);
   const [autoplayWaitingForInteraction, setAutoplayWaitingForInteraction] = useState(false);
@@ -760,6 +961,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const subIdxRef = useRef<SubSel>(null);
   const subTracksRef = useRef<any[]>([]);
   subTracksRef.current = subTracks;
+  const audioTracksRef = useRef<any[]>([]);
+  const textSubtitleSelected = subIdx != null && burnSubtitleIndex(subTracks, subIdx) == null;
 
   useEffect(() => {
     if (audio) return;
@@ -808,6 +1011,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     next: autoEpisodeNeighbors.next,
     loading: autoEpisodeLoading,
     complete: autoEpisodeComplete,
+    queue: autoEpisodeQueue,
     onSelect: onEpisodeSelect,
   } : undefined);
 
@@ -840,7 +1044,27 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const [muted, setMuted] = useState(initialVideoVolumeRef.current.muted);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [ctrlShow, setCtrlShow] = useState(true);
-  const [controlsFocused, setControlsFocused] = useState(false);
+  const lastPressRef = useRef(0);
+  // Dragging the seek bar moves only the bar; the film jumps when the hand rests
+  // or lets go. Every jump can make the server start a new encode.
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
+  const scrubRef = useRef<{ sec: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const commitScrub = () => {
+    const scrub = scrubRef.current, v = videoRef.current;
+    if (!scrub) return;
+    clearTimeout(scrub.timer);
+    scrubRef.current = null;
+    setScrubSec(null);
+    if (!v || !session.owns(item.id)) return;
+    v.currentTime = scrub.sec;
+    setCurTime(scrub.sec);
+  };
+  const scrubTo = (sec: number) => {
+    if (scrubRef.current) clearTimeout(scrubRef.current.timer);
+    scrubRef.current = { sec, timer: setTimeout(commitScrub, 250) };
+    setScrubSec(sec);
+  };
+  useEffect(() => () => { if (scrubRef.current) clearTimeout(scrubRef.current.timer); scrubRef.current = null; setScrubSec(null); }, [item.id]);
   const ctrlTimer = useRef<any>(null);
   const durationTicks = () => {
     const v = videoRef.current;
@@ -859,14 +1083,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     if (next) toast(`${next.toUpperCase()} upscaling on`, 'success', `Your GPU now upscales this video to ${next === '4k' ? '2160p' : '1440p'}.`);
   };
   const togglePlay = () => {
-    const v = videoRef.current; if (!v) return;
-    // While a replacement source has no confirmed timeline, `v.paused` only
-    // describes the browser's loading placeholder. Toggle the pending intent
-    // so Pause during episode planning cannot turn back into autoplay later.
-    const timelineReady = mediaTimelineItemIdRef.current === item.id && v.readyState >= 1;
-    const autoplay = timelineReady ? v.paused : !streamIntentRef.current.autoplay;
-    streamIntentRef.current = { ...streamIntentRef.current, itemId: item.id, autoplay };
-    if (autoplay) v.play().catch(() => {}); else v.pause();
+    session.toggle();
   };
   const choosePlaybackRate = (rate: number) => {
     const v = videoRef.current;
@@ -876,11 +1093,37 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     setPlaybackRate(rate);
     setSpeedOpen(false);
   };
-  const pokeCtrls = () => {
+  const [jumpHint, setJumpHint] = useState<{ side: -1 | 1; sec: number } | null>(null);
+  const jumpHintTimer = useRef<ReturnType<typeof setTimeout>>();
+  const jumpBySide = (side: -1 | 1) => {
+    const v = videoRef.current;
+    if (!v || !session.owns(item.id)) return;
+    v.currentTime = Math.max(0, Math.min(v.duration || Number.MAX_SAFE_INTEGER, v.currentTime + side * 10));
+    setJumpHint(hint => ({ side, sec: hint?.side === side ? hint.sec + 10 : 10 }));
+    clearTimeout(jumpHintTimer.current);
+    jumpHintTimer.current = setTimeout(() => setJumpHint(null), 700);
+  };
+  const tapActions = useRef({ toggle: togglePlay, jump: jumpBySide });
+  tapActions.current = { toggle: togglePlay, jump: jumpBySide };
+  const [touchTaps] = useState(() => new TouchTaps({ toggle: () => tapActions.current.toggle(), jump: side => tapActions.current.jump(side) }));
+  useEffect(() => () => { touchTaps.cancel(); clearTimeout(jumpHintTimer.current); setJumpHint(null); }, [item.id]);
+  const videoSide = (event: React.MouseEvent<HTMLVideoElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    return tapSide(event.clientX, box.left, box.width);
+  };
+  const lastPointerRef = useRef<string>('mouse');
+  const controlsVisibleRef = useRef(true);
+  const revealedAtRef = useRef(0);
+  const parkingFocusRef = useRef(false);
+  const lastPointRef = useRef<[number, number]>([-1, -1]);
+  /** Shows the controls and lets them hide again after a while without mouse, touch or keys. */
+  const pokeCtrls = (stayMs = 3000) => {
+    if (parkingFocusRef.current) return;
+    if (!controlsVisibleRef.current) revealedAtRef.current = performance.now();
     setCtrlShow(true);
     clearTimeout(ctrlTimer.current);
     if (videoRef.current && !videoRef.current.paused) {
-      ctrlTimer.current = setTimeout(() => setCtrlShow(false), 3000);
+      ctrlTimer.current = setTimeout(() => setCtrlShow(false), stayMs);
     }
   };
   useEffect(() => {
@@ -899,7 +1142,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       const t = v.textTracks[i];
       if (t.mode === 'disabled' || !t.activeCues) continue;
       for (let c = 0; c < t.activeCues.length; c++) {
-        txt += String((t.activeCues[c] as any).text || '').replace(/<[^>]*>/g, '') + '\n';
+        txt += subtitleCueText((t.activeCues[c] as any).text) + '\n';
       }
     }
     setCueText(txt.trim());
@@ -958,7 +1201,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     v.volume = savedVolume.volume;
     v.muted = savedVolume.muted;
     const tu = () => {
-      setCurTime(v.currentTime || 0);
+      if (session.owns(item.id)) setCurTime(v.currentTime || 0); // while loading the element's clock is a placeholder
       if (!v.paused) setBuffering(false);
       if (v.duration && v.currentTime < v.duration - 0.5) setEnded(false);
     };
@@ -971,10 +1214,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     const rate = () => setPlaybackRate(v.playbackRate || 1);
     const bu = () => {
       let end = 0;
-      for (let i = 0; i < v.buffered.length; i++) end = Math.max(end, v.buffered.end(i));
+      for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 1) end = Math.max(end, v.buffered.end(i));
       setBufferedEnd(end);
     };
     const wait = () => setBuffering(true);
+    // The download may rest while the film is paused or has plenty in store: nobody is waiting then.
+    const stall = () => { if (!v.paused && v.readyState < 3) setBuffering(true); };
     const ready = () => setBuffering(false);
     const end = () => {
       const duration = v.duration && isFinite(v.duration) && v.duration > 0
@@ -991,7 +1236,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     v.addEventListener('ratechange', rate);
     v.addEventListener('progress', bu);
     v.addEventListener('waiting', wait);
-    v.addEventListener('stalled', wait);
+    v.addEventListener('stalled', stall);
     v.addEventListener('playing', ready);
     v.addEventListener('canplay', ready);
     v.addEventListener('seeked', ready);
@@ -1005,13 +1250,26 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       v.removeEventListener('ratechange', rate);
       v.removeEventListener('progress', bu);
       v.removeEventListener('waiting', wait);
-      v.removeEventListener('stalled', wait);
+      v.removeEventListener('stalled', stall);
       v.removeEventListener('playing', ready);
       v.removeEventListener('canplay', ready);
       v.removeEventListener('seeked', ready);
       v.removeEventListener('ended', end);
     };
   }, [item.id, accountId]);
+
+  const pauseCountsRef = useRef<() => boolean>(() => false);
+  pauseCountsRef.current = () => !audio && !tvCastRef.current && !casting && session.owns(item.id);
+  const longPausesRef = useRef<ReturnType<typeof watchLongPauses> | null>(null);
+  useEffect(() => {
+    const v = videoRef.current; if (!v) return;
+    const watcher = watchLongPauses(v, () => pauseCountsRef.current());
+    longPausesRef.current = watcher;
+    return () => watcher.detach();
+  }, [item.id]);
+  // Somebody who changes the quality, sound, subtitles or screen has not lost the thread.
+  useEffect(() => { longPausesRef.current?.forget(); },
+    [audioIdx, subIdx, stereoActiveId, videoPreferences.quality, videoPreferences.audioOutput, tvCast, casting]);
 
   // Browser cue painting cannot account for Aerie's custom control height, so
   // keep tracks active-but-hidden and render their cues in the shared overlay.
@@ -1031,7 +1289,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     v.querySelectorAll('track').forEach(t => t.remove());
     for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
     const sub = subTracksRef.current.find(s => s.index === subIdxRef.current);
-    if (!sub || !sub.url) return;
+    if (!sub || !sub.url || sub.image === true) return; // picture subtitles arrive inside the video itself
     const el = document.createElement('track');
     el.kind = 'subtitles';
     el.src = sub.custom ? api.subtitles.fileUrl(sub.id) : api.media.subtitleUrl(sub.url);
@@ -1045,193 +1303,84 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       applySubtitleOffset();
       readCues();
     };
-    el.addEventListener('load', show);
+    // The first time, the server reads the whole film to find its subtitles. Say so instead of showing nothing.
+    const slow = setTimeout(() => { if (el.isConnected) toast('Loading subtitles…', 'info', 'The first time can take a few minutes for a large film. You can keep watching.'); }, 4000);
+    el.addEventListener('load', () => { clearTimeout(slow); show(); });
+    el.addEventListener('error', () => {
+      clearTimeout(slow);
+      if (el.isConnected) toast('Subtitles could not be loaded', 'error', el.label);
+    });
     show();
     try { el.track.oncuechange = readCues; } catch { /* */ }
   };
 
-  useEffect(() => { applySubtitleOffset(); }, [videoPreferences.subtitleOffsetMs, item.id]);
-
-  // (Re)load the HLS/native source, optionally for a specific audio stream index,
-  // resuming from `startAt` seconds. hls.js is lazy-loaded so it never bloats boot.
-  // Recovery after an uncertain TV disconnect deliberately loads paused to
-  // avoid playing locally while an unreachable receiver may still be audible.
-  const loadStream = async (audioStream?: number | null, startAt = 0, autoplay = true) => {
-    const v = videoRef.current; if (!v) return;
-    const previousPlaybackPlan = playbackPlanRef.current;
-    stopPlaybackPlan(previousPlaybackPlan);
-    playbackPlanRef.current = null;
-    startAt = Number.isFinite(startAt) && startAt >= 0 ? startAt : 0;
-    streamIntentRef.current = { itemId: item.id, startAt, autoplay };
-    mediaTimelineItemIdRef.current = null;
-    const token = ++loadToken.current;
-    try { hlsRef.current?.destroy(); } catch {}
-    hlsRef.current = null;
-    recoveryRef.current = { network: 0, media: 0 };
-    setActivePlaybackVariant(null);
-    setError(null); setLoading(true); setBuffering(false); setBufferedEnd(0); setEnded(false);
-    const canNative = !!v.canPlayType('application/vnd.apple.mpegurl');
-    const stereoId = !audio ? stereoActiveRef.current : null;
-    let src = stereoId ? api.stereo.fileUrl(stereoId) : api.media.streamUrl(item.id, audio);
-    let useHls = !audio && !stereoId;
-    let compatibilityStream = !audio && !stereoId && playbackPlanSupported === false;
-    let selectedPlan: VideoPlaybackPlan | null = null;
-    if (stereoId) {
-      setPlaybackPlan(null);
-      playbackPlanRef.current = null;
-      setPlannedAudioOutput(null);
-    } else if (!audio && playbackPlanSupported !== false) {
-      try {
-        const quality = videoPreferencesRef.current.quality;
-        const requestedAudioOutput = videoPreferencesRef.current.audioOutput;
-        const audioChannels: 2 | 6 = requestedAudioOutput === 'surround' ? 6
-          : requestedAudioOutput === 'stereo' ? 2 : await automaticAudioChannels();
-        if (token !== loadToken.current) return;
-        const capabilities = browserPlaybackQuery(v, canNative, audioChannels);
-        // Auto uses the physical display as a sensible bandwidth ceiling. A
-        // user-selected cap (including Original) is explicit and must not be
-        // silently lowered to the current window/screen size.
-        if (quality !== 'auto') { delete capabilities.maxWidth; delete capabilities.maxHeight; delete capabilities.maxBitrate; }
-        const rawPlan = await api.media.playbackPlan(item.id, {
-          ...capabilities,
-          quality,
-          ...(audioStream != null ? { audioStream } : {}),
-          ...(previousPlaybackPlan?.itemId === item.id ? { source: previousPlaybackPlan.plan.source.id } : {}),
-        });
-        if (token !== loadToken.current) return;
-        const plan = parseVideoPlaybackPlan(rawPlan);
-        if (!plan) throw new Error('invalid_playback_plan');
-        src = plan.streamUrl;
-        useHls = plan.hls;
-        selectedPlan = plan;
-        playbackPlanRef.current = { itemId: item.id, plan };
-        setPlaybackPlan(plan);
-        setPlannedAudioOutput(requestedAudioOutput);
-        setPlaybackPlanSupported(true);
-        if (plan.audio.selectedStreamIndex != null) {
-          audioIdxRef.current = plan.audio.selectedStreamIndex;
-          setAudioIdx(plan.audio.selectedStreamIndex);
-        }
-      } catch (planError: any) {
-        if (token !== loadToken.current) return;
-        if (planError?.status === 404) {
-          // Compatibility path for Aerie servers from before playback preflight.
-          setPlaybackPlan(null);
-          playbackPlanRef.current = null;
-          setPlannedAudioOutput(null);
-          setPlaybackPlanSupported(false);
-          compatibilityStream = true;
-          if (audioStream != null) src += (src.includes('?') ? '&' : '?') + `audioStream=${audioStream}`;
-        } else {
-          setError(planError?.message === 'invalid_playback_plan'
-            ? 'The server returned an invalid playback plan.'
-            : 'Aerie could not prepare this video for your device.');
-          setLoading(false); setBuffering(false);
-          return;
-        }
-      }
-    } else if (audioStream != null) src += (src.includes('?') ? '&' : '?') + `audioStream=${audioStream}`;
-    let startQueued = false;
-    const start = () => {
-      if (token !== loadToken.current || startQueued) return;
-      startQueued = true;
-      whenMediaMetadataReady(v, () => {
-        if (token !== loadToken.current) return;
-        const confirmTimeline = () => {
-          if (token === loadToken.current) mediaTimelineItemIdRef.current = item.id;
-        };
-        if (startAt > 0) {
-          try { v.currentTime = startAt; } catch {}
-          // Most engines reflect the seek synchronously. If one temporarily
-          // reports zero, keep using the episode snapshot until seeked confirms
-          // that this source owns a usable timeline.
-          if (Math.abs((v.currentTime || 0) - startAt) < 0.5) confirmTimeline();
-          else v.addEventListener('seeked', confirmTimeline, { once: true });
-        } else confirmTimeline();
-        setLoading(false); setBuffering(false); applySubtitle();
-        // A video restored paused by a network handoff stays paused.
-        if ((item as any)._resumePaused) {
-          (item as any)._resumePaused = false;
-          streamIntentRef.current = { ...streamIntentRef.current, autoplay: false };
-          return;
-        }
-        if (!streamIntentRef.current.autoplay) return;
-        v.play().catch(() => {});
-      });
-    };
-    if (!useHls) {
-      v.src = src;
-      v.addEventListener('loadedmetadata', start, { once: true });
-      v.addEventListener('error', () => {
-        if (token !== loadToken.current) return;
-        setError('This direct-play video could not be loaded.'); setLoading(false); setBuffering(false);
-      }, { once: true });
-      return;
-    }
-    if (canNative) {
-      // Tell the server this is a native HLS engine (Safari) so it drops
-      // BreakOnNonKeyFrames, which native players can stall on. New playback
-      // plans already carry this flag in their credential-free stream URL.
-      v.src = compatibilityStream ? src + (src.includes('?') ? '&' : '?') + 'native=1' : src;
-      v.addEventListener('loadedmetadata', start, { once: true });
-      v.addEventListener('error', () => {
-        if (token !== loadToken.current) return;
-        setError('This video could not be loaded. Check the connection and try again.'); setLoading(false); setBuffering(false);
-      }, { once: true });
-      return;
-    }
-    const { default: Hls } = await import('hls.js');
-    if (token !== loadToken.current) return;
-    if (Hls.isSupported()) {
-      const hls = new Hls({ maxBufferLength: 30 });
-      hlsRef.current = hls;
-      hls.loadSource(src);
-      hls.attachMedia(v);
-      hls.on(Hls.Events.MANIFEST_PARSED, start);
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_event: unknown, data: { level?: number }) => {
-        if (token !== loadToken.current || !selectedPlan?.adaptive || !Number.isInteger(data?.level)) return;
-        const levelIndex = data.level!;
-        setActivePlaybackVariant(playbackVariantForHlsLevel(selectedPlan.variants, hls.levels?.[levelIndex], levelIndex));
-      });
-      hls.on(Hls.Events.ERROR, (_e: any, data: any) => {
-        if (!data.fatal || token !== loadToken.current) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && recoveryRef.current.network < 1) {
-          recoveryRef.current.network++;
-          setBuffering(true);
-          hls.startLoad();
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && recoveryRef.current.media < 1) {
-          recoveryRef.current.media++;
-          setBuffering(true);
-          hls.recoverMediaError();
-          return;
-        }
-        setError(data.type === Hls.ErrorTypes.NETWORK_ERROR
-          ? 'The connection to the video was interrupted.'
-          : 'The video decoder could not continue playback.');
-        if (selectedPlan) stopPlaybackPlan({ itemId: item.id, plan: selectedPlan });
-        setLoading(false); setBuffering(false);
-      });
-    } else {
-      v.src = src; v.addEventListener('loadedmetadata', start, { once: true });
-      v.addEventListener('error', () => {
-        if (token !== loadToken.current) return;
-        setError('This browser could not play the video stream.'); setLoading(false); setBuffering(false);
-      }, { once: true });
-    }
+  // Show the selected subtitle. Text goes on a <track>; a picture subtitle (or
+  // leaving one) needs a new stream, because the server draws it into the video.
+  const showSelectedSubtitle = () => {
+    const burn = burnSubtitleIndex(subTracksRef.current, subIdxRef.current);
+    if (burn === session.burnedSubtitle || audio || tvCastRef.current || stereoActiveRef.current) applySubtitle();
+    else void session.reload();
   };
 
-  const currentStreamReloadIntent = (fallbackStartAt = 0) => resolveStreamReloadIntent(
-    videoRef.current,
-    mediaTimelineItemIdRef.current,
-    item.id,
-    streamIntentRef.current,
-    fallbackStartAt,
-  );
+  useEffect(() => { applySubtitleOffset(); }, [videoPreferences.subtitleOffsetMs, item.id]);
+
+  // The stream itself: planning, hls.js, resuming and recovery (lib/video-session).
+  // The host object is refreshed every render, so the session always reads the
+  // viewer's latest choices.
+  sessionHostRef.current = {
+    video: () => videoRef.current,
+    audioOnly: audio,
+    choices: () => ({
+      // On the first start the default track is the server's own choice: naming it
+      // could rule out a better version of the film that numbers its tracks differently.
+      audioStream: playbackPlanStateItemIdRef.current !== item.id
+        && audioTracksRef.current.find(track => track.index === audioIdxRef.current)?.default === true ? null : audioIdxRef.current,
+      burnSubtitle: burnSubtitleIndex(subTracksRef.current, subIdxRef.current),
+      stereoId: audio ? null : stereoActiveRef.current,
+      quality: videoPreferencesRef.current.quality,
+      audioOutput: videoPreferencesRef.current.audioOutput,
+    }),
+    casting: () => tvCastRef.current != null,
+    // Android also claims native HLS, but only Apple's engine is reliable; elsewhere hls.js plays (see lib/native-hls).
+    nativeHls: v => preferNativeHls(currentHlsEnvironment(), !!v.canPlayType('application/vnd.apple.mpegurl')),
+    capabilities: async (v, native, output) => {
+      const channels: 2 | 6 = output === 'surround' ? 6 : output === 'stereo' ? 2 : await automaticAudioChannels();
+      const query = browserPlaybackQuery(v, native, channels);
+      // Only offer HEVC/AV1/VP9 for copying when this device decodes them well (lib/decode-capabilities).
+      query.videoCodecs = (await browserEfficientVideoCodecs(String(query.videoCodecs).split(','), native)).join(',');
+      return query;
+    },
+    requestPlan: (id, query) => api.media.playbackPlan(id, query),
+    stopStream: (id, playSessionId) => api.media.stopPlayback(id, playSessionId),
+    directUrl: id => api.media.streamUrl(id, audio),
+    stereoUrl: id => api.stereo.fileUrl(id),
+    loadHls: async () => (await import('hls.js')).default as unknown as HlsClass,
+    onStatus: status => {
+      if (status.loading !== undefined) setLoading(status.loading);
+      if (status.buffering !== undefined) setBuffering(status.buffering);
+      if (status.error !== undefined) setError(status.error);
+      if (status.loading) { setBufferedEnd(0); setEnded(false); }
+    },
+    onPlan: (plan, itemId, output) => {
+      playbackPlanStateItemIdRef.current = plan ? itemId : null;
+      setPlaybackPlan(plan); setPlannedAudioOutput(output);
+      if (plan?.audio.selectedStreamIndex != null) {
+        audioIdxRef.current = plan.audio.selectedStreamIndex;
+        setAudioIdx(plan.audio.selectedStreamIndex);
+      }
+    },
+    onVariant: setActivePlaybackVariant,
+    onReady: () => applySubtitle(),
+    onDecoderTrouble: noteDecoderTrouble,
+  };
+  useEffect(() => {
+    const online = () => session.networkReturned();
+    window.addEventListener('online', online);
+    return () => window.removeEventListener('online', online);
+  }, [session]);
 
   const installMediaTracks = (streams: { audio?: any[]; subtitles?: any[]; chapters?: any[] }, custom: { subtitles?: any[] },
-    runtimeSec: number, startAt: number, initialSource: boolean) => {
+    runtimeSec: number, source: 'before-start' | 'default' | 'exact') => {
     const at = Array.isArray(streams?.audio) ? streams.audio : [];
     const st = Array.isArray(streams?.subtitles) ? streams.subtitles : [];
     const ct = (custom.subtitles || []).map((entry: any) => ({
@@ -1240,6 +1389,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     }));
     const tracks = [...st, ...ct];
     const previousAudioIndex = audioIdxRef.current;
+    audioTracksRef.current = at;
     setAudioTracks(at); setSubTracks(tracks); subTracksRef.current = tracks;
     const selectedAudio = selectPreferredAudioTrack(at, videoPreferencesRef.current);
     const selectedAudioIndex = typeof selectedAudio?.index === 'number' ? selectedAudio.index : null;
@@ -1250,13 +1400,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     subIdxRef.current = selectedSubtitleIndex;
     setSubIdx(selectedSubtitleIndex);
     if (Array.isArray(streams?.chapters) && streams.chapters.length) setChapters(sanitizeVideoChapters(streams.chapters, runtimeSec));
-    const needsAudioReload = selectedAudioIndex != null && !tvCastRef.current
-      && (initialSource ? selectedAudio?.default !== true : selectedAudioIndex !== previousAudioIndex);
-    if (needsAudioReload) {
-      const intent = currentStreamReloadIntent(startAt);
-      void loadStream(selectedAudioIndex, intent.startAt, intent.autoplay);
-    }
-    else if (selectedSubtitleIndex != null) applySubtitle();
+    if (source === 'before-start') return; // the first start picks all of this up
+    if (selectedAudioIndex != null && (source === 'default' ? selectedAudio?.default !== true : selectedAudioIndex !== previousAudioIndex)) void session.reload();
+    else if (selectedSubtitleIndex != null) showSelectedSubtitle();
   };
 
   useEffect(() => {
@@ -1265,7 +1411,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     // Resume from the saved position (Continue watching). Skip if within 15s of the
     // end (treat as finished, start over).
     const runtimeSec = item.runtimeTicks ? item.runtimeTicks / 1e7 : 0;
-    const startAt = resumeEpisodeSeconds(item);
+    const passedStartAt = resumeEpisodeSeconds(item);
 
     // The player deliberately survives episode changes so fullscreen, volume,
     // mute and playback speed do too. Reset only state that belongs to the old
@@ -1273,40 +1419,65 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     audioIdxRef.current = null;
     subIdxRef.current = null;
     subTracksRef.current = [];
+    audioTracksRef.current = [];
     stereoActiveRef.current = null;
     setStereoActiveId(null); setStereoRenditions([]); setStereoAvailable(false); setStereoJob(null);
-    stopPlaybackPlan(playbackPlanRef.current);
-    playbackPlanRef.current = null;
+    session.prepare(item.id);
+    playbackPlanStateItemIdRef.current = null;
     trackLoadToken.current++;
     cueBaseTimesRef.current = new WeakMap();
     v.querySelectorAll('track').forEach(track => track.remove());
     for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
     setAudioTracks([]); setSubTracks([]); setAudioIdx(null); setSubIdx(null);
     setSegments([]); setChapters(sanitizeVideoChapters((item as any).chapters, runtimeSec)); setPlaybackPlan(null); setPlannedAudioOutput(null); setCueText(''); setSeekPreview(null); setDownloadPct(null);
-    setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setActionsOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+    setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setActionsOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setEpisodesOpen(false);
     setAutoplayCountdown(null); setAutoplayCancelledForItem(null); setAutoplayWaitingForInteraction(false);
-    setEpisodeSwitching(false); setCastSwitchError(null); setCurTime(startAt); setDur(runtimeSec); setBufferedEnd(0); setCtrlShow(true);
+    setEpisodeSwitching(false); setCastSwitchError(null); setCurTime(passedStartAt); setDur(runtimeSec); setBufferedEnd(0); setCtrlShow(true);
     if (tvCastRef.current) {
       // A successful Cast episode handoff updates `item` while preserving the
       // receiver session. Never start that new episode locally underneath it.
-      loadToken.current++;
-      try { hlsRef.current?.destroy(); } catch { /* */ }
-      hlsRef.current = null;
-      mediaTimelineItemIdRef.current = null;
-      v.pause(); v.removeAttribute('src'); v.load();
+      session.release();
       setError(null); setLoading(false); setBuffering(false); setEnded(false); setPlaying(false);
-    } else loadStream(null, startAt);
-    // Fetch selectable audio/subtitle tracks for this item (best-effort)
-    const loadSubs = async () => {
+    }
+    // The preferred audio and subtitles are known before the first start, so a
+    // film with a non-default track does not start twice. A slow answer must not
+    // hold up the film: after 1.5 s it starts anyway and adjusts afterwards.
+    // Asked for at once, next to the saved position, instead of after it.
+    const tracksRequest = Promise.all([
+      api.media.streams(item.id),
+      api.subtitles.list(item.id).catch(() => ({ subtitles: [] as any[] })),
+    ]).catch(() => null);
+    // The player engine is a separate download the first time: fetch it while the server prepares the film.
+    if (!audio && !tvCastRef.current && !sessionHostRef.current.nativeHls(v)) void import('hls.js').catch(() => { /* asked again when needed */ });
+    const begin = async (startAt: number) => {
+      if (startAt !== passedStartAt) setCurTime(startAt);
+      const resumePaused = !!(item as any)._resumePaused; // a video restored paused by a network handoff stays paused
+      (item as any)._resumePaused = false;
+      let started = false;
+      const start = () => {
+        if (started || !active || tvCastRef.current) return;
+        started = true;
+        void session.open(item.id, startAt, !resumePaused);
+      };
+      const patience = setTimeout(start, audio ? 0 : 1500);
       const requestToken = ++trackLoadToken.current;
-      const [s, custom] = await Promise.all([
-        api.media.streams(item.id),
-        api.subtitles.list(item.id).catch(() => ({ subtitles: [] as any[] })),
-      ]);
-      if (!active || requestToken !== trackLoadToken.current) return;
-      installMediaTracks(s, custom, runtimeSec, startAt, true);
+      const tracks = await tracksRequest;
+      clearTimeout(patience);
+      if (!active) return;
+      if (tracks && requestToken === trackLoadToken.current) installMediaTracks(tracks[0], tracks[1], runtimeSec, started ? 'default' : 'before-start');
+      start();
     };
-    loadSubs().catch(() => {});
+    // The opener's item can carry a stale position (its list was fetched before
+    // an earlier play, or another device moved on): starting from it replayed
+    // from 0 and the reporter then overwrote the real saved position. Positions
+    // from this player session, a Cast session or a network handoff are exact.
+    // "Play from beginning" is an explicit choice: skip the saved position.
+    if (!tvCastRef.current) { v.pause(); setLoading(true); }
+    if ('_fromStart' in item) void begin(0);
+    else if (audio || tvCastRef.current || episodeSessionProgressRef.current.has(item.id) || '_resumePaused' in item) void begin(passedStartAt);
+    else {
+      void freshResumeItem(item, api.media.item).then(fresh => { if (active) void begin(resumeEpisodeSeconds(fresh)); });
+    }
     api.media.segments(item.id).then(r => { if (active) setSegments(r.segments || []); }).catch(() => { if (active) setSegments([]); });
     api.media.chapters(item.id).then(r => {
       if (active) setChapters(sanitizeVideoChapters(r.chapters, runtimeSec));
@@ -1322,7 +1493,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     // While casting, the local video is paused/detached — its stale position must
     // not clobber the TV's progress (the cast poll reports instead).
     const report = () => {
-      if (!tvCastRef.current && v.currentTime > 5) {
+      // The session owns the item only once the initial resume seek landed.
+      if (!tvCastRef.current && session.owns(item.id) && v.currentTime > 5) {
         const duration = v.duration && isFinite(v.duration) && v.duration > 0
           ? v.duration : Number(item.runtimeTicks || 0) / 1e7;
         rememberEpisodeProgress(item, v.currentTime, duration, v.ended);
@@ -1335,26 +1507,25 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     // plays independently of which origin the app uses.
     const onTime = () => {
       if (tvCastRef.current) return;
-      if (v.readyState >= 1) {
+      if (v.readyState >= 1 && session.owns(item.id)) {
         const duration = v.duration && isFinite(v.duration) && v.duration > 0
           ? v.duration : Number(item.runtimeTicks || 0) / 1e7;
         rememberEpisodeProgress(item, v.currentTime, duration, v.ended);
+        // Only a real place: while the stream is being replaced the element says 0:00.
+        (window as any).__cbVideo = { itemId: item.id, pos: v.currentTime, paused: v.paused };
       }
-      (window as any).__cbVideo = { itemId: item.id, pos: v.currentTime, paused: v.paused };
     };
     v.addEventListener('timeupdate', onTime);
     v.addEventListener('play', onTime);
     v.addEventListener('pause', onTime);
     return () => {
       active = false;
-      loadToken.current++; clearInterval(rep); report();
+      clearInterval(rep); report();
       v.removeEventListener('timeupdate', onTime);
       v.removeEventListener('play', onTime);
       v.removeEventListener('pause', onTime);
       if ((window as any).__cbVideo?.itemId === item.id) (window as any).__cbVideo = null;
-      try { hlsRef.current?.destroy(); } catch {}
-      stopPlaybackPlan(playbackPlanRef.current);
-      playbackPlanRef.current = null;
+      session.suspend();
     };
   }, [item.id]);
 
@@ -1363,7 +1534,10 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   // source so stream indexes and channel metadata always describe what plays.
   useEffect(() => {
     const sourceId = playbackPlan?.source.id;
-    if (!sourceId) return;
+    // On an episode switch this effect runs once with the PREVIOUS episode's
+    // plan still in state (its reset is only queued): asking the new item for
+    // that foreign source id was a guaranteed 400 + console error.
+    if (!sourceId || playbackPlanStateItemIdRef.current !== item.id) return;
     let active = true;
     Promise.all([
       api.media.streams(item.id, sourceId),
@@ -1374,7 +1548,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       // request succeeds. If it fails, the in-flight fallback may still fill
       // the pickers instead of being invalidated and leaving them empty.
       ++trackLoadToken.current;
-      installMediaTracks(streams, custom, item.runtimeTicks ? item.runtimeTicks / 1e7 : 0, resumeEpisodeSeconds(item), false);
+      installMediaTracks(streams, custom, item.runtimeTicks ? item.runtimeTicks / 1e7 : 0, 'exact');
     }).catch(() => { /* retain the already loaded default-source picker */ });
     return () => { active = false; };
   }, [item.id, playbackPlan?.source.id]);
@@ -1408,17 +1582,17 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   };
   const chooseSub = (index: SubSel) => {
     const track = subTracksRef.current.find((candidate: any) => candidate.index === index);
-    subIdxRef.current = index; setSubIdx(index); setCcOpen(false); applySubtitle();
+    subIdxRef.current = index; setSubIdx(index); setCcOpen(false); showSelectedSubtitle();
     if (index == null) updateVideoPreferences({ subtitleMode: 'off' });
     else updateVideoPreferences({
       subtitleMode: track?.forced === true ? 'foreign-only' : 'always',
       subtitleLanguage: normalizeTrackLanguage(track?.lang ?? track?.language),
-      manualSubtitle: matcherForTrack(track || {}) || null,
+      manualSubtitle: matcherForPickedSubtitle(track || {}, subTracksRef.current),
     });
   };
   const currentSource = () => {
     const s = subTracksRef.current.find((x: any) => x.index === subIdxRef.current);
-    if (!s) return null;
+    if (!s || s.image === true) return null; // no text to translate, sync or clean
     const mediaSourceId = s.mediaSourceId || String(s.url || '').split('/')[5];
     return s.custom ? { type: 'custom', id: s.id } : { type: 'jf', mediaSourceId, index: s.index };
   };
@@ -1475,11 +1649,10 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   };
   const chooseStereo = (value: SubSel) => {
     const next = typeof value === 'string' ? value : null;
-    const intent = currentStreamReloadIntent();
     stereoActiveRef.current = next;
     setStereoActiveId(next);
     setStereoOpen(false);
-    void loadStream(audioIdxRef.current, next && stereoRenditions.find(r => r.id === next)?.kind === 'preview' ? 0 : intent.startAt, intent.autoplay);
+    void session.reload(next && stereoRenditions.find(r => r.id === next)?.kind === 'preview' ? 0 : undefined);
     toast(next ? 'Red/cyan 3D on' : 'Original video restored', 'success', next ? 'Put on your red/cyan anaglyph glasses.' : item.name);
   };
   const startStereo = async () => {
@@ -1506,13 +1679,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const removeStereo = async (rendition: StereoRendition) => {
     if (!window.confirm('Remove this generated 3D copy? The original movie will stay untouched.')) return;
     const wasActive = stereoActiveRef.current === rendition.id;
-    const intent = currentStreamReloadIntent();
     try {
       await api.stereo.remove(rendition.id);
       if (wasActive) {
         stereoActiveRef.current = null;
         setStereoActiveId(null);
-        void loadStream(audioIdxRef.current, intent.startAt, intent.autoplay);
+        void session.reload();
       }
       await refreshStereo();
       setStereoOpen(false);
@@ -1532,10 +1704,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           const renditions = await refreshStereo();
           const created = renditions.find(rendition => rendition.id === job.renditionId);
           if (created?.kind === 'full') {
-            const intent = currentStreamReloadIntent();
             stereoActiveRef.current = created.id;
             setStereoActiveId(created.id);
-            void loadStream(audioIdxRef.current, intent.startAt, intent.autoplay);
+            void session.reload();
           }
           toast('3D movie ready', 'success', 'Dubois red/cyan mode is ready for your glasses.');
         } else if (job.status === 'error' || job.status === 'cancelled') {
@@ -1560,8 +1731,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       audioLanguage: normalizeTrackLanguage(track?.lang ?? track?.language),
       manualAudio: matcherForTrack(track || {}) || null,
     });
-    const intent = currentStreamReloadIntent();
-    loadStream(index, intent.startAt, intent.autoplay);
+    void session.reload();
   };
   const chooseQuality = (value: SubSel) => {
     if (typeof value !== 'string' || !PLAYBACK_QUALITY_IDS.includes(value as PlaybackQuality)) return;
@@ -1579,27 +1749,23 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     if (!audioTracks.length) return;
     const selected = selectPreferredAudioTrack(audioTracks, videoPreferencesRef.current);
     const index = typeof selected?.index === 'number' ? selected.index : null;
-    if (index === audioIdxRef.current) return;
+    if (index === audioIdxRef.current || sameTrackLabel(selected, audioTracks.find(track => track.index === audioIdxRef.current))) return;
     audioIdxRef.current = index;
     setAudioIdx(index);
-    if (index != null && !tvCastRef.current) {
-      const intent = currentStreamReloadIntent();
-      void loadStream(index, intent.startAt, intent.autoplay);
-    }
+    if (index != null) void session.reload();
   }, [item.id, audioTracks, audioPreferenceKey]);
   useEffect(() => {
     if (!subTracks.length) return;
     const selected = selectPreferredSubtitleTrack(subTracks, videoPreferencesRef.current);
     const index = selected?.index ?? null;
-    if (index === subIdxRef.current) return;
+    if (index === subIdxRef.current || sameTrackLabel(selected, subTracks.find(track => track.index === subIdxRef.current))) return;
     subIdxRef.current = index;
     setSubIdx(index);
-    applySubtitle();
+    showSelectedSubtitle();
   }, [item.id, subTracks, subtitlePreferenceKey]);
   useEffect(() => {
     if (audio || !playbackPlan || (playbackPlan.quality === videoPreferences.quality && plannedAudioOutput === videoPreferences.audioOutput)) return;
-    const intent = currentStreamReloadIntent();
-    void loadStream(audioIdxRef.current, intent.startAt, intent.autoplay);
+    void session.reload();
   }, [audio, item.id, playbackPlan?.quality, plannedAudioOutput, videoPreferences.quality, videoPreferences.audioOutput]);
 
   // Detect casting / AirPlay / PiP capabilities and track their live state
@@ -1616,16 +1782,13 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     const secure = typeof window !== 'undefined' && window.isSecureContext;
     const onConnect = () => setCasting(true);
     const onDisconnect = () => setCasting(false);
-    setCanRemote(false); setRemoteBlocked(false);
+    setCanRemote(false);
     if (remote && typeof remote.watchAvailability === 'function' && secure) {
       remote.watchAvailability((available: boolean) => setCanRemote(available))
-        .then((id: number) => { watchId = id; }).catch(() => { if (!audio) setRemoteBlocked(true); });
+        .then((id: number) => { watchId = id; }).catch(() => { /* no browser casting here; the server's own list still works */ });
       remote.addEventListener?.('connect', onConnect);
       remote.addEventListener?.('connecting', onConnect);
       remote.addEventListener?.('disconnect', onDisconnect);
-    } else if (!audio && !secure && (remote || (window as any).chrome)) {
-      // Insecure origin on a browser that would otherwise support casting.
-      setRemoteBlocked(true);
     }
 
     // Safari / AirPlay — availability arrives via a proprietary event
@@ -1659,12 +1822,22 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     const p = v?.remote?.prompt?.();
     if (p && typeof p.catch === 'function') p.catch(() => {});
   };
-  const castBlocked = () => toast('Casting needs HTTPS', 'info', `Open ${publicUrlSync() || 'your HTTPS address'} to cast this to your TV.`);
 
-  // ---- Server-side casting (Google Cast via the Aerie server) ----
+  // ---- Server-side casting (Google Cast and Samsung TVs, via the Aerie server) ----
+  const [castScanning, setCastScanning] = useState(false);
+  const findTvs = async (refresh = false) => {
+    setCastScanning(true);
+    // A speaker without a screen (Google Home) takes music, not films.
+    try { setCastDevices((await api.cast.devices(refresh) || []).filter(d => d.kind !== 'speaker')); }
+    catch { /* keep what we know */ }
+    finally { setCastScanning(false); }
+  };
   useEffect(() => {
     if (audio) return;
-    api.cast.devices().then(d => setCastDevices(d || [])).catch(() => {});
+    void findTvs();
+    const more = () => { void findTvs(); };
+    window.addEventListener(CAST_DEVICES_CHANGED, more);
+    return () => window.removeEventListener(CAST_DEVICES_CHANGED, more);
   }, [audio]);
 
   // While casting: poll the TV for state, mirror progress into Jellyfin so
@@ -1674,6 +1847,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     tvGone.current = 0;
     let lastReport = 0;
     let recoveredLocally = false;
+    let asking = false;
     const recoverLocally = (title: string, detail: string) => {
       if (recoveredLocally) return;
       recoveredLocally = true;
@@ -1692,7 +1866,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       tvOffset.current = 0;
       setTvCast(null); setTvState(null); setCastSwitchError(null);
       setPlaying(false); setEnded(false); setBuffering(false);
-      void loadStream(audioIdxRef.current, resumeAt, false);
+      void session.open(item.id, resumeAt, false);
       toast(title, 'error', `${detail} Playback is paused here at ${formatDuration(resumeAt)}; press Play to continue.`);
     };
     const strike = () => {
@@ -1706,7 +1880,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       // chooses Next, restarts, closes, or returns playback to this device.
       if (tvFinishedItemIdRef.current === item.id) return;
       const controllerGeneration = tvControllerGenerationRef.current;
-      if (!controllerGeneration) return;
+      if (!controllerGeneration || asking) return; // a slow TV: do not pile up questions
+      asking = true;
       api.cast.status(tvCast.ip, controllerGeneration).then(s => {
         // Restarting or restoring this same episode replaces the receiver
         // generation without changing `item.id`. Ignore a response from the
@@ -1719,8 +1894,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           // Movie ended (or the receiver dropped the media). Mark it finished
           // and retain the receiver target for Up Next / autoplay.
           if ((s as any).idleReason === 'FINISHED') {
-            const total = (s.duration || 0) + tvOffset.current
-              || Number(item.runtimeTicks || 0) / 1e7;
+            const total = castTotalSeconds(s.duration, tvOffset.current, item.runtimeTicks);
             tvLastAbsolutePositionRef.current = total;
             rememberEpisodeProgress(item, total, total, true);
             if (total > 0) api.media.progress(item.id, Math.round(total * 1e7), Math.round(total * 1e7), item.seriesId).catch(() => {});
@@ -1734,15 +1908,16 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           }
           const reason = String(s.idleReason || '').toLowerCase();
           if (reason && reason !== 'finished') {
-            recoverLocally('TV playback stopped', `${tvCast.name} reported ${reason}.`);
+            // Aerie may know better than this page where it stopped: a sleeping phone does not ask.
+            if (s.currentTime && s.currentTime > 2) tvLastAbsolutePositionRef.current = s.currentTime + tvOffset.current;
+            recoverLocally('TV playback stopped', reason === 'error' ? `${tvCast.name} could not play on.` : `It was stopped on ${tvCast.name}.`);
           } else strike();
           return;
         }
         if (s?.active) {
           tvGone.current = 0;
           setTvState(s);
-          const total = (s.duration || 0) + tvOffset.current
-            || Number(item.runtimeTicks || 0) / 1e7;
+          const total = castTotalSeconds(s.duration, tvOffset.current, item.runtimeTicks);
           const absolutePosition = (s.currentTime || 0) + tvOffset.current;
           tvLastAbsolutePositionRef.current = absolutePosition;
           rememberEpisodeProgress(item, absolutePosition, total, false);
@@ -1758,7 +1933,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         } else strike();
       }).catch(() => {
         if (tvControllerGenerationRef.current === controllerGeneration && !castTransitionRef.current) strike();
-      }); // unreachable TV/server counts too — never a stuck overlay
+      }).finally(() => { asking = false; }); // unreachable TV/server counts too — never a stuck overlay
     }, 4000);
     return () => clearInterval(t);
   }, [tvCast, item.id]);
@@ -1778,6 +1953,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     });
   };
 
+  /** The subtitles that are on, for the TV. One that somebody added belongs to this device. */
+  const castSubtitle = () => {
+    const track = subTracksRef.current.find(entry => entry.index === subIdxRef.current);
+    return track && !track.custom && typeof track.index === 'number'
+      ? { index: track.index, ...(track.lang ? { lang: track.lang } : {}), ...(track.forced ? { forced: true } : {}) } : undefined;
+  };
   const castToDevice = async (d: { ip: string; name: string }) => {
     setCastOpen(false);
     if (tvCast?.ip === d.ip) return; // already casting there
@@ -1789,7 +1970,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     // Switching devices resumes from the old TV's live position, else from local.
     const pos = Math.floor((prev ? (tvState?.currentTime || 0) + tvOffset.current : v?.currentTime || 0));
     try {
-      const r = await api.cast.play(d.ip, item.id, pos, loadLease.controllerGeneration, stereoActiveRef.current || undefined);
+      const r = await api.cast.play(d.ip, item.id, pos, loadLease.controllerGeneration, stereoActiveRef.current || undefined, castSubtitle());
       if (r.controllerGeneration !== loadLease.controllerGeneration) throw new Error('cast_generation_mismatch');
       if (requestToken !== castRequestTokenRef.current || !ownsCastLoad(loadLease)) {
         // The player closed or a newer device request won while this LOAD was
@@ -1803,20 +1984,13 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       if (prev && previousControllerGeneration) {
         api.cast.control(prev.ip, 'quit', undefined, previousControllerGeneration).catch(() => {});
       }
-      // Fully silence the local pipeline: a pending loadStream start() or hls
-      // buffer would otherwise resume audio underneath the casting overlay.
-      loadToken.current++;
-      try { hlsRef.current?.destroy(); } catch { /* */ }
-      hlsRef.current = null;
-      stopPlaybackPlan(playbackPlanRef.current);
-      playbackPlanRef.current = null;
+      // Fully silence this device, or it would resume underneath the casting overlay.
+      session.release();
       // Guard onTime before the next React render, then clear the handoff hint —
       // else an origin hop would resume the movie locally while the TV plays it.
       tvCastRef.current = d;
       tvItemIdRef.current = item.id;
       if ((window as any).__cbVideo?.itemId === item.id) (window as any).__cbVideo = null;
-      if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
-      setLoading(false);
       applyTvPlayback(r, pos);
       setCastSwitchError(null);
       setTvCast(d);
@@ -1826,7 +2000,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       // A lost HTTP response does not prove the receiver missed LOAD.
       api.cast.control(d.ip, 'quit', undefined, loadLease.controllerGeneration).catch(() => {});
       if (requestToken !== castRequestTokenRef.current || !owned) return;
-      toast('Cast failed', 'error', String(e?.message || 'The TV did not accept the stream.'));
+      toast('Cast failed', 'error', castErrorText(e, d.name));
     }
   };
 
@@ -1844,7 +2018,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     setTvCast(null); setTvState(null);
     setCastSwitchError(null);
     tvOffset.current = 0;
-    loadStream(audioIdx, resumeAt);
+    void session.open(item.id, resumeAt);
   };
   const closePlayer = () => {
     castRequestTokenRef.current += 1;
@@ -1855,10 +2029,35 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     tvFinishedItemIdRef.current = null;
     tvControllerGenerationRef.current = null;
     if (device && controllerGeneration) api.cast.control(device.ip, 'quit', undefined, controllerGeneration).catch(() => {});
-    stopPlaybackPlan(playbackPlanRef.current);
-    playbackPlanRef.current = null;
-    onClose();
+    // Hand the opener the final position (same rules as the progress reporter)
+    // so its cached item/rails resume correctly without a refetch.
+    const v = videoRef.current;
+    const castSnapshot = device ? castProgressSnapshot(tvState?.currentTime, tvState?.duration, tvOffset.current, item.runtimeTicks) : null;
+    let progress: PlaybackCloseProgress | undefined;
+    if (castSnapshot) progress = { itemId: item.id, positionTicks: Math.round(castSnapshot.positionSec * 1e7), runtimeTicks: Math.round(castSnapshot.durationSec * 1e7) };
+    else if (!device && !audio && v && session.owns(item.id) && v.currentTime > 5) {
+      progress = { itemId: item.id, positionTicks: Math.round(v.currentTime * 1e7), runtimeTicks: durationTicks() };
+    }
+    onClose(progress);
   };
+  // Browser/phone Back closes the player (through the same path as its own
+  // button, so the final position is still handed over) instead of leaving the page.
+  useBackToClose(true, () => {
+    // Fullscreen: Back is the way out on Android; leave fullscreen with the player.
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    closePlayer();
+  });
+  const menuOpen = ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen;
+  const closeMenus = () => {
+    setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setActionsOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+  };
+  // With a menu open, Back closes only that menu (the episode list has its own layer).
+  useBackToClose(menuOpen, closeMenus);
+  const openSeries = onOpenSeries && item.type === 'Episode' && item.seriesId ? () => {
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    closePlayer();
+    onOpenSeries(item);
+  } : undefined;
 
   const tvSkip = (delta: number) => {
     if (!tvCast || !tvCanSeek) return;
@@ -1894,7 +2093,11 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const toggleFs = () => {
     const el = containerRef.current; if (!el) return;
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+    else if (el.requestFullscreen) el.requestFullscreen().then(() => {
+      // A phone held upright turns to the film; the browser lets go of this when fullscreen ends.
+      const film = videoRef.current;
+      if (film && film.videoWidth > film.videoHeight) return (screen.orientation as any)?.lock?.('landscape');
+    }).catch(() => { /* no fullscreen, or a screen that does not turn */ });
     else {
       const video = videoRef.current as any;
       try { if (video?.webkitDisplayingFullscreen) video.webkitExitFullscreen?.(); else video?.webkitEnterFullscreen?.(); } catch { /* unsupported */ }
@@ -1917,8 +2120,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       const snapshot = castProgressSnapshot(tvState?.currentTime, tvState?.duration, tvOffset.current, item.runtimeTicks);
       if (snapshot) rememberEpisodeProgress(item, snapshot.positionSec, snapshot.durationSec, sourceWasFinished);
       const targetPosition = resumeEpisodeSeconds(effectiveTarget);
+      const subtitle = castSubtitle();
       const playForTransition = async (targetId: string, position: number) => {
-        const playback = await api.cast.play(device.ip, targetId, position, loadLease.controllerGeneration);
+        const playback = await api.cast.play(device.ip, targetId, position, loadLease.controllerGeneration, undefined, subtitle);
         if (playback.controllerGeneration !== loadLease.controllerGeneration) throw new Error('cast_generation_mismatch');
         return playback;
       };
@@ -2001,7 +2205,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     const snapshot = castProgressSnapshot(tvState?.currentTime, tvState?.duration, tvOffset.current, item.runtimeTicks);
     if (snapshot) rememberEpisodeProgress(item, snapshot.positionSec, snapshot.durationSec, sourceWasFinished);
     const playForRestart = async (position: number) => {
-      const playback = await api.cast.play(device.ip, item.id, position, loadLease.controllerGeneration);
+      const playback = await api.cast.play(device.ip, item.id, position, loadLease.controllerGeneration, undefined, castSubtitle());
       if (playback.controllerGeneration !== loadLease.controllerGeneration) throw new Error('cast_generation_mismatch');
       return playback;
     };
@@ -2128,15 +2332,22 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target;
-      const editing = target instanceof HTMLElement && target.matches('input, textarea, select, button, [contenteditable="true"]');
+      // A Modal stacked above the player owns the keyboard (see dialog-stack).
+      if (!ownsDialogKey(containerRef.current, event)) return;
+      // Buttons are not "editing": a clicked control keeps focus, which used to
+      // kill every shortcut. Only Space/Enter stay native so they activate it. The
+      // same goes for the seek and volume bars after a click.
+      const editing = target instanceof HTMLElement && (target.matches('input:not([type="range"]), textarea, select, [contenteditable="true"]')
+        || ((event.key === ' ' || event.key === 'Enter') && target.matches('button, a[href], [role="button"]')));
       if (event.key === 'Escape') {
-        if (ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) {
+        if (menuOpen || episodesOpen) {
           event.preventDefault();
-          setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setActionsOpen(false); setSettingsOpen(false); setChaptersOpen(false);
+          closeMenus(); setEpisodesOpen(false);
         } else if (!document.fullscreenElement) closePlayer();
         return;
       }
-      if (editing || ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || actionsOpen || settingsOpen || chaptersOpen) return;
+      if (editing || menuOpen || episodesOpen) return;
+      if (event.ctrlKey || event.metaKey) return; // the browser's own, such as Ctrl+F and Ctrl+L
 
       const v = videoRef.current;
       const key = event.key.toLowerCase();
@@ -2153,6 +2364,11 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         const delta = event.key === 'ArrowLeft' ? -5 : event.key === 'ArrowRight' ? 5 : key === 'j' ? -10 : 10;
         if (tvCast) tvSkip(delta);
         else if (v) v.currentTime = Math.max(0, Math.min(v.duration || Number.MAX_SAFE_INTEGER, v.currentTime + delta));
+      } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && v && !tvCast) {
+        event.preventDefault();
+        const up = event.key === 'ArrowUp';
+        v.volume = Math.max(0, Math.min(1, Math.round((v.volume + (up ? 0.05 : -0.05)) * 100) / 100));
+        if (up) v.muted = false;
       } else if (key === 'm' && v && !tvCast) {
         event.preventDefault(); v.muted = !v.muted;
       } else if (key === 'c' && !audio) {
@@ -2174,7 +2390,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actionsOpen, audio, audioOpen, speedOpen, qualityOpen, castOpen, ccOpen, stereoOpen, settingsOpen, chaptersOpen, chapters, activeEpisodeNavigation?.next?.id, activeEpisodeNavigation?.previous?.id,
+  }, [actionsOpen, audio, audioOpen, speedOpen, qualityOpen, castOpen, ccOpen, stereoOpen, settingsOpen, chaptersOpen, episodesOpen, chapters,activeEpisodeNavigation?.next?.id, activeEpisodeNavigation?.previous?.id,
     activeEpisodeNavigation?.onSelect, episodeSwitching, item.id, item.name, item.runtimeTicks, item.seriesId,
     onClose, tvCanSeek, tvCast, tvState?.currentTime, tvState?.duration, tvState?.playerState]);
   const subJobPct = subJob ? Math.max(0, Math.min(99, Math.round(subJob.progress * 100))) : 0;
@@ -2187,6 +2403,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         : 'Matching subtitles to the dialogue…';
   const playerSec = tvCast ? (tvState?.currentTime || 0) + tvOffset.current : curTime;
   const currentChapterIndex = activeVideoChapterIndex(chapters, playerSec);
+  const previewChapter = seekPreview ? chapters[activeVideoChapterIndex(chapters, seekPreview.sec)]?.name : undefined;
   const activeSegment = !audio ? segments.find(s => playerSec >= s.startSec && playerSec < s.endSec - 0.5) : undefined;
   const skipActiveSegment = () => {
     if (!activeSegment) return;
@@ -2231,15 +2448,23 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         key: `tr-${language}`,
         label: `Translate current to ${translatedLanguageName(language)}`,
         detail: translationProviderAvailable
-          ? (subIdx == null ? `${translationProviderName} · select a subtitle first` : translationProviderName)
+          ? (!textSubtitleSelected ? `${translationProviderName} · select a ${subIdx == null ? '' : 'text '}subtitle first` : translationProviderName)
           : `${translationProviderDetail} · unavailable`,
-        disabled: !!subJob || subIdx == null || !translationProviderAvailable,
+        disabled: !!subJob || !textSubtitleSelected || !translationProviderAvailable,
         onClick: () => { const source = currentSource(); if (source) startSubJob('Translating', () => api.subtitles.translate(item.id, source, language)); },
       }));
   const aiToolsAllowed = translationAiAllowed !== false;
   const stereoFull = stereoRenditions.find(rendition => rendition.kind === 'full');
   const stereoJobPct = Math.max(0, Math.min(99, Math.round((stereoJob?.progress || 0) * 100)));
   const playerActions: PlayerAction[] = [];
+  const episodeDrawerQueue = activeEpisodeNavigation?.queue;
+  if (!audio && episodeDrawerQueue && (episodeDrawerQueue.length > 1 || activeEpisodeNavigation?.loading)) {
+    playerActions.push({
+      key: 'episodes', label: 'Episodes', icon: <Icon.Grid size={20} />, active: episodesOpen,
+      popup: 'dialog', expanded: episodesOpen,
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setEpisodesOpen(open => !open); },
+    });
+  }
   if (!audio && downloads.supported()) {
     playerActions.push({
       key: 'offline',
@@ -2297,7 +2522,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
     const qualityOption = playbackPlan.qualityOptions.find(option => option.id === videoPreferences.quality);
     playerActions.push({
       key: 'quality',
-      label: `Quality · ${qualityOption?.label || videoPreferences.quality} · ${playbackStatusLabel(playbackPlan, activePlaybackVariant)}`,
+      label: `Quality · ${qualityOption?.label || videoPreferences.quality}`,
       icon: <span className="text-[10px] font-bold tabular-nums">{videoPreferences.quality === 'auto' ? 'AUTO' : videoPreferences.quality.replace('p', '')}</span>,
       active: videoPreferences.quality !== 'auto',
       popup: 'dialog', expanded: qualityOpen,
@@ -2312,16 +2537,11 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(false); setSpeedOpen(true); },
     });
   }
-  if (castDevices.length > 0 || canRemote) {
+  if (!audio) {
     playerActions.push({
       key: 'cast', label: tvCast ? `Playing on ${tvCast.name}` : 'Cast to TV', icon: <CastIcon />, active: casting || !!tvCast,
       popup: 'dialog', expanded: castOpen,
-      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setCastOpen(o => !o); },
-    });
-  } else if (!audio && remoteBlocked) {
-    playerActions.push({
-      key: 'cast-blocked', label: 'Casting needs HTTPS', icon: <CastIcon />, dim: true,
-      onClick: () => { setActionsOpen(false); castBlocked(); },
+      onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); if (!castOpen && !castDevices.length) void findTvs(true); setCastOpen(o => !o); },
     });
   }
   if (canAirplay) {
@@ -2337,9 +2557,19 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       onClick: () => { setActionsOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setChaptersOpen(false); setSettingsOpen(open => !open); },
     });
   }
-  const controlsVisible = ctrlShow || !playing || controlsFocused || actionsOpen || ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || settingsOpen || chaptersOpen || !!subJob || !!stereoJob;
+  const controlsVisible = ctrlShow || !playing || actionsOpen || ccOpen || stereoOpen || audioOpen || speedOpen || qualityOpen || castOpen || settingsOpen || chaptersOpen || episodesOpen || !!subJob || !!stereoJob;
+  controlsVisibleRef.current = controlsVisible;
+  useEffect(() => {
+    // Hidden buttons must not keep the keyboard: Enter could press one nobody sees. The
+    // player itself takes over, so Space still pauses and Tab brings the controls back.
+    const player = containerRef.current, active = document.activeElement;
+    if (controlsVisible || !player || !active || active === player || !player.contains(active)) return;
+    parkingFocusRef.current = true;
+    player.focus({ preventScroll: true });
+    parkingFocusRef.current = false;
+  }, [controlsVisible]);
   const mediaDuration = dur || (item.runtimeTicks ? item.runtimeTicks / 1e7 : 0) || 0;
-  const playedPct = mediaDuration ? Math.max(0, Math.min(100, (curTime / mediaDuration) * 100)) : 0;
+  const playedPct = mediaDuration ? Math.max(0, Math.min(100, ((scrubSec ?? curTime) / mediaDuration) * 100)) : 0;
   const bufferedPct = mediaDuration ? Math.max(playedPct, Math.min(100, (bufferedEnd / mediaDuration) * 100)) : 0;
   const nearEpisodeEnd = !!activeEpisodeNavigation && (ended || (mediaDuration > 0
     && curTime >= Math.max(mediaDuration * 0.9, mediaDuration - 60)));
@@ -2374,42 +2604,50 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
   const subtitleStyle: React.CSSProperties = {
     fontSize: `clamp(${(1.05 * subtitleScale).toFixed(3)}rem, ${(3.4 * subtitleScale).toFixed(3)}vh, ${(2.6 * subtitleScale).toFixed(3)}rem)`,
     backgroundColor: subtitleAppearance.background === 'black' ? `rgba(0,0,0,${subtitleOpacity})` : 'transparent',
-    color: subtitleAppearance.contrast === 'high' ? '#fff' : '#f8fafc',
+    color: subtitleAppearance.contrast === 'high' ? '#fff' : '#f3eadb',
     fontWeight: subtitleAppearance.contrast === 'high' ? 600 : 400,
     textShadow: subtitleTextShadow,
   };
 
   return createPortal((
-    <div ref={containerRef} className="fixed inset-0 z-[300] bg-black flex flex-col animate-fade-in"
+    <div ref={containerRef} className={cx('fixed inset-0 z-[300] bg-black flex flex-col animate-fade-in', !controlsVisible && 'cursor-none')}
       role="dialog" aria-modal="true" aria-label={`Video player: ${item.name}`} tabIndex={-1}
-      onPointerMove={() => { notePlaybackInteraction(); pokeCtrls(); }}
-      onPointerDown={() => { notePlaybackInteraction(); pokeCtrls(); }}
+      onPointerMove={event => {
+        // Browsers also report a "move" when something under a still pointer changes.
+        const [x, y] = lastPointRef.current;
+        if (event.clientX === x && event.clientY === y) return;
+        lastPointRef.current = [event.clientX, event.clientY];
+        notePlaybackInteraction(); pokeCtrls();
+      }}
+      onPointerDown={() => { lastPressRef.current = Date.now(); notePlaybackInteraction(); pokeCtrls(); }}
       onFocusCapture={event => {
         const target = event.target;
-        if (target instanceof HTMLElement && target !== containerRef.current && !target.matches('video, canvas')) setControlsFocused(true);
-        pokeCtrls();
+        if (target instanceof HTMLElement && target !== containerRef.current && !target.matches('video, canvas')
+          // Focus left behind by a mouse click or tap must not pin the controls over the film.
+          && target.matches(':focus-visible') && !(target.matches('input[type="range"]') && Date.now() - lastPressRef.current < 500)) pokeCtrls(6000);
+        else pokeCtrls();
       }}
-      onBlurCapture={event => {
-        const next = event.relatedTarget;
-        const focusedControl = next instanceof HTMLElement && containerRef.current?.contains(next)
-          && next !== containerRef.current && !next.matches('video, canvas');
-        setControlsFocused(!!focusedControl);
-        pokeCtrls();
-      }}>
-      <div className={cx('absolute top-0 inset-x-0 z-[30] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] bg-gradient-to-b from-black/90 via-black/55 to-transparent transition-opacity duration-300',
+      onKeyDownCapture={event => { if (event.target !== containerRef.current) pokeCtrls(6000); }}>
+      <div className={cx('absolute top-0 inset-x-0 z-[30] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] top-fade transition-opacity duration-300',
         controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none')}>
         <div className="flex items-center gap-2 min-w-0">
-          <button className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 shrink-0" onClick={closePlayer} aria-label="Close player"><Icon.ChevronLeft size={26} /></button>
+          <button className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/15 active:bg-white/25 shrink-0" onClick={closePlayer} aria-label="Close player"><Icon.ChevronLeft size={26} /></button>
           <div className="min-w-0 flex-1 leading-tight">
-            <p className="text-white font-semibold truncate">{item.name}</p>
-            {(casting || item.seriesName) && (
-              <p className={cx('mt-1 text-xs truncate', casting ? 'text-brand-300' : 'text-slate-400')}>
-                {casting ? 'Casting to TV…' : <>{item.seriesName}{item.seasonNumber != null && item.episodeNumber != null ? ` · S${item.seasonNumber}E${item.episodeNumber}` : ''}</>}
-              </p>
-            )}
+            <p className="font-title text-lg sm:text-xl leading-tight text-white font-bold truncate">{item.name}</p>
+            {casting ? (
+              <p className="mt-1 text-xs truncate text-brand-300">Casting to TV…</p>
+            ) : item.seriesName ? (openSeries ? (
+              <button type="button" onClick={openSeries} title={`Go to ${item.seriesName}`} aria-label={`Go to series: ${item.seriesName}`}
+                className="mt-0.5 -ml-1.5 px-1.5 py-1 max-w-full inline-flex items-center gap-0.5 rounded-md text-xs text-slate-300 hover:text-white hover:bg-white/10 active:bg-white/20">
+                <span className="truncate">{item.seriesName}{episodeCode(item) ? ` · ${episodeCode(item)}` : ''}</span>
+                <Icon.ChevronRight size={14} className="shrink-0" />
+              </button>
+            ) : (
+              <p className="mt-1 text-xs truncate text-slate-400">{item.seriesName}{episodeCode(item) ? ` · ${episodeCode(item)}` : ''}</p>
+            )) : null}
           </div>
           <div className="hidden lg:flex items-center gap-1 shrink-0" aria-label="Playback options">
-            {playerActions.map(action => (
+            {playerActions.filter(action => PINNED_ACTIONS.has(action.key)).map(action => (
               <CtrlBtn key={action.key} onClick={action.onClick} title={action.label} active={action.active} dim={action.dim}
                 popup={action.popup} expanded={action.expanded}>
                 {action.icon}
@@ -2417,8 +2655,8 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             ))}
           </div>
           {playerActions.length > 0 && (
-            <div className="lg:hidden shrink-0">
-              <CtrlBtn onClick={() => { setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setActionsOpen(o => !o); }}
+            <div className="shrink-0">
+              <CtrlBtn onClick={() => { setEpisodesOpen(false); setCcOpen(false); setStereoOpen(false); setAudioOpen(false); setSpeedOpen(false); setQualityOpen(false); setCastOpen(false); setSettingsOpen(false); setChaptersOpen(false); setActionsOpen(o => !o); }}
                 title="More playback options" active={actionsOpen} popup="menu" expanded={actionsOpen}><Icon.More size={22} /></CtrlBtn>
             </div>
           )}
@@ -2457,9 +2695,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             <div className="mt-1 border-t border-white/10 px-3 py-2.5">
               <div className="flex items-center gap-2">
                 <span className="min-w-0 flex-1 text-xs text-slate-300">Subtitle timing <span className="tabular-nums text-slate-500">{videoPreferences.subtitleOffsetMs === 0 ? '0.0s' : `${videoPreferences.subtitleOffsetMs > 0 ? '+' : ''}${(videoPreferences.subtitleOffsetMs / 1000).toFixed(1)}s`}</span></span>
-                <button type="button" className="min-w-11 h-11 rounded-lg bg-white/10 text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: videoPreferencesRef.current.subtitleOffsetMs - 100 })} aria-label="Show subtitles 0.1 seconds earlier">−0.1</button>
-                <button type="button" className="min-w-11 h-11 rounded-lg bg-white/10 text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: 0 })} aria-label="Reset subtitle timing">Reset</button>
-                <button type="button" className="min-w-11 h-11 rounded-lg bg-white/10 text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: videoPreferencesRef.current.subtitleOffsetMs + 100 })} aria-label="Show subtitles 0.1 seconds later">+0.1</button>
+                <button type="button" className="min-w-11 h-11 px-2 rounded-lg border border-edge text-sm font-semibold text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: videoPreferencesRef.current.subtitleOffsetMs - 100 })} aria-label="Show subtitles 0.1 seconds earlier">−0.1</button>
+                <button type="button" className="min-w-11 h-11 px-2 rounded-lg border border-edge text-sm font-semibold text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: 0 })} aria-label="Reset subtitle timing">Reset</button>
+                <button type="button" className="min-w-11 h-11 px-2 rounded-lg border border-edge text-sm font-semibold text-white hover:bg-white/15" onClick={() => updateVideoPreferences({ subtitleOffsetMs: videoPreferencesRef.current.subtitleOffsetMs + 100 })} aria-label="Show subtitles 0.1 seconds later">+0.1</button>
               </div>
               <button type="button" className="mt-2 w-full text-left text-xs text-brand-300 hover:text-brand-200"
                 aria-haspopup="dialog" aria-expanded={settingsOpen}
@@ -2471,15 +2709,16 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           tools={[
             { key: 'gen', label: subJob?.action === 'Generating' ? `Generating… ${Math.round(subJob.progress * 100)}%` : 'Create subtitles from audio', detail: 'Local speech-to-text with automatic language detection · this is not translation', disabled: !!subJob || !aiToolsAllowed, onClick: () => startSubJob('Generating', () => api.subtitles.generate(item.id)) },
             ...translationTools,
-            { key: 'tr-settings', label: 'Choose translation engine & languages…', onClick: () => { setCcOpen(false); window.location.href = '/settings?tab=ai'; } },
-            { key: 'sync', label: subJob?.action === 'Syncing' ? `Syncing… ${Math.round(subJob.progress * 100)}%` : 'Sync current to audio', disabled: !!subJob || subIdx == null || !aiToolsAllowed, onClick: () => { const s = currentSource(); if (s) startSubJob('Syncing', () => api.subtitles.sync(item.id, s)); } },
-            { key: 'clean', label: 'Clean up current', disabled: !!subJob || subIdx == null || !aiToolsAllowed, onClick: () => { setCcOpen(false); cleanCurrent(); } },
+            { key: 'tr-settings', label: 'Choose translation engine & languages…', onClick: () => { window.location.href = '/settings?tab=ai'; } },
+            { key: 'sync', label: subJob?.action === 'Syncing' ? `Syncing… ${Math.round(subJob.progress * 100)}%` : 'Sync current to audio', disabled: !!subJob || !textSubtitleSelected || !aiToolsAllowed, onClick: () => { const s = currentSource(); if (s) startSubJob('Syncing', () => api.subtitles.sync(item.id, s)); } },
+            { key: 'clean', label: 'Clean up current', disabled: !!subJob || !textSubtitleSelected || !aiToolsAllowed, onClick: () => { setCcOpen(false); cleanCurrent(); } },
           ]} />
         <TrackMenu open={audioOpen} onClose={() => setAudioOpen(false)} heading="Audio" current={audioIdx} onPick={chooseAudio}
           options={audioTracks.map((a, i) => ({ key: `a${a.index ?? i}`, label: audioTrackDisplayLabel(a, i), value: a.index }))} />
         <TrackMenu open={speedOpen} onClose={() => setSpeedOpen(false)} heading="Playback speed" current={playbackRate} onPick={value => choosePlaybackRate(Number(value))}
           options={VIDEO_PLAYBACK_RATES.map(rate => ({ key: `speed-${rate}`, label: `${playbackRateLabel(rate)}${rate === 1 ? ' · Normal' : ''}`, value: rate }))} />
         {playbackPlan && <TrackMenu open={qualityOpen} onClose={() => setQualityOpen(false)} heading="Video quality" current={videoPreferences.quality} onPick={chooseQuality}
+          footer={<p className="px-3 py-2 text-xs text-slate-400">Now: {playbackStatusLabel(playbackPlan, activePlaybackVariant)}</p>}
           options={playbackPlan.qualityOptions.map(option => ({
             key: `quality-${option.id}`,
             label: `${option.label}${option.id === 'auto' ? ' · best for this device and connection' : option.id === 'original' ? ' · no resolution cap' : ' maximum'}`,
@@ -2487,6 +2726,9 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
           }))} />}
         <PlayerPreferencesMenu open={settingsOpen} onClose={() => setSettingsOpen(false)} preferences={videoPreferences}
           audioTracks={audioTracks} subtitleTracks={subTracks} playbackPlan={playbackPlan} onChange={updateVideoPreferences} />
+        {episodeDrawerQueue && <EpisodeDrawer open={episodesOpen} onClose={() => setEpisodesOpen(false)} queue={episodeDrawerQueue}
+          currentId={item.id} loading={activeEpisodeNavigation?.loading} disabled={episodeSwitching}
+          onPick={episode => { void selectEpisode(episode); }} />}
         <ChapterMenu open={chaptersOpen} onClose={() => setChaptersOpen(false)} chapters={chapters}
           currentIndex={currentChapterIndex} onSeek={seekChapter} onPrevious={previousChapter} onNext={nextChapter} />
         {/* Cast device picker */}
@@ -2496,7 +2738,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             <div ref={castPopupRef} role="dialog" aria-label="Cast devices" tabIndex={-1}
               onKeyDown={event => handlePopupListKeyDown(event, () => setCastOpen(false))}
               className="absolute right-2 top-[max(3.75rem,calc(env(safe-area-inset-top)+3.25rem))] z-[320] w-64 max-w-[76vw] glass-strong rounded-xl shadow-float overflow-hidden animate-fade-in">
-              <p className="px-3 py-2 text-[11px] uppercase tracking-wide text-slate-400 border-b border-white/10">Cast to</p>
+              <p className="px-3 py-2 text-sm font-semibold text-slate-300 border-b border-ink-600">Cast to</p>
               <div className="max-h-[52vh] overflow-y-auto py-1">
                 {castDevices.map(d => (
                   <button key={d.ip} type="button" onClick={() => castToDevice(d)}
@@ -2514,12 +2756,12 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
                   </button>
                 )}
                 {castDevices.length === 0 && !canRemote && (
-                  <p className="px-3 py-2.5 text-sm text-slate-400">No cast devices found.</p>
+                  <p className="px-3 py-2.5 text-sm text-slate-400" role="status">{castScanning ? 'Looking for TVs…' : noCastDeviceText('No TV found. Is it switched on and on the same network?')}</p>
                 )}
                 <button type="button"
-                  onClick={() => api.cast.devices(true).then(d => setCastDevices(d || [])).catch(() => {})}
+                  disabled={castScanning} onClick={() => { void findTvs(true); }}
                   className="w-full min-h-11 text-left px-3 py-2.5 text-xs text-slate-400 hover:bg-white/10 border-t border-white/10">
-                  ⟳ Rescan network
+                  {castScanning ? 'Searching…' : '⟳ Search again'}
                 </button>
               </div>
             </div>
@@ -2527,7 +2769,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         )}
       </div>
       {subJob && (
-        <div className="absolute left-1/2 -translate-x-1/2 top-[calc(env(safe-area-inset-top)+4.75rem)] z-20 w-[calc(100%-2rem)] max-w-md rounded-2xl border border-white/10 bg-black/80 backdrop-blur-xl px-4 py-3 shadow-float pointer-events-none"
+        <div className="absolute left-1/2 -translate-x-1/2 top-[calc(env(safe-area-inset-top)+4.75rem)] z-20 w-[calc(100%-2rem)] max-w-md rounded-2xl border border-ink-600 bg-ink-850 px-4 py-3 shadow-float pointer-events-none"
           role="progressbar" aria-label={`${subJob.action} AI subtitles`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={subJobPct}>
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-brand-500/20 text-brand-300 grid place-items-center shrink-0"><Icon.Sparkles size={18} /></div>
@@ -2540,40 +2782,40 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             </div>
           </div>
           <div className="relative h-2 mt-3 rounded-full overflow-hidden bg-white/10">
-            <div className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-brand-600 to-brand-400 transition-[width] duration-500"
+            <div className="absolute inset-y-0 left-0 rounded-full bg-brand-500 transition-[width] duration-500"
               style={{ width: `${subJobPct}%` }} />
             {subJobPct === 0 && <div className="absolute inset-y-0 left-0 w-1/4 rounded-full bg-brand-400/70 animate-pulse" />}
           </div>
         </div>
       )}
       {stereoJob && (
-        <div className={cx('absolute left-1/2 -translate-x-1/2 z-20 w-[calc(100%-2rem)] max-w-md rounded-2xl border border-white/10 bg-black/80 backdrop-blur-xl px-4 py-3 shadow-float',
+        <div className={cx('absolute left-1/2 -translate-x-1/2 z-20 w-[calc(100%-2rem)] max-w-md rounded-2xl border border-ink-600 bg-ink-850 px-4 py-3 shadow-float',
           subJob ? 'top-[calc(env(safe-area-inset-top)+11.5rem)]' : 'top-[calc(env(safe-area-inset-top)+4.75rem)]')}
           role="progressbar" aria-label="Creating red/cyan 3D movie" aria-valuemin={0} aria-valuemax={100} aria-valuenow={stereoJobPct}>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-cyan-500/20 text-cyan-300 grid place-items-center shrink-0"><StereoIcon /></div>
+            <div className="w-9 h-9 rounded-xl bg-brand-500/20 text-brand-300 grid place-items-center shrink-0"><StereoIcon /></div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-3">
                 <p className="text-sm font-semibold text-white truncate">Creating red/cyan 3D</p>
-                <span className="text-sm font-semibold text-cyan-300 tabular-nums shrink-0">{stereoJobPct}%</span>
+                <span className="text-sm font-semibold text-brand-300 tabular-nums shrink-0">{stereoJobPct}%</span>
               </div>
               <p className="text-xs text-slate-400 truncate mt-0.5">{stereoJob.status === 'queued' ? 'Waiting for the RTX GPU…' : stereoJobPct < 8 ? 'Detecting scene cuts and stabilizing depth…' : 'Rendering the stereoscopic movie…'}</p>
             </div>
           </div>
           <div className="relative h-2 mt-3 rounded-full overflow-hidden bg-white/10">
-            <div className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-red-500 via-fuchsia-500 to-cyan-400 transition-[width] duration-500"
+            <div className="absolute inset-y-0 left-0 rounded-full bg-brand-500 transition-[width] duration-500"
               style={{ width: `${stereoJobPct}%` }} />
-            {stereoJobPct === 0 && <div className="absolute inset-y-0 left-0 w-1/4 rounded-full bg-cyan-400/70 animate-pulse" />}
+            {stereoJobPct === 0 && <div className="absolute inset-y-0 left-0 w-1/4 rounded-full bg-brand-400/70 animate-pulse" />}
           </div>
         </div>
       )}
       {showEpisodePrompt && !tvCast && !error && (
-        <div className={cx('absolute left-4 sm:left-8 z-[20] max-w-[calc(100%-2rem)] sm:max-w-sm rounded-xl border border-white/10 bg-black/80 backdrop-blur-lg p-3 shadow-float',
+        <div className={cx('absolute left-4 sm:left-8 z-[20] max-w-[calc(100%-2rem)] sm:max-w-sm rounded-2xl border border-ink-600 bg-ink-850 p-3 shadow-float',
           activeSegment ? 'bottom-52 sm:bottom-48' : 'bottom-36 sm:bottom-32')}>
           {activeEpisodeNavigation?.next ? (
             <div className="flex items-center gap-3">
               <div className="min-w-0 flex-1">
-                <p className="text-[11px] uppercase tracking-wide text-brand-300">
+                <p className="text-xs font-semibold text-brand-300">
                   {autoplayWaitingForInteraction ? 'Still watching?' : autoplayCountdown != null ? `Playing next in ${autoplayCountdown}s` : 'Up next'}
                 </p>
                 <p className="text-sm font-medium text-white truncate mt-0.5">{episodeNumberLabel(activeEpisodeNavigation.next)}</p>
@@ -2608,23 +2850,23 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         {episodeStatusAnnouncement}
       </div>
       {activeSegment && (!tvCast || (tvCanSeek && !castFinished)) && <button type="button" onClick={skipActiveSegment}
-        className="absolute right-5 sm:right-10 bottom-36 sm:bottom-32 z-[20] rounded-xl bg-white text-black font-semibold px-5 py-3 shadow-float hover:bg-slate-100 active:scale-95 transition"
+        className="absolute right-5 sm:right-10 bottom-36 sm:bottom-32 z-[20] btn-primary !px-5 !py-3 !text-base shadow-float"
         aria-label={`Skip ${activeSegment.kind}`}>Skip {activeSegment.kind}</button>}
       {(loading || buffering) && !error && !tvCast && (
         <div className="absolute inset-0 z-[7] grid place-items-center text-white pointer-events-none" role="status" aria-live="polite">
-          <div className="rounded-2xl bg-black/55 backdrop-blur-sm px-4 py-3 flex items-center gap-3 shadow-float">
+          <div className="rounded-2xl bg-ink-950/85 px-4 py-3 flex items-center gap-3 shadow-float">
             <Spinner size={loading ? 36 : 26} />
             <span className="text-sm font-medium">{loading ? 'Loading video…' : 'Buffering…'}</span>
           </div>
         </div>
       )}
       {error && (
-        <div className="absolute inset-0 z-[9] grid place-items-center text-center p-6 bg-black/60">
-          <div className="max-w-md rounded-2xl bg-ink-900/90 border border-white/10 p-5 shadow-float">
+        <div className="absolute inset-0 z-[9] grid place-items-center text-center p-6 bg-ink-950/75">
+          <div className="max-w-md rounded-2xl bg-ink-850 border border-ink-600 p-5 shadow-float">
             <p className="text-white font-semibold">Playback stopped</p>
             <p className="text-sm text-slate-300 mt-1">{error}</p>
             <div className="flex items-center justify-center gap-2 mt-4">
-              <button className="btn-primary !min-h-11" onClick={() => loadStream(audioIdx, curTime)}>Try again</button>
+              <button className="btn-primary !min-h-11" onClick={() => void session.retry()}>Try again</button>
               <button className="btn-secondary !min-h-11" onClick={closePlayer}>Close</button>
             </div>
           </div>
@@ -2632,23 +2874,23 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       )}
       {/* Casting overlay: the TV is playing, the local video stays paused */}
       {tvCast && (
-        <div className="absolute inset-0 z-[5] grid place-items-center bg-black/85 p-6">
+        <div className="absolute inset-0 z-[5] grid place-items-center bg-ink-950/90 p-6">
           <div className="text-center max-w-sm w-full">
-            <div className="mx-auto w-16 h-16 rounded-2xl bg-brand-600/20 text-brand-400 grid place-items-center mb-4"><CastIcon /></div>
-            <p className="text-white font-semibold text-lg truncate">{castFinished ? 'Finished on' : 'Playing on'} {tvCast.name}</p>
+            <div className="mx-auto w-16 h-16 rounded-2xl bg-brand-500 text-ink-950 grid place-items-center mb-4"><CastIcon /></div>
+            <p className="font-title text-white font-bold text-xl truncate">{castFinished ? 'Finished on' : 'Playing on'} {tvCast.name}</p>
             <p className="text-sm text-slate-400 mt-1 truncate">{item.name}</p>
             <p className="text-xs text-slate-500 mt-2 tabular-nums">
               {episodeSwitching ? 'Switching episode…' : castFinished ? 'Finished' : tvState?.playerState === 'PAUSED' ? 'Paused' : tvState?.playerState === 'BUFFERING' ? 'Buffering…' : 'Playing'}
               {tvState?.currentTime != null && ` · ${formatDuration(tvState.currentTime + tvOffset.current)}${tvState?.duration ? ` / ${formatDuration(tvState.duration + tvOffset.current)}` : ''}`}
             </p>
             {castSwitchError && (
-              <p className="mt-3 rounded-lg border border-red-400/25 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-red-200" role="alert">
+              <p className="mt-3 rounded-lg border border-accent-red/50 bg-accent-red/10 px-3 py-2 text-xs leading-relaxed text-accent-red" role="alert">
                 {castSwitchError}
               </p>
             )}
             {castFinished && activeEpisodeNavigation?.next && (
-              <div className="mt-4 rounded-xl border border-white/10 bg-white/5 px-3 py-3 text-left">
-                <p className="text-[11px] uppercase tracking-wide text-brand-300">
+              <div className="mt-4 rounded-xl border border-ink-600 bg-ink-850 px-3 py-3 text-left">
+                <p className="text-xs font-semibold text-brand-300">
                   {autoplayWaitingForInteraction ? 'Still watching?' : autoplayCountdown != null ? `Playing next in ${autoplayCountdown}s` : 'Up next'}
                 </p>
                 <p className="mt-1 truncate text-sm font-medium text-white">{episodeNumberLabel(activeEpisodeNavigation.next)}</p>
@@ -2670,7 +2912,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             )}
             <div className="flex items-center justify-center gap-2 mt-5 flex-wrap">
               {activeEpisodeNavigation && (
-                <button type="button" className="w-11 h-11 grid place-items-center rounded-full text-white bg-white/10 hover:bg-white/15 active:bg-white/25 disabled:opacity-45"
+                <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-white border border-edge hover:bg-white/15 active:bg-white/25 disabled:opacity-45"
                   onClick={previousEpisode} disabled={previousEpisodeControlDisabled}
                   aria-label={previousEpisodeControlLabel} title={previousEpisodeControlTitle}>
                   <Icon.Prev size={20} />
@@ -2684,7 +2926,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
               </button>}
               {tvCanSeek && !castFinished && <button className="btn-secondary !min-h-11 !px-3.5" onClick={() => tvSkip(30)} title="Forward 30 seconds">+30s</button>}
               {activeEpisodeNavigation?.next && (
-                <button type="button" className="w-11 h-11 grid place-items-center rounded-full text-white bg-white/10 hover:bg-white/15 active:bg-white/25 disabled:opacity-45"
+                <button type="button" className="w-11 h-11 grid place-items-center rounded-xl text-white border border-edge hover:bg-white/15 active:bg-white/25 disabled:opacity-45"
                   onClick={() => void selectEpisode(activeEpisodeNavigation.next)} disabled={episodeSwitching}
                   aria-label={`Next episode: ${episodeNumberLabel(activeEpisodeNavigation.next)} (Shift+N)`} title="Next episode (Shift+N)">
                   <Icon.Next size={20} />
@@ -2698,18 +2940,35 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
         </div>
       )}
       <video ref={videoRef} controls={false} playsInline
-        onClick={() => { pokeCtrls(); togglePlay(); }}
-        onDoubleClick={toggleFs}
-        className={cx('w-full h-full object-contain bg-black', upscale && 'opacity-0')}
+        onPointerUp={(e) => { lastPointerRef.current = e.pointerType; }}
+        onClick={event => {
+          // On a touch screen the first tap only brings the hidden controls back;
+          // pausing on that tap interrupted playback every time someone reached
+          // for the seek bar or the close button.
+          // The touch itself already revealed them (pointer handlers run before
+          // click), so "hidden" is judged by how recently they came back.
+          const reveal = lastPointerRef.current === 'touch'
+            && (!controlsVisibleRef.current || performance.now() - revealedAtRef.current < 700);
+          pokeCtrls();
+          if (lastPointerRef.current === 'touch') touchTaps.tap(videoSide(event), event.timeStamp, reveal);
+          else togglePlay();
+        }}
+        onDoubleClick={event => { if (lastPointerRef.current !== 'touch' || videoSide(event) === 0) toggleFs(); }}
+        className={cx('w-full h-full object-contain bg-black touch-manipulation', upscale && 'opacity-0')}
         poster={item.backdropUrl || item.posterUrl} aria-label={`Playing ${item.name}`} />
       {/* 2K/4K upscale output: FSR-rendered frames from the invisible video. */}
       {upscale && (
         <canvas ref={canvasRef} className="absolute inset-0 z-[2] w-full h-full object-contain bg-black pointer-events-none" />
       )}
+      {jumpHint && (
+        <div aria-hidden="true" className={cx('absolute top-1/2 -translate-y-1/2 z-[7] rounded-2xl bg-ink-950/85 px-4 py-3 text-base font-semibold text-white tabular-nums shadow-float pointer-events-none', jumpHint.side < 0 ? 'left-8' : 'right-8')}>
+          {jumpHint.side < 0 ? '−' : '+'}{jumpHint.sec} s
+        </div>
+      )}
       {/* Shared subtitle overlay stays clear of the single Aerie control bar. */}
       {!tvCast && cueText && (
         <div className={cx('absolute inset-x-0 z-[4] flex justify-center px-6 pointer-events-none transition-all',
-          controlsVisible ? 'bottom-28 sm:bottom-24' : 'bottom-8')}>
+          controlsVisible ? 'bottom-32' : 'bottom-8')}>
           <p className="text-center leading-snug rounded-lg px-3 py-1.5 whitespace-pre-line max-w-[90%]"
             style={subtitleStyle}>{cueText}</p>
         </div>
@@ -2717,7 +2976,7 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
       {/* One control surface for native, HLS and upscaled playback. */}
       {!tvCast && !error && (
         <div className={cx('absolute inset-x-0 bottom-0 z-[8] px-3 sm:px-5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-12',
-          'bg-gradient-to-t from-black/95 via-black/70 to-transparent transition-opacity duration-300',
+          'bg-gradient-to-t from-ink-950/95 via-ink-950/80 to-transparent transition-opacity duration-300',
           controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none')} role="group" aria-label="Playback controls">
           <div className="relative h-8 flex items-center"
             onPointerLeave={() => setSeekPreview(null)}
@@ -2730,81 +2989,70 @@ export function VideoPlayer({ item, audio = false, onClose, episodeNavigation, o
             {seekPreview && !audio && (
               <div className="absolute bottom-8 -translate-x-1/2 pointer-events-none"
                 style={{ left: `clamp(5rem, ${seekPreview.leftPct}%, calc(100% - 5rem))` }}>
-                <img src={api.media.previewUrl(item.id, seekPreview.sec)} alt=""
-                  className="w-40 aspect-video object-cover rounded-lg border border-white/20 bg-black shadow-float" />
-                <p className="text-center text-xs text-white bg-black/80 rounded px-1.5 py-0.5 w-fit mx-auto -mt-6 relative">{formatDuration(seekPreview.sec)}</p>
+                <SeekFrame src={api.media.previewUrl(item.id, seekPreview.sec)} />
+                <p className="text-center text-xs font-semibold text-white bg-ink-950 rounded px-1.5 py-0.5 w-fit max-w-[10rem] truncate mx-auto -mt-6 relative">{formatDuration(seekPreview.sec)}{previewChapter ? ` · ${previewChapter}` : ''}</p>
               </div>
             )}
-            <span aria-hidden="true" className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full"
-              style={{ background: `linear-gradient(to right, rgb(99 102 241) 0% ${playedPct}%, rgba(255,255,255,.38) ${playedPct}% ${bufferedPct}%, rgba(255,255,255,.18) ${bufferedPct}% 100%)` }} />
+            <span aria-hidden="true" className="cb-rail absolute inset-x-0 top-1/2 -translate-y-1/2"
+              style={railStyle(playedPct, bufferedPct)} />
             {mediaDuration > 0 && chapters.filter(chapter => chapter.startSec > 0 && chapter.startSec < mediaDuration).map(chapter => (
-              <button key={`${chapter.startSec}-${chapter.name}`} type="button"
-                className="absolute top-1/2 z-[2] h-11 w-[24px] -translate-x-1/2 -translate-y-1/2 group/chapter"
-                style={{ left: `${Math.max(0, Math.min(100, (chapter.startSec / mediaDuration) * 100))}%` }}
-                onClick={() => { notePlaybackInteraction(); seekChapter(chapter.startSec); }}
-                aria-label={`Go to chapter ${chapter.name}, ${formatDuration(chapter.startSec)}`} title={`${chapter.name} · ${formatDuration(chapter.startSec)}`}>
-                <span className="absolute left-1/2 top-1/2 h-3.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/80 group-hover/chapter:bg-white" />
-              </button>
+              <span key={`${chapter.startSec}-${chapter.name}`} aria-hidden="true"
+                className="absolute top-1/2 h-1.5 w-0.5 -translate-x-1/2 -translate-y-1/2 bg-ink-950 pointer-events-none"
+                style={{ left: `${(chapter.startSec / mediaDuration) * 100}%` }} />
             ))}
             <input type="range" min={0} max={mediaDuration || 1} step={0.1}
-              value={Math.min(curTime, mediaDuration || Number.MAX_SAFE_INTEGER)} disabled={!mediaDuration}
-              aria-label="Seek through video" aria-valuetext={`${formatDuration(curTime)} of ${formatDuration(mediaDuration)}`}
-              onInput={e => { const v = videoRef.current; if (v) v.currentTime = +(e.target as HTMLInputElement).value; }}
+              value={Math.min(scrubSec ?? curTime, mediaDuration || Number.MAX_SAFE_INTEGER)} disabled={!mediaDuration}
+              aria-label="Seek through video" aria-valuetext={`${formatDuration(scrubSec ?? curTime)} of ${formatDuration(mediaDuration)}`}
+              onInput={e => scrubTo(+(e.target as HTMLInputElement).value)} onPointerUp={commitScrub} onChange={() => {}}
               className="aerie-video-seek absolute inset-x-0 top-1/2 z-[1] w-full -translate-y-1/2 disabled:cursor-default" />
           </div>
           <div className="flex items-center gap-1 sm:gap-2 min-w-0">
             {activeEpisodeNavigation && (
               <button type="button" onClick={previousEpisode} disabled={previousEpisodeControlDisabled}
                 aria-label={previousEpisodeControlLabel} title={previousEpisodeControlTitle}
-                className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 disabled:opacity-50 shrink-0">
+                className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/15 active:bg-white/25 disabled:opacity-50 shrink-0">
                 <Icon.Prev size={21} />
               </button>
             )}
             <button type="button" onClick={togglePlay} aria-label={playing ? 'Pause (Space or K)' : 'Play (Space or K)'}
               title={playing ? 'Pause (Space or K)' : 'Play (Space or K)'}
-              className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 shrink-0">
+              className="play-btn w-12 h-12 sm:w-14 sm:h-14 mr-1 sm:mr-2 shrink-0">
               {playing ? <Icon.Pause size={22} /> : <Icon.Play size={22} />}
             </button>
             {activeEpisodeNavigation?.next && (
               <button type="button" onClick={() => selectEpisode(activeEpisodeNavigation.next)} disabled={episodeSwitching}
                 aria-label={`Next episode: ${episodeNumberLabel(activeEpisodeNavigation.next)} (Shift+N)`} title="Next episode (Shift+N)"
-                className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 disabled:opacity-50 shrink-0">
+                className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/15 active:bg-white/25 disabled:opacity-50 shrink-0">
                 <Icon.Next size={21} />
               </button>
             )}
             <button type="button" onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.max(0, v.currentTime - 10); }}
               aria-label="Back 10 seconds" title="Back 10 seconds (J)"
-              className="hidden sm:grid w-10 h-10 place-items-center rounded-full text-xs font-semibold text-white hover:bg-white/15 active:bg-white/25 shrink-0">−10</button>
+              className="hidden sm:grid w-10 h-10 place-items-center rounded-xl text-sm font-bold text-white hover:bg-white/15 active:bg-white/25 shrink-0">−10</button>
             <button type="button" onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.min(v.duration || Number.MAX_SAFE_INTEGER, v.currentTime + 10); }}
               aria-label="Forward 10 seconds" title="Forward 10 seconds (L)"
-              className="hidden sm:grid w-10 h-10 place-items-center rounded-full text-xs font-semibold text-white hover:bg-white/15 active:bg-white/25 shrink-0">+10</button>
-            <span className="text-[11px] sm:text-xs text-slate-200 tabular-nums whitespace-nowrap shrink-0" aria-live="off">
+              className="hidden sm:grid w-10 h-10 place-items-center rounded-xl text-sm font-bold text-white hover:bg-white/15 active:bg-white/25 shrink-0">+10</button>
+            <span className="text-xs sm:text-sm font-semibold text-white tabular-nums whitespace-nowrap shrink-0" aria-live="off">
               {formatDuration(curTime)}
-              {mediaDuration > 0 && <span className="hidden min-[360px]:inline"> / {formatDuration(mediaDuration)}</span>}
+              {mediaDuration > 0 && <span className="hidden min-[360px]:inline text-slate-300"> / {formatDuration(mediaDuration)}</span>}
             </span>
             <span className="flex-1 min-w-0" />
-            {playbackPlan && (
-              <span className="hidden xl:inline-flex chip !py-0.5 !px-2 text-[10px] bg-white/10 text-slate-200 border border-white/10 whitespace-nowrap"
-                title={`${playbackPlan.source.videoCodec.toUpperCase()} source${playbackPlan.source.height ? ` ${playbackPlan.source.height}p` : ''} → ${playbackPlan.output.videoCodec.toUpperCase()}${playbackPlan.audio.stereoFallback ? ' · surround converted to stereo' : ''}`}>
-                {playbackStatusLabel(playbackPlan, activePlaybackVariant)}
-              </span>
-            )}
             {upscale && (
-              <span className="hidden xl:inline-flex chip !py-0.5 !px-2 text-[10px] bg-brand-600/25 text-brand-300 border border-brand-500/30 whitespace-nowrap">
+              <span className="hidden xl:inline-flex items-center text-xs font-semibold text-brand-300 whitespace-nowrap px-1">
                 {upRes ? `${upRes.sw}×${upRes.sh} → ${upRes.dw}×${upRes.dh} · GPU` : `${upscale.toUpperCase()} · GPU`}
               </span>
             )}
             <button type="button" onClick={() => { const v = videoRef.current; if (v) v.muted = !v.muted; }}
               aria-label={muted ? 'Unmute (M)' : 'Mute (M)'} title={muted ? 'Unmute (M)' : 'Mute (M)'}
-              className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 shrink-0">
+              className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/15 active:bg-white/25 shrink-0">
               {muted || vol === 0 ? <MutedIcon /> : <Icon.Volume size={20} />}
             </button>
             <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : vol} aria-label="Volume"
               onInput={e => { const v = videoRef.current; if (v) { v.muted = false; v.volume = +(e.target as HTMLInputElement).value; } }}
-              className="w-24 accent-brand-500 hidden md:block" />
+              className="cb-range cb-volume w-24 hidden md:block" style={railStyle((muted ? 0 : vol) * 100)} />
             <button type="button" onClick={toggleFs} aria-label={isFs ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
               title={isFs ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
-              className="w-11 h-11 grid place-items-center rounded-full text-white hover:bg-white/15 active:bg-white/25 shrink-0">
+              className="w-11 h-11 grid place-items-center rounded-xl text-white hover:bg-white/15 active:bg-white/25 shrink-0">
               {isFs ? <ShrinkIcon /> : <ExpandIcon />}
             </button>
           </div>

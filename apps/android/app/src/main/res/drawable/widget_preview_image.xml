@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Picker preview for Android 7–11 (previewImage). Mirrors widget_large. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp" android:height="88dp"
+    android:viewportWidth="250" android:viewportHeight="110">
+    <path android:fillColor="#FF17171F"
+        android:pathData="M20,0h210a20,20 0,0 1,20 20v70a20,20 0,0 1,-20 20h-210a20,20 0,0 1,-20 -20v-70a20,20 0,0 1,20 -20z" />
+    <path android:fillColor="#FF4F46E5"
+        android:pathData="M22,12h66a10,10 0,0 1,10 10v66a10,10 0,0 1,-10 10h-66a10,10 0,0 1,-10 -10v-66a10,10 0,0 1,10 -10z" />
+    <path android:fillColor="#FFC7D2FE"
+        android:pathData="M57,35v20.5c-1.2,-0.7 -2.5,-1.1 -4,-1.1c-4.4,0 -8,3.6 -8,8s3.6,8 8,8s8,-3.6 8,-8V43h8v-8z" />
+    <path android:fillColor="#FFF4F4F8"
+        android:pathData="M112,20h86a4,4 0,0 1,0 8h-86a4,4 0,0 1,0 -8z" />
+    <path android:fillColor="#FFA9A9BC"
+        android:pathData="M112,34h50a3,3 0,0 1,0 6h-50a3,3 0,0 1,0 -6z" />
+    <path android:fillColor="#33FFFFFF"
+        android:pathData="M112,52h124v4h-124z" />
+    <path android:fillColor="#FF818CF8"
+        android:pathData="M112,52h46v4h-46z" />
+    <path android:fillColor="#FFF4F4F8"
+        android:pathData="M140,74h3v14h-3zM144.5,81l9,-7v14z" />
+    <path android:fillColor="#FF818CF8"
+        android:pathData="M174,81m-12,0a12,12 0,1 1,24 0a12,12 0,1 1,-24 0" />
+    <path android:fillColor="#FF15152A"
+        android:pathData="M170,74.5v13l10,-6.5z" />
+    <path android:fillColor="#FFF4F4F8"
+        android:pathData="M204,74v14l9,-7zM214,74h3v14h-3z" />
+</vector>

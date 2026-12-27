@@ -421,6 +421,8 @@ async function writableCurrentAppImage(env = process.env) {
   } catch { return null; }
 }
 
+const APP_ICON = path.join(__dirname, 'build', 'icon.png');
+
 const FUSE2_LIBRARY_PATHS = [
   '/lib/libfuse.so.2',
   '/lib64/libfuse.so.2',
@@ -494,7 +496,8 @@ function desktopStringValue(value) {
   return safeDesktopPath(value).replaceAll('\\', '\\'.repeat(2));
 }
 
-function desktopEntryPayload(executable, { extractAndRun = false } = {}) {
+// `icon` is null for the entry that builds up to 17 wrote, which has no Icon line.
+function desktopEntryPayload(executable, { extractAndRun = false, icon = null } = {}) {
   const launch = extractAndRun
     ? `env APPIMAGE_EXTRACT_AND_RUN=1 ${desktopExecQuote(executable)} %U`
     : `${desktopExecQuote(executable)} %U`;
@@ -505,20 +508,50 @@ function desktopEntryPayload(executable, { extractAndRun = false } = {}) {
     'Comment=Your private cloud',
     `TryExec=${desktopStringValue(executable)}`,
     `Exec=${launch}`,
+    ...(icon ? [`Icon=${desktopStringValue(icon)}`] : []),
     'Terminal=false',
     'Categories=Network;Utility;',
     'MimeType=x-scheme-handler/aerie;',
-    'StartupWMClass=Aerie',
+    // The name the window really has (desktopName in package.json); the taskbar needs it.
+    `StartupWMClass=${icon ? 'aerie-desktop' : 'Aerie'}`,
     '',
   ].join('\n');
 }
 
-async function writeDesktopEntry(dataHome, executable, { extractAndRun = false } = {}) {
+function menuIconPath(executable) { return path.join(path.dirname(executable), 'aerie.png'); }
+
+// Copies the app's icon next to the managed AppImage: the one inside the AppImage is
+// only reachable while the app runs. Returns null when that fails; the entry then
+// simply has no icon.
+async function writeMenuIcon(executable, iconSource) {
+  const target = menuIconPath(executable);
+  const temporary = path.join(path.dirname(target), `.aerie.png.new-${process.pid}-${crypto.randomBytes(5).toString('hex')}`);
+  try {
+    const wanted = await fsp.readFile(iconSource);
+    const present = await exactRegularFile(target, wanted).catch(() => false);
+    if (present) return target;
+    await fsp.writeFile(temporary, wanted, { flag: 'wx', mode: 0o600 });
+    await fsp.rename(temporary, target);
+    return target;
+  } catch {
+    await fsp.unlink(temporary).catch(() => {});
+    return null;
+  }
+}
+
+/** Which of our own menu entries `file` is, byte for byte: 'icon', 'plain' or null. */
+async function ownDesktopEntry(file, executable, { extractAndRun = false } = {}) {
+  const same = icon => exactRegularFile(file, desktopEntryPayload(executable, { extractAndRun, icon })).catch(() => false);
+  if (await same(menuIconPath(executable))) return 'icon';
+  return await same(null) ? 'plain' : null;
+}
+
+async function writeDesktopEntry(dataHome, executable, { extractAndRun = false, icon = null } = {}) {
   const applications = path.join(dataHome, 'applications');
   await ensureDirectory(applications, 0o700);
   const target = path.join(applications, 'aerie.desktop');
   const temporary = path.join(applications, `.aerie.desktop.new-${process.pid}-${crypto.randomBytes(5).toString('hex')}`);
-  const payload = desktopEntryPayload(executable, { extractAndRun });
+  const payload = desktopEntryPayload(executable, { extractAndRun, icon });
   await fsp.writeFile(temporary, payload, { flag: 'wx', mode: 0o600 });
   const handle = await fsp.open(temporary, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
@@ -588,7 +621,7 @@ async function verifiedManagedCurrentAppImage({
     const runningStat = await fsp.stat(runningExecutablePath);
     if (targetStat.nlink !== 1 || !runningStat.isFile() || runningStat.nlink !== 1
         || !sameFileIdentity(targetStat, runningStat)
-        || !await exactRegularFile(desktopEntry, desktopEntryPayload(target, { extractAndRun: true }))) return null;
+        || !await ownDesktopEntry(desktopEntry, target, { extractAndRun: true })) return null;
 
     // Recheck both identities after hashing and launcher validation so a
     // concurrent path replacement cannot authorize the subsequent swap.
@@ -628,6 +661,7 @@ async function installLinuxAppImage({
   platform = process.platform,
   runningExecutablePath,
   extractAndRun = appImageNeedsExtractAndRun(env),
+  iconSource = APP_ICON,
 }) {
   await verifyStagedRelease(stagedFile, release, pinnedKey);
   const dataHome = linuxDataHome(env, homedir);
@@ -683,7 +717,10 @@ async function installLinuxAppImage({
     throw error;
   }
   let desktopEntry = null;
-  if (managed) desktopEntry = await writeDesktopEntry(dataHome, target, { extractAndRun: Boolean(extractAndRun) });
+  if (managed) {
+    const icon = await writeMenuIcon(target, iconSource);
+    desktopEntry = await writeDesktopEntry(dataHome, target, { extractAndRun: Boolean(extractAndRun), icon });
+  }
   return {
     targetPath: target,
     backupPath,
@@ -867,8 +904,7 @@ async function pruneLinuxUpdaterOrphans(install, currentBuild) {
     const applicationsStat = await fsp.lstat(applications);
     if (!applicationsStat.isDirectory() || applicationsStat.isSymbolicLink()
         || await fsp.realpath(applications) !== applications) return result;
-    if (!await exactRegularFile(expectedDesktopEntry,
-      desktopEntryPayload(target, { extractAndRun: install.extractAndRun }))) return result;
+    if (!await ownDesktopEntry(expectedDesktopEntry, target, { extractAndRun: install.extractAndRun })) return result;
     result.validated = true;
 
     const entries = await readBoundedFallbackEntries(managedDir);
@@ -888,6 +924,29 @@ async function pruneLinuxUpdaterOrphans(install, currentBuild) {
     if (result.removed) await syncDirectory(managedDir);
     return result;
   } catch { return result; }
+}
+
+// An update is installed by the version it replaces, so the first start of the new one
+// gives the menu entry its icon. An entry that somebody changed is left alone.
+async function refreshLinuxMenuEntry(install, currentBuild, iconSource = APP_ICON) {
+  try {
+    if (!install || install.managed !== true || install.installedBuild !== currentBuild
+        || typeof install.extractAndRun !== 'boolean' || !canonicalAbsolutePath(install.targetPath)
+        || path.basename(install.targetPath) !== 'Aerie.AppImage') return false;
+    const managedDir = path.dirname(install.targetPath);
+    const dataHome = path.dirname(managedDir);
+    const entry = path.join(dataHome, 'applications', 'aerie.desktop');
+    if (path.basename(managedDir) !== 'aerie-desktop' || install.desktopEntry !== entry
+        || await fsp.realpath(managedDir) !== managedDir
+        || await fsp.realpath(path.dirname(entry)) !== path.dirname(entry)) return false;
+    const { extractAndRun } = install;
+    const kind = await ownDesktopEntry(entry, install.targetPath, { extractAndRun });
+    if (!kind) return false;
+    const icon = await writeMenuIcon(install.targetPath, iconSource);
+    if (!icon || kind === 'icon') return false;
+    await writeDesktopEntry(dataHome, install.targetPath, { extractAndRun, icon });
+    return true;
+  } catch { return false; }
 }
 
 function linuxRelaunchOptions(install, env = process.env) {
@@ -1067,6 +1126,7 @@ function createDesktopUpdater({
         catch { state.linuxOrphanCleanupBuild = previousCleanupBuild; }
       }
     }
+    if (platform === 'linux') await refreshLinuxMenuEntry(state.linuxInstall, currentBuild);
     return status();
   }
 
@@ -1246,6 +1306,7 @@ module.exports = {
   desktopExecQuote,
   exactDownloadPath,
   installLinuxAppImage,
+  refreshLinuxMenuEntry,
   linuxDataHome,
   linuxRelaunchOptions,
   pruneLinuxUpdaterOrphans,

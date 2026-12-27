@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
-import { cx, copyText } from '../lib/utils';
-import { useAuth, usePlayer, toast, type Track } from '../lib/store';
+import { cx, copyText, plural } from '../lib/utils';
+import { useAuth, usePlayerControls, toast, type Track } from '../lib/store';
+import { loadAssistantChat, saveAssistantChat } from '../lib/assistant-chat';
 
+import { currentLocale } from '../lib/i18n';
 // A single tool invocation the agent made mid-turn.
 type Activity = {
   name: string;
@@ -62,10 +65,10 @@ function isTableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every(c => /^:?-{1,}:?$/.test(c));
 }
 
-// Minimal markdown: **bold**, `code`, ``` code blocks ```, - / * / 1. lists, tables, line breaks.
+// Minimal markdown: # headings, **bold**, [links](https://…), `code`, ``` code blocks ```, - / * / 1. lists, tables, line breaks.
 function renderInline(line: string, keyBase: number): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const regex = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/(?:[^\s()]|\([^\s()]*\))+\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = keyBase;
@@ -74,8 +77,11 @@ function renderInline(line: string, keyBase: number): React.ReactNode[] {
     const tok = m[0];
     if (tok.startsWith('**')) {
       parts.push(<strong key={key++} className="font-semibold text-white">{tok.slice(2, -2)}</strong>);
+    } else if (tok.startsWith('[')) {
+      const split = tok.lastIndexOf('](');
+      parts.push(<a key={key++} href={tok.slice(split + 2, -1)} target="_blank" rel="noopener noreferrer" className="text-brand-300 underline underline-offset-2 break-words">{tok.slice(1, split)}</a>);
     } else {
-      parts.push(<code key={key++} className="px-1.5 py-0.5 rounded-md bg-black/40 border border-white/[0.06] text-[0.85em] text-brand-200 font-mono break-all">{tok.slice(1, -1)}</code>);
+      parts.push(<code key={key++} className="px-1.5 py-0.5 rounded-md bg-ink-950 border border-white/[0.06] text-[0.85em] text-brand-200 font-mono break-all">{tok.slice(1, -1)}</code>);
     }
     last = m.index + tok.length;
   }
@@ -97,7 +103,7 @@ function renderRich(text: string): React.ReactNode {
       while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i]); i++; }
       i++; // skip closing fence
       out.push(
-        <pre key={key++} className="my-2 p-3 rounded-xl bg-black/40 border border-white/[0.06] overflow-x-auto text-[0.82rem] leading-relaxed">
+        <pre key={key++} className="my-2 p-3 rounded-xl bg-ink-950 border border-white/[0.06] overflow-x-auto text-[0.82rem] leading-relaxed">
           <code className="font-mono text-brand-100 whitespace-pre">{buf.join('\n')}</code>
         </pre>,
       );
@@ -115,7 +121,7 @@ function renderRich(text: string): React.ReactNode {
         i++;
       }
       out.push(
-        <div key={key++} className="my-2 overflow-x-auto rounded-xl border border-white/[0.07] bg-black/25">
+        <div key={key++} className="my-2 overflow-x-auto rounded-xl border border-white/[0.07] bg-ink-950/60">
           <table className="w-full text-left border-collapse text-[0.82rem]">
             <thead>
               <tr>
@@ -168,6 +174,12 @@ function renderRich(text: string): React.ReactNode {
       );
       continue;
     }
+    const heading = line.match(/^\s*#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+    if (heading) {
+      out.push(<p key={key++} role="heading" aria-level={3} className="mt-2 mb-1 font-semibold text-white">{renderInline(heading[1].replace(/\*\*/g, ''), key * 1000)}</p>);
+      i++;
+      continue;
+    }
     // Blank line → spacing
     if (line.trim() === '') {
       out.push(<div key={key++} className="h-2" />);
@@ -201,7 +213,7 @@ function RawResult({ result, label = 'View result' }: { result: any; label?: str
         {open ? 'Hide raw' : label}
       </button>
       {open && (
-        <pre className="mt-1.5 p-2.5 rounded-xl bg-black/40 border border-white/[0.06] overflow-x-auto max-h-56 overflow-y-auto text-[0.72rem] leading-relaxed">
+        <pre className="mt-1.5 p-2.5 rounded-xl bg-ink-950 border border-white/[0.06] overflow-x-auto max-h-56 overflow-y-auto text-[0.72rem] leading-relaxed">
           <code className="font-mono text-slate-300 whitespace-pre">{text}</code>
         </pre>
       )}
@@ -229,7 +241,7 @@ function fileIconFor(name: string): React.ComponentType<{ size?: number; classNa
   return Icon.Doc;
 }
 
-const cardWrap = 'mt-2 rounded-xl bg-black/25 border border-white/[0.07] overflow-hidden';
+const cardWrap = 'mt-2 rounded-xl bg-ink-950/60 border border-white/[0.07] overflow-hidden';
 
 // A tappable row inside a result card.
 const ResultRow: React.FC<{
@@ -251,7 +263,7 @@ const ResultRow: React.FC<{
       {sub && <span className="block text-[0.7rem] text-slate-500 truncate">{sub}</span>}
     </span>
     {right}
-    <Icon.ChevronRight size={14} className="text-slate-600 shrink-0 group-hover:text-slate-300 transition" />
+    <Icon.ChevronRight size={14} className="text-slate-500 shrink-0 group-hover:text-slate-300 transition" />
   </button>
 );
 
@@ -275,14 +287,22 @@ const OpenLibrary: React.FC<{ to: string; label: string; nav: (p: string) => voi
   </button>
 );
 
+// What went wrong in one step, in words a family member understands.
+function stepError(error: unknown): string {
+  const text = String(error || '');
+  if (text.includes('feature_disabled')) return 'This part is turned off for your account.';
+  // Sentences from the server are readable as they are; codes and stack texts are not.
+  return /^[A-Z][^_{}]*\.$/.test(text) ? text : 'This step did not work.';
+}
+
 // Turn a completed tool result into a friendly, clickable card. Returns null to
 // fall back to the raw JSON panel.
 function ResultCard({ name, args, result }: { name: string; args?: any; result: any }) {
   const nav = useNavigate();
-  const player = usePlayer();
+  const player = usePlayerControls();
   if (result == null || typeof result !== 'object') return null;
   if (result.error) {
-    return <div className="mt-1.5 text-[0.72rem] text-accent-amber/90 flex items-center gap-1.5"><Icon.Warning size={12} /> {String(result.error)}</div>;
+    return <div className="mt-1.5 text-[0.72rem] text-accent-amber flex items-center gap-1.5"><Icon.Warning size={12} /> {stepError(result.error)}</div>;
   }
 
   // File-list tools ----------------------------------------------------------
@@ -298,7 +318,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
               key={i}
               icon={fileIconFor(f.name || '')}
               title={f.name || 'file'}
-              sub={f.size || (f.modified ? new Date(f.modified).toLocaleDateString() : parentDir(f.path || '')) || undefined}
+              sub={f.size || (f.modified ? new Date(f.modified).toLocaleDateString(currentLocale()) : parentDir(f.path || '')) || undefined}
               onClick={() => nav('/files?path=' + encodeURIComponent(parentDir(f.path || '')))}
             />
           ))}
@@ -327,7 +347,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
               icon={IconC}
               title={it.name || it.title || 'Untitled'}
               sub={[it.year, it.artist, it.album, it.author].filter(Boolean).join(' · ') || undefined}
-              onClick={() => nav(route)}
+              onClick={() => nav(it.id ? `${route}?item=${encodeURIComponent(String(it.id))}` : route)}
             />
           ))}
         </div>
@@ -367,7 +387,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
           })}
           {listening.map((b, i) => (
             <ResultRow key={'l' + i} icon={Icon.Book} title={b.title || 'Audiobook'} sub={b.progress ? `${b.progress} listened` : undefined}
-              right={<Badge label="Listen" />} onClick={() => nav('/audiobooks')} />
+              right={<Badge label="Listen" />} onClick={() => nav(b.id ? `/audiobooks?item=${encodeURIComponent(String(b.id))}` : '/audiobooks')} />
           ))}
         </div>
       </div>
@@ -397,7 +417,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
           <span className="w-8 h-8 rounded-lg bg-brand-500/15 border border-brand-500/25 grid place-items-center text-brand-300 shrink-0"><Icon.Music size={15} /></span>
           <span className="min-w-0 flex-1">
             <span className="block text-[0.8rem] font-semibold text-white truncate">{result.name || 'Playlist'}</span>
-            <span className="block text-[0.7rem] text-slate-500">{tracks.length} songs</span>
+            <span className="block text-[0.7rem] text-slate-500">{plural(tracks.length, 'song')}</span>
           </span>
           <button onClick={play} className="btn-primary !py-1.5 !px-3 text-xs flex items-center gap-1.5 shrink-0">
             <Icon.Play size={13} /> Play
@@ -406,7 +426,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
         <div className="divide-y divide-white/[0.05]">
           {shown.map((t, i) => (
             <div key={i} className="flex items-center gap-2.5 px-2.5 py-1.5 min-h-[38px]">
-              <span className="w-5 text-center text-[0.7rem] text-slate-600 shrink-0">{i + 1}</span>
+              <span className="w-5 text-center text-[0.7rem] text-slate-500 shrink-0">{i + 1}</span>
               <span className="min-w-0 flex-1">
                 <span className="block text-[0.78rem] text-slate-200 truncate">{t.title || 'Untitled'}</span>
                 {t.artist && <span className="block text-[0.68rem] text-slate-500 truncate">{t.artist}</span>}
@@ -428,11 +448,11 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
       <button onClick={() => nav('/files')} className={cx(cardWrap, 'w-full text-left hover:border-brand-500/30 transition block')}>
         <div className="flex items-stretch divide-x divide-white/[0.06]">
           <div className="flex-1 px-3 py-2.5 min-w-0">
-            <div className="text-[0.62rem] uppercase tracking-wide text-slate-500">Used</div>
+            <div className="text-xs text-slate-500">Used</div>
             <div className="text-base font-bold text-white truncate">{result.used || '0 B'}</div>
           </div>
           <div className="flex-1 px-3 py-2.5 min-w-0">
-            <div className="text-[0.62rem] uppercase tracking-wide text-slate-500">Files</div>
+            <div className="text-xs text-slate-500">Files</div>
             <div className="text-base font-bold text-white truncate">{result.files ?? 0}</div>
           </div>
         </div>
@@ -454,11 +474,11 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
       <button onClick={() => nav('/photos')} className={cx(cardWrap, 'w-full text-left hover:border-brand-500/30 transition block')}>
         <div className="flex items-stretch divide-x divide-white/[0.06]">
           <div className="flex-1 px-3 py-2.5 min-w-0">
-            <div className="text-[0.62rem] uppercase tracking-wide text-slate-500">Groups</div>
+            <div className="text-xs text-slate-500">Groups</div>
             <div className="text-base font-bold text-white">{result.duplicateGroups ?? 0}</div>
           </div>
           <div className="flex-1 px-3 py-2.5 min-w-0">
-            <div className="text-[0.62rem] uppercase tracking-wide text-slate-500">Duplicates</div>
+            <div className="text-xs text-slate-500">Duplicates</div>
             <div className="text-base font-bold text-white">{result.totalDuplicates ?? 0}</div>
           </div>
         </div>
@@ -488,7 +508,7 @@ function ResultCard({ name, args, result }: { name: string; args?: any; result: 
   if (name === 'generate_image') {
     return (
       <button onClick={() => nav('/ai-images')} className={cx(cardWrap, 'w-full flex items-center gap-2.5 px-2.5 py-2 min-h-[44px] text-left hover:border-brand-500/30 transition')}>
-        <span className="w-8 h-8 rounded-lg bg-accent-purple/15 border border-accent-purple/25 grid place-items-center text-accent-purple shrink-0"><Icon.Image size={15} /></span>
+        <span className="w-8 h-8 rounded-lg bg-ink-700 grid place-items-center text-brand-500 shrink-0"><Icon.Image size={15} /></span>
         <span className="min-w-0 flex-1 text-[0.76rem] text-slate-300">{result.note || 'Your image is generating.'}</span>
         <span className="text-[0.7rem] font-medium text-brand-300 shrink-0 flex items-center gap-1">Studio <Icon.ChevronRight size={12} /></span>
       </button>
@@ -512,6 +532,7 @@ const ActivityPill: React.FC<{ a: Activity }> = ({ a }) => {
   const meta = toolMeta(a.name);
   const IconC = meta.icon;
   const known = KNOWN_CARDS.has(a.name);
+  const failed = !!a.result?.error;
   return (
     <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] px-2.5 py-1.5">
       <div className="flex items-center gap-2 min-w-0">
@@ -520,15 +541,15 @@ const ActivityPill: React.FC<{ a: Activity }> = ({ a }) => {
           <IconC size={13} />
         </span>
         <span className="text-xs font-medium text-slate-300 truncate flex-1 min-w-0">
-          {a.done ? meta.done : meta.running}
+          {a.done && !failed ? meta.done : meta.running}
         </span>
-        {a.done
+        {failed ? (!known && <Icon.Warning size={13} className="text-accent-amber shrink-0" />) : a.done
           ? <Icon.Check size={13} className="text-accent-green shrink-0" />
           : <span className="w-3.5 h-3.5 rounded-full border-2 border-accent-cyan/30 border-t-accent-cyan animate-spin shrink-0" />}
       </div>
       {a.done && (
         known
-          ? <><ResultCard name={a.name} args={a.args} result={a.result} /><RawResult result={a.result} label="View raw" /></>
+          ? <><ResultCard name={a.name} args={a.args} result={a.result} />{!failed && <RawResult result={a.result} label="View raw" />}</>
           : <RawResult result={a.result} />
       )}
     </div>
@@ -537,11 +558,14 @@ const ActivityPill: React.FC<{ a: Activity }> = ({ a }) => {
 
 export default function Assistant() {
   const { user } = useAuth();
-  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [messages, setMessages] = useState<ChatMsg[]>(() => loadAssistantChat(user?.id));
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -558,16 +582,26 @@ export default function Assistant() {
   const reveal = useRef<{ target: string; shown: number; timer: any; onDone: (() => void) | null }>({ target: '', shown: 0, timer: null, onDone: null });
 
   const disabled = user?.aiMode === 'disabled';
+  const aiStatusFor = useRef(user?.aiMode);
 
+  const aiAnswers = !statusFailed && aiStatus?.available !== false;
   useEffect(() => {
-    if (!disabled) api.ai.status().then(setAiStatus).catch(() => setAiStatus(null));
-  }, [disabled, user?.aiMode]);
+    // Ask again after a run when the last word was "does not answer", so that note does not stay for ever.
+    if (disabled || streaming || (aiStatus && aiAnswers && aiStatusFor.current === user?.aiMode)) return;
+    let active = true;
+    api.ai.status()
+      .then(status => { if (active) { aiStatusFor.current = user?.aiMode; setAiStatus(status); setStatusFailed(false); } })
+      .catch(() => { if (active) setStatusFailed(true); });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled, user?.aiMode, streaming]);
   useEffect(() => () => runAbortRef.current?.abort(), []);
 
   // Auto-scroll to bottom as content streams, unless the user scrolled up.
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && bottomStick.current) el.scrollTop = el.scrollHeight;
+    // Empty chat = the welcome screen: keep it at the top so its heading isn't clipped on phones.
+    if (el && bottomStick.current) el.scrollTop = messages.length ? el.scrollHeight : 0;
   }, [messages]);
 
   const onScroll = () => {
@@ -615,6 +649,24 @@ export default function Assistant() {
     }, 16);
   };
 
+  // End a run that went wrong: keep every word and result that did arrive, and say what to do.
+  const failRun = (connection: boolean) => {
+    stopReveal();
+    const target = reveal.current.target;
+    reveal.current.shown = target.length;
+    const note = connection
+      ? 'The connection was lost before the answer was complete. Check your internet and tap Try again.'
+      : target.trim() ? 'The assistant stopped before the answer was complete. Tap Try again.'
+        : 'The assistant is not available right now. Wait a moment and tap Try again.';
+    setMessages(prev => {
+      const last = prev[prev.length - 1];
+      if (last?.role !== 'assistant') return prev;
+      const activities = (last.activities || []).filter(a => a.done);
+      const kept: ChatMsg[] = target.trim() || activities.length ? [{ ...last, content: target, activities }] : [];
+      return [...prev.slice(0, -1), ...kept, { role: 'assistant', content: note, error: true }];
+    });
+  };
+
   // Shared agent-streaming routine used by both send and regenerate.
   const runAgent = async (history: ChatMsg[], externalConsent = false) => {
     const myRun = ++runIdRef.current;
@@ -628,7 +680,10 @@ export default function Assistant() {
     bottomStick.current = true;
 
     try {
-      const payload = history.map(m => ({ role: m.role, content: m.content }));
+      // Our own error notes and empty bubbles are not part of the conversation.
+      const payload = history.filter(m => !m.error && m.content.trim()).map(m => ({ role: m.role, content: m.content }));
+      let finished = false;
+      let failed = false;
       await api.ai.agent(payload, (e: any) => {
         if (runIdRef.current !== myRun) throw new Error('__aborted__');
         if (e.type === 'tool') {
@@ -653,31 +708,19 @@ export default function Assistant() {
           // Buffer into the reveal target and let the typewriter stream it in incrementally.
           reveal.current.target += (e.content || '');
           startReveal(myRun);
+        } else if (e.type === 'error') {
+          failed = true;
         } else if (e.type === 'done') {
+          finished = true;
           patchLast(m => ({ ...m, activities: (m.activities || []).map(a => ({ ...a, done: true })) }));
         }
       }, { externalConsent, signal: controller.signal });
-      // Finalize: if the agent produced nothing at all, surface a gentle notice.
       // (If this run was stopped/superseded, stop() already finalized the UI — don't touch it.)
       if (runIdRef.current !== myRun) return;
-      // Base the "empty response" decision on the full buffered target, not the currently
-      // revealed slice (which may still be animating in).
-      const target = reveal.current.target;
-      patchLast(m => {
-        const acts = (m.activities || []).map(a => ({ ...a, done: true }));
-        if (!target.trim() && acts.length === 0) {
-          stopReveal();
-          return { role: 'assistant', content: 'No response was returned. Please try again.', error: true };
-        }
-        return { ...m, activities: acts };
-      });
+      if (failed || !finished || !reveal.current.target.trim()) failRun(!failed && !finished);
     } catch (e: any) {
-      if (runIdRef.current !== myRun || e?.name === 'AbortError') {
-        // Stopped by the user or superseded by a newer request — abort cleanly, no error toast.
-      } else {
-        toast('Assistant error', 'error', e?.message || 'The assistant could not be reached.');
-        patchLast(m => ({ role: 'assistant', content: 'Sorry — I could not reach the assistant. Please try again in a moment.', error: true, activities: (m.activities || []).map(a => ({ ...a, done: true })) }));
-      }
+      // Stopped by the user or superseded by a newer request: stop() already tidied up.
+      if (runIdRef.current === myRun && e?.name !== 'AbortError') failRun(e?.message !== 'ai_unavailable');
     } finally {
       // Only the current run owns the streaming flag; a stale run must not clear it. If the
       // typewriter is still catching up, keep "streaming" on until it finishes so the finalized
@@ -707,12 +750,29 @@ export default function Assistant() {
     await runAgent([...messages, { role: 'user', content: text }], externalConsentForRequest());
   };
 
-  // Auto-ask when opened from the ⌘K command palette (/assistant?q=…).
+  // Only in-app navigation (router state, e.g. the ⌘K palette) may auto-ask. A
+  // /assistant?q=… URL can come from any external link, so it only prefills the
+  // composer — otherwise a link would make the signed-in user's agent run tools.
+  const handledAskRef = useRef<string | null>(null);
   useEffect(() => {
-    const qq = new URLSearchParams(window.location.search).get('q');
-    if (qq) { window.history.replaceState({}, '', '/assistant'); send(qq); }
+    const state = location.state as { q?: unknown; autoSend?: unknown } | null;
+    const fromState = typeof state?.q === 'string' ? state.q.trim() : '';
+    const fromUrl = (new URLSearchParams(location.search).get('q') || '').trim();
+    if ((!fromState && !fromUrl) || handledAskRef.current === location.key) return;
+    handledAskRef.current = location.key;
+    navigate('/assistant', { replace: true, state: null });
+    if (fromState && state?.autoSend === true) void send(fromState);
+    else { setInput((fromState || fromUrl).slice(0, 4000)); taRef.current?.focus(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [location.key]);
+
+  // Keep the conversation across navigation/reload (per account, this tab only).
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  useEffect(() => { if (!streaming) saveAssistantChat(user?.id, messages); }, [messages, streaming, user?.id]);
+  // The question itself is safe from the first moment, also when the phone closes the page meanwhile.
+  useEffect(() => { if (streaming) saveAssistantChat(user?.id, messagesRef.current); }, [streaming, user?.id]);
+  useEffect(() => () => saveAssistantChat(user?.id, messagesRef.current), [user?.id]);
 
   // Stop cleanly at ANY phase — including the pre-stream phase before the first
   // token arrives. Bumping runIdRef invalidates the in-flight run so it unwinds
@@ -732,7 +792,7 @@ export default function Assistant() {
       const idx = next.length - 1;
       if (idx >= 0 && next[idx].role === 'assistant') {
         const m = next[idx];
-        const acts = (m.activities || []).map(a => ({ ...a, done: true }));
+        const acts = (m.activities || []).filter(a => a.done); // a step that was cut off has no result to show
         const content = full.trim() ? full : m.content;
         if (!content.trim() && acts.length === 0) next.pop(); // nothing generated yet — drop empty bubble
         else next[idx] = { ...m, content, activities: acts };
@@ -768,7 +828,7 @@ export default function Assistant() {
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
   };
 
   const autoGrow = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -785,23 +845,23 @@ export default function Assistant() {
     <div className="animate-fade-in flex flex-col min-h-0 h-[calc(100dvh_-_7rem_-_3.5rem_-_env(safe-area-inset-bottom))] lg:h-[calc(100vh-7rem)]">
       {/* Header — compact, wraps cleanly on mobile */}
       <div className="flex items-center gap-3 mb-3 shrink-0 min-w-0">
-        <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-2xl bg-gradient-to-br from-brand-500/30 to-accent-purple/10 border border-brand-500/20 grid place-items-center text-brand-300 shrink-0">
-          <Icon.Robot size={20} />
+        <div className="w-8 h-9 sm:h-11 grid items-center text-slate-100 shrink-0">
+          <NavIcon.Robot size={26} />
         </div>
-        <div className="min-w-0 flex-1">
-          <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight leading-tight">Assistant</h1>
-          <p className="muted text-xs sm:text-sm hidden sm:block mt-0.5 truncate">Agentic help across your files, photos, and media.</p>
+        <div className="min-w-fit sm:min-w-[9rem] flex-1">
+          <h1 className="text-xl sm:text-[1.75rem] font-bold text-white leading-tight">Assistant</h1>
+          <p className="muted text-xs sm:text-sm hidden sm:block mt-0.5 truncate">Help with your files, photos and media.</p>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span className="chip !py-1.5 flex items-center gap-1.5"
-            title={aiStatus ? `${aiStatus.external ? 'External' : 'Local'} AI provider${aiStatus.available ? '' : ' (unavailable)'}` : 'Checking AI provider'}>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="chip !py-1.5 min-w-0 flex items-center gap-1.5"
+            title={aiStatus ? `${aiStatus.external ? 'External' : 'Local'} AI provider${aiStatus.available ? '' : ' (unavailable)'}` : disabled ? 'AI is turned off for your account' : statusFailed ? 'AI provider not reachable' : 'Checking AI provider'}>
             {aiStatus?.external
               ? <Icon.Cloud size={14} className="text-accent-cyan shrink-0" />
               : <Icon.Cpu size={14} className="text-accent-green shrink-0" />}
-            <span className="truncate text-xs font-medium">{aiStatus?.provider || 'Checking AI…'}</span>
+            <span className="truncate text-xs font-medium">{aiStatus?.provider || (disabled ? 'AI is off' : statusFailed ? 'AI not reachable' : 'Checking AI…')}</span>
           </span>
           {!empty && (
-            <button onClick={newChat} className="icon-btn" title="New chat" aria-label="New chat">
+            <button onClick={newChat} className="icon-btn shrink-0" title="New chat" aria-label="New chat">
               <Icon.Plus size={18} />
             </button>
           )}
@@ -814,7 +874,7 @@ export default function Assistant() {
           {empty ? (
             <div className="h-full grid place-items-center px-4 sm:px-6 py-8">
               <div className="text-center max-w-xl w-full animate-scale-in">
-                <div className="w-14 h-14 sm:w-16 sm:h-16 mx-auto rounded-2xl bg-gradient-to-br from-brand-500/30 to-accent-purple/10 border border-brand-500/20 grid place-items-center text-brand-300 mb-4 sm:mb-5">
+                <div className="w-14 h-14 sm:w-16 sm:h-16 mx-auto rounded-2xl bg-ink-700 grid place-items-center text-brand-500 mb-4 sm:mb-5">
                   <Icon.Sparkles size={28} />
                 </div>
                 <h2 className="text-lg sm:text-xl font-semibold text-white">How can I help?</h2>
@@ -835,7 +895,7 @@ export default function Assistant() {
                           {s.icon}
                         </span>
                         <span className="text-sm text-slate-200 font-medium min-w-0 flex-1">{s.text}</span>
-                        <Icon.ChevronRight size={16} className="text-slate-600 shrink-0 group-hover:text-slate-400 transition" />
+                        <Icon.ChevronRight size={16} className="text-slate-500 shrink-0 group-hover:text-slate-400 transition" />
                       </button>
                     ))}
                   </div>
@@ -849,7 +909,7 @@ export default function Assistant() {
                 const isLast = i === messages.length - 1;
                 const hasActivity = !!(m.activities && m.activities.length);
                 const pending = streaming && isLast && m.role === 'assistant' && !m.content && !hasActivity;
-                const showCopy = !isUser && !streaming && !!m.content.trim();
+                const showCopy = !isUser && !m.error && !streaming && !!m.content.trim();
                 return (
                   <div key={i} className={cx('flex gap-2.5 sm:gap-3 animate-fade-in', isUser ? 'justify-end' : 'justify-start')}>
                     {!isUser && (
@@ -870,7 +930,7 @@ export default function Assistant() {
                         <div className={cx(
                           'rounded-2xl px-3.5 sm:px-4 py-2.5 text-[0.92rem] sm:text-[0.94rem] leading-relaxed w-fit max-w-full',
                           isUser
-                            ? 'bg-brand-500/20 border border-brand-500/25 text-white rounded-br-md'
+                            ? 'bg-ink-700 border border-brand-500/50 text-white rounded-br-md'
                             : m.error
                               ? 'glass border border-accent-red/20 text-slate-200 rounded-bl-md'
                               : 'glass text-slate-200 rounded-bl-md',
@@ -910,7 +970,7 @@ export default function Assistant() {
               {canRegenerate && (
                 <div className="flex justify-center pt-1">
                   <button onClick={regenerate} className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5">
-                    <Icon.Refresh size={14} /> Regenerate
+                    <Icon.Refresh size={14} /> {messages[messages.length - 1].error || messages[messages.length - 1].role === 'user' ? 'Try again' : 'Regenerate'}
                   </button>
                 </div>
               )}
@@ -924,8 +984,8 @@ export default function Assistant() {
           style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
         >
           <div className="max-w-3xl mx-auto w-full">
-            <div className={cx('flex items-end gap-2 rounded-2xl bg-ink-900/70 border px-2.5 sm:px-3 py-2 transition',
-              disabled ? 'border-white/[0.05] opacity-60' : 'border-white/[0.08] focus-within:border-brand-500/40')}>
+            <div className={cx('flex items-end gap-2 rounded-2xl bg-ink-900 border px-2.5 sm:px-3 py-2 transition',
+              disabled ? 'border-white/[0.05] opacity-60' : 'border-edge focus-within:border-white focus-within:ring-1 focus-within:ring-white')}>
               <textarea
                 ref={taRef}
                 value={input}
@@ -934,7 +994,7 @@ export default function Assistant() {
                 rows={1}
                 disabled={disabled}
                 placeholder={disabled ? 'AI is disabled for your account.' : 'Ask your assistant anything…'}
-                className="flex-1 min-w-0 bg-transparent resize-none outline-none text-sm text-slate-100 placeholder:text-slate-500 py-1.5 max-h-[160px] disabled:cursor-not-allowed"
+                className="aerie-plain-focus flex-1 min-w-0 bg-transparent resize-none outline-none text-sm text-slate-100 placeholder:text-slate-500 py-1.5 max-h-[160px] disabled:cursor-not-allowed"
               />
               {streaming ? (
                 <button
@@ -951,7 +1011,7 @@ export default function Assistant() {
                   disabled={disabled || !input.trim()}
                   className={cx('w-10 h-10 rounded-xl grid place-items-center shrink-0 transition',
                     input.trim() && !disabled
-                      ? 'bg-brand-500 text-white hover:bg-brand-400 shadow-glow'
+                      ? 'bg-brand-500 text-ink-950 hover:bg-brand-400'
                       : 'bg-white/[0.05] text-slate-500 cursor-not-allowed')}
                   aria-label="Send message"
                 >
@@ -959,12 +1019,14 @@ export default function Assistant() {
                 </button>
               )}
             </div>
-            <p className="text-[11px] text-slate-600 text-center mt-2 px-2">
-              {streaming
-                ? 'Working — tap stop to interrupt.'
-                : `${aiStatus
-                  ? `Uses ${aiStatus.provider} (${aiStatus.external ? 'external cloud' : 'local'} AI).`
-                  : 'Checking the configured AI provider…'} Enter to send, Shift+Enter for a new line.`}
+            <p className="text-[11px] text-slate-500 text-center mt-2 px-2" aria-live="polite">
+              {streaming ? 'Working — tap stop to interrupt.'
+                : disabled ? 'AI is off. You can change this in Settings if your account allows it.'
+                  : !aiAnswers ? 'The AI does not answer at the moment. You can still try, or come back later.'
+                    : <>
+                      {aiStatus ? (aiStatus.external ? 'Uses an AI service outside this server.' : 'Runs on your own server.') : 'Checking the AI…'}
+                      <span className="hidden sm:inline"> Enter to send, Shift+Enter for a new line.</span>
+                    </>}
             </p>
           </div>
         </div>

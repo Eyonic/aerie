@@ -3,6 +3,8 @@ import test from 'node:test';
 
 import {
   CastSessionRegistry,
+  endPhoneStream,
+  keepPhoneStream,
   mediaControllerGeneration,
   mintLocalStreamToken,
   mintStreamToken,
@@ -26,6 +28,13 @@ test('cast stream capabilities carry owner and feature and can be revoked per ac
   assert.equal(resolveStreamToken(first), null);
   assert.equal(resolveStreamToken(second)?.userId, 42);
   revokeStreamTokensForUser(42);
+});
+
+test('when a phone cast ends, its film, picture and subtitles all stop', () => {
+  const [film, picture, captions] = ['video/mp4', 'image/jpeg', 'text/vtt'].map(type => mintStreamToken('http://127.0.0.1:8096/x', type, 43, 'movies'));
+  keepPhoneStream(film, picture, captions);
+  endPhoneStream(film, 43);
+  assert.deepEqual([film, picture, captions].map(resolveStreamToken), [null, null, null]);
 });
 
 test('local 3D cast capabilities are confined to the stereo data directory', () => {

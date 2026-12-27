@@ -9,6 +9,7 @@ import { db } from '../lib/db.js';
 import { timeMachinePaths } from '../lib/persistence-bootstrap.js';
 import * as storage from './storage.js';
 import * as writes from './storage-write.js';
+import { fileCatalogInvalidatedAt, markFileCatalogStale } from './file-catalog.js';
 
 export type SnapshotEntryType = 'file' | 'directory' | 'symlink';
 export type SnapshotEntry = {
@@ -239,11 +240,16 @@ async function captureObject(real: string, guard: OperationGuard,
   throw httpError('snapshot_source_kept_changing', 409);
 }
 
-async function hashFile(real: string): Promise<string> {
-  const hash = crypto.createHash('sha256');
-  const hasher = new Transform({ transform(chunk, _encoding, callback) { hash.update(chunk); callback(null, chunk); } });
-  await pipeline(fs.createReadStream(real), hasher);
-  return hash.digest('hex');
+/**
+ * Change key for "is this still the file we hashed?". Size + mtime (per path),
+ * like rsync. Inode numbers and ctime are deliberately NOT part of it: Unraid's
+ * shfs FUSE layer hands out unstable inode numbers and the mover/permission
+ * jobs bump ctime on every file, which made every snapshot and every
+ * "compare with current" re-hash the entire tree.
+ */
+export function sameContentKey(previous: SnapshotEntry | undefined, stat: { size: number; mtimeMs: number }): boolean {
+  return previous?.type === 'file' && !!previous.sha256 && previous.size === stat.size
+    && Math.abs(previous.mtimeMs - stat.mtimeMs) < 1;
 }
 
 function safeSymlink(root: string, real: string, target: string): boolean {
@@ -295,12 +301,11 @@ async function scanForSnapshot(username: string, previousEntries: SnapshotEntry[
     if (!stat.isFile()) { warnings.push(`${virtual}: unsupported file type skipped`); return; }
     try {
       const previous = previousByPath.get(virtual);
-      if (previous?.type === 'file' && previous.sha256 && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs
-        && previous.ctimeMs === stat.ctimeMs && previous.ino === stat.ino && previous.dev === stat.dev) {
-        const existing = await fsp.stat(objectPath(previous.sha256)).catch(() => null);
+      if (previous && sameContentKey(previous, stat)) {
+        const existing = await fsp.stat(objectPath(previous.sha256!)).catch(() => null);
         if (existing?.isFile() && existing.size === stat.size) {
-          retainActive(previous.sha256);
-          held.push(previous.sha256);
+          retainActive(previous.sha256!);
+          held.push(previous.sha256!);
           entries.push({ ...previous, mode, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, dev: stat.dev });
           processedFiles++; processedBytes += stat.size;
           onProgress?.({ path: virtual, processedFiles, processedBytes });
@@ -360,10 +365,8 @@ async function captureUpperBound(username: string, previousEntries: SnapshotEntr
     }
     if (!stat.isFile()) return;
     const previous = previousByPath.get(virtual);
-    if (previous?.type === 'file' && previous.sha256 && previous.size === stat.size
-      && previous.mtimeMs === stat.mtimeMs && previous.ctimeMs === stat.ctimeMs
-      && previous.ino === stat.ino && previous.dev === stat.dev) {
-      const object = await fsp.stat(objectPath(previous.sha256)).catch(() => null);
+    if (previous && sameContentKey(previous, stat)) {
+      const object = await fsp.stat(objectPath(previous.sha256!)).catch(() => null);
       if (object?.isFile() && object.size === stat.size) return;
     }
     total = addBytes(total, stat.size);
@@ -551,7 +554,7 @@ async function executeSnapshotTask(taskId: string, userId: number, username: str
       assertTimeMachineUserActive(userId);
       hooks.audit(userId, username, 'time_machine_snapshot', snapshot.id);
       assertTimeMachineUserActive(userId);
-      hooks.notify(userId, 'Time Machine snapshot complete', `${snapshot.fileCount} files protected`, 'success', '/time-machine');
+      hooks.notify(userId, 'Time Machine snapshot complete', `${snapshot.fileCount} files protected`, 'success', '/time-machine', { category: 'jobs', push: false });
     } catch { /* completion is committed even if notification delivery fails */ }
   } catch (error: any) {
     const message = String(error?.message || 'snapshot_failed').slice(0, 500);
@@ -565,7 +568,7 @@ async function executeSnapshotTask(taskId: string, userId: number, username: str
       assertTimeMachineUserActive(userId);
       hooks.audit(userId, username, 'time_machine_snapshot_failed', taskId, undefined, { error: message });
       assertTimeMachineUserActive(userId);
-      hooks.notify(userId, 'Time Machine snapshot failed', message, 'error', '/time-machine');
+      hooks.notify(userId, 'Time Machine snapshot failed', message, 'error', '/time-machine', { category: 'jobs' });
     } catch { /* task failure remains visible through polling */ }
   }
 }
@@ -623,12 +626,29 @@ export async function browseSnapshot(userId: number, snapshotId: string, inputPa
   return { path: virtual, entry: selected, entries, warnings: virtual === '/' ? manifest.warnings : [] };
 }
 
-async function scanCurrent(username: string, selectedPath: string, baseline: SnapshotEntry[]): Promise<SnapshotEntry[]> {
+export type CurrentScanProgress = { scannedFiles: number; scannedBytes: number; hashedFiles: number; hashedBytes: number; currentPath: string | null };
+
+function scanAborted(): Error { return httpError('time_machine_scan_aborted', 499); }
+
+async function hashFileAbortable(real: string, signal?: AbortSignal): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  // Consume-only sink: nothing reads the transform's output, so emit nothing.
+  const hasher = new Transform({ transform(chunk, _encoding, callback) { hash.update(chunk); callback(); } });
+  if (signal) await pipeline(fs.createReadStream(real), hasher, { signal });
+  else await pipeline(fs.createReadStream(real), hasher);
+  return hash.digest('hex');
+}
+
+async function scanCurrent(username: string, selectedPath: string, baseline: SnapshotEntry[],
+  progress: CurrentScanProgress = { scannedFiles: 0, scannedBytes: 0, hashedFiles: 0, hashedBytes: 0, currentPath: null },
+  signal?: AbortSignal): Promise<SnapshotEntry[]> {
   const userRoot = await storage.userRootAsync(username);
   const selectedReal = await storage.resolveAsync(username, selectedPath);
   const entries: SnapshotEntry[] = [];
   const baselineByPath = new Map(baseline.map(entry => [entry.path, entry]));
+  let lastYield = Date.now();
   const walk = async (real: string, virtual: string): Promise<void> => {
+    if (signal?.aborted) throw scanAborted();
     let stat: fs.Stats;
     try { stat = await fsp.lstat(real); } catch (error: any) { if (error?.code === 'ENOENT') return; throw error; }
     const mode = stat.mode & 0o777;
@@ -645,11 +665,20 @@ async function scanCurrent(username: string, selectedPath: string, baseline: Sna
       }
     } else if (stat.isFile()) {
       const previous = baselineByPath.get(virtual);
-      const sha256 = previous?.type === 'file' && previous.sha256 && previous.size === stat.size
-        && previous.mtimeMs === stat.mtimeMs && previous.ctimeMs === stat.ctimeMs && previous.ino === stat.ino && previous.dev === stat.dev
-        ? previous.sha256 : await hashFile(real);
+      progress.currentPath = virtual;
+      progress.scannedFiles++; progress.scannedBytes += stat.size;
+      let sha256: string | undefined;
+      if (sameContentKey(previous, stat)) sha256 = previous!.sha256;
+      else if (previous?.type === 'file' && previous.size === stat.size) {
+        // Same size, different mtime: only content can tell (e.g. a touch).
+        try { sha256 = await hashFileAbortable(real, signal); }
+        catch (error: any) { if (signal?.aborted) throw scanAborted(); if (error?.code === 'ENOENT') return; throw error; }
+        progress.hashedFiles++; progress.hashedBytes += stat.size;
+      }
+      // A different size (or a new path) is a change without reading content.
       entries.push({ path: virtual, type: 'file', size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
-        mode, ino: stat.ino, dev: stat.dev, sha256 });
+        mode, ino: stat.ino, dev: stat.dev, ...(sha256 ? { sha256 } : {}) });
+      if (Date.now() - lastYield > 50) { lastYield = Date.now(); await new Promise<void>(resolve => setImmediate(resolve)); }
     }
   };
   await walk(selectedReal, selectedPath);
@@ -658,19 +687,114 @@ async function scanCurrent(username: string, selectedPath: string, baseline: Sna
 
 function entriesDiffer(a: SnapshotEntry, b: SnapshotEntry): boolean {
   if (a.type !== b.type) return true;
-  if (a.type === 'file') return a.sha256 !== b.sha256;
+  if (a.type === 'file') return a.size !== b.size || !a.sha256 || !b.sha256 || a.sha256 !== b.sha256;
   if (a.type === 'symlink') return a.linkTarget !== b.linkTarget;
   return false;
 }
 
+// "Compare with current" walks the live tree. One scan per user at a time:
+// identical requests (pagination, a second tab, polling) join the in-flight
+// scan; a request for another snapshot/folder supersedes an idle one. When
+// the last waiter leaves, the scan is aborted after a short grace period (so
+// a polling client can re-attach). Finished scans are reused briefly.
+const CURRENT_SCAN_IDLE_ABORT_MS = 20_000;
+const CURRENT_SCAN_RESULT_TTL_MS = 15_000;
+type CurrentScanJob = {
+  key: string;
+  controller: AbortController;
+  promise: Promise<SnapshotEntry[]>;
+  progress: CurrentScanProgress;
+  startedAt: number;
+  finishedAt: number | null;
+  waiters: number;
+  idleTimer: NodeJS.Timeout | null;
+};
+const currentScans = new Map<number, CurrentScanJob>();
+
+function scheduleIdleAbort(userId: number, job: CurrentScanJob) {
+  if (job.finishedAt || job.waiters > 0 || job.idleTimer) return;
+  job.idleTimer = setTimeout(() => {
+    job.idleTimer = null;
+    if (job.waiters > 0 || job.finishedAt) return;
+    job.controller.abort();
+    if (currentScans.get(userId) === job) currentScans.delete(userId);
+  }, CURRENT_SCAN_IDLE_ABORT_MS);
+  job.idleTimer.unref?.();
+}
+
+function currentScanJob(userId: number, username: string, key: string, virtual: string, baseline: SnapshotEntry[]): CurrentScanJob {
+  const existing = currentScans.get(userId);
+  if (existing && existing.key === key) {
+    // A finished scan serves pagination/polling briefly, but never once the
+    // user's files changed after it started.
+    const expired = existing.finishedAt && (Date.now() - existing.finishedAt > CURRENT_SCAN_RESULT_TTL_MS
+      || fileCatalogInvalidatedAt(userId) >= existing.startedAt);
+    if (!expired) return existing;
+  }
+  if (existing && !existing.finishedAt) {
+    // The newest request wins: a user who opens another folder or snapshot has
+    // moved on, and their previous request's abort may not have arrived yet.
+    existing.controller.abort();
+    if (existing.idleTimer) clearTimeout(existing.idleTimer);
+  }
+  const controller = new AbortController();
+  const progress: CurrentScanProgress = { scannedFiles: 0, scannedBytes: 0, hashedFiles: 0, hashedBytes: 0, currentPath: null };
+  const job: CurrentScanJob = { key, controller, progress, startedAt: Date.now(), finishedAt: null, waiters: 0, idleTimer: null,
+    promise: Promise.resolve([]) };
+  job.promise = scanCurrent(username, virtual, baseline, progress, controller.signal).then(entries => {
+    job.finishedAt = Date.now();
+    return entries;
+  }, error => {
+    if (currentScans.get(userId) === job) currentScans.delete(userId);
+    throw error;
+  });
+  job.promise.catch(() => {});
+  currentScans.set(userId, job);
+  return job;
+}
+
+export type DiffOptions = {
+  /** Abort the caller's interest (client disconnect). */
+  signal?: AbortSignal;
+  /** Return `{ status: 'running', progress }` instead of waiting longer than this. */
+  waitMs?: number;
+};
+
 export async function diffSnapshot(userId: number, username: string, snapshotId: string, against: string, inputPath: unknown,
-  offset = 0, limit = 500) {
+  offset = 0, limit = 500, options: DiffOptions = {}) {
   const virtual = normalizeVirtual(inputPath);
   const base = await loadManifest(userId, snapshotId);
   const baseEntries = base.entries.filter(entry => underPath(entry.path, virtual));
-  const targetEntries = against === 'current'
-    ? await scanCurrent(username, virtual, baseEntries)
-    : (await loadManifest(userId, against)).entries.filter(entry => underPath(entry.path, virtual));
+  let targetEntries: SnapshotEntry[];
+  if (against === 'current') {
+    const job = currentScanJob(userId, username, `${snapshotId}\u0000${virtual}`, virtual, baseEntries);
+    if (job.idleTimer) { clearTimeout(job.idleTimer); job.idleTimer = null; }
+    job.waiters++;
+    let detached = false;
+    const detach = () => {
+      if (detached) return;
+      detached = true;
+      job.waiters--;
+      scheduleIdleAbort(userId, job);
+    };
+    try {
+      const waiters: Promise<SnapshotEntry[] | 'pending'>[] = [job.promise];
+      let timer: NodeJS.Timeout | undefined;
+      if (options.waitMs != null) waiters.push(new Promise(resolve => { timer = setTimeout(() => resolve('pending'), Math.max(0, options.waitMs!)); }));
+      if (options.signal) waiters.push(new Promise((_resolve, reject) => {
+        if (options.signal!.aborted) reject(scanAborted());
+        options.signal!.addEventListener('abort', () => reject(scanAborted()), { once: true });
+      }));
+      const outcome = await Promise.race(waiters).finally(() => { if (timer) clearTimeout(timer); });
+      if (outcome === 'pending') {
+        return { status: 'running' as const, against, path: virtual, startedAt: new Date(job.startedAt).toISOString(),
+          progress: { ...job.progress }, baselineFiles: baseEntries.filter(entry => entry.type === 'file').length };
+      }
+      targetEntries = outcome;
+    } finally { detach(); }
+  } else {
+    targetEntries = (await loadManifest(userId, against)).entries.filter(entry => underPath(entry.path, virtual));
+  }
   const left = new Map(baseEntries.map(entry => [entry.path, entry]));
   const right = new Map(targetEntries.map(entry => [entry.path, entry]));
   const paths = [...new Set([...left.keys(), ...right.keys()])].sort();
@@ -684,9 +808,11 @@ export async function diffSnapshot(userId: number, username: string, snapshotId:
       summary.typeChanged++; changes.push({ path: itemPath, change: 'type-changed', before, after });
     } else if (before && after && entriesDiffer(before, after)) {
       summary.modified++; changes.push({ path: itemPath, change: 'modified', before, after });
-    } else summary.unchanged++;
+    } else if (before?.type !== 'directory') summary.unchanged++;
   }
-  return { against, path: virtual, summary, total: changes.length, offset, limit, changes: changes.slice(offset, offset + limit) };
+  // New files go last, so a page of changes never hides what is missing or changed.
+  changes.sort((a, b) => Number(a.change === 'added') - Number(b.change === 'added'));
+  return { status: 'complete' as const, against, path: virtual, summary, total: changes.length, offset, limit, changes: changes.slice(offset, offset + limit) };
 }
 
 async function stageEntry(entry: SnapshotEntry, stagePath: string, finalPath: string, userRoot: string,
@@ -821,13 +947,24 @@ async function restoreQuotaDelta(username: string, sourcePath: string, destinati
   mode: RestoreMode, relevant: SnapshotEntry[], sourceBytes: number): Promise<number> {
   if (mode === 'rename') return sourceBytes;
   if (mode === 'skip') return skipRestoreBytes(username, sourcePath, destinationPath, relevant);
-  const destination = await storage.resolveAsync(username, destinationPath);
-  return Math.max(0, sourceBytes - await treeFileBytes(destination));
+  // The replaced files go to Trash, which still counts toward the quota.
+  return sourceBytes;
+}
+
+async function countFiles(target: string): Promise<number> {
+  if (!(await fsp.lstat(target)).isDirectory()) return 1;
+  let total = 0;
+  for (const child of await fsp.readdir(target)) total += await countFiles(path.join(target, child));
+  return total;
 }
 
 async function mergeSkipping(source: string, destination: string, guard: OperationGuard): Promise<{ restored: number; skipped: number }> {
   guard();
-  if (!(await exists(destination))) { await storage.safeMove(source, destination); return { restored: 1, skipped: 0 }; }
+  if (!(await exists(destination))) {
+    const restored = await countFiles(source);
+    await storage.safeMove(source, destination);
+    return { restored, skipped: 0 };
+  }
   const sourceStat = await fsp.lstat(source), destinationStat = await fsp.lstat(destination);
   if (!sourceStat.isDirectory() || !destinationStat.isDirectory()) return { restored: 0, skipped: 1 };
   let restored = 0, skipped = 0;
@@ -852,10 +989,22 @@ async function reconcileRestoredSync(userId: number, username: string, destinati
   }
 }
 
+/** Forget a finished live-tree comparison (after a restore changed the files). */
+function dropFinishedCurrentScan(userId: number) {
+  const job = currentScans.get(userId);
+  if (job?.finishedAt) currentScans.delete(userId);
+}
+
 export async function restoreSnapshot(userId: number, username: string, snapshotId: string, inputPath: unknown,
   inputDestination: unknown, mode: RestoreMode) {
   if (!['skip', 'rename', 'overwrite'].includes(mode)) throw httpError('invalid_restore_mode', 400);
-  return withUserOperation(userId, async () => {
+  return withUserOperation(userId, () => restoreUnlocked(userId, username, snapshotId, inputPath, inputDestination, mode))
+    .finally(() => { dropFinishedCurrentScan(userId); markFileCatalogStale(userId); });
+}
+
+async function restoreUnlocked(userId: number, username: string, snapshotId: string, inputPath: unknown,
+  inputDestination: unknown, mode: RestoreMode) {
+  {
     const reservations: writes.StorageReservation[] = [];
     let lastReservationRefresh = Date.now();
     const guard = () => {
@@ -890,6 +1039,7 @@ export async function restoreSnapshot(userId: number, username: string, snapshot
     const userRoot = await storage.userRootAsync(username);
     const relevant = manifest.entries.filter(entry => underPath(entry.path, sourcePath));
     const sourceBytes = snapshotFileBytes(relevant);
+    const fileCount = relevant.filter(entry => entry.type !== 'directory').length;
     const directories: { entry: SnapshotEntry; staged: string }[] = [];
     let quotaReserved = 0;
     try {
@@ -946,29 +1096,38 @@ export async function restoreSnapshot(userId: number, username: string, snapshot
         guard();
         const sync = await reconcileRestoredSync(userId, username, destinationPath);
         guard();
-        return { snapshotId, sourcePath, destinationPath, mode, restored: relevant.length, skipped: 0, replaced: false, sync };
+        return { snapshotId, sourcePath, destinationPath, mode, restored: fileCount, skipped: 0, replaced: false, sync };
       }
-      const rollback = path.join(stageRoot, 'previous');
       await ensureCurrentDelta();
       const hadDestination = await exists(destination);
       guard();
-      if (hadDestination) await storage.safeMove(destination, rollback);
+      let trashId: string | null = null;
+      if (hadDestination) {
+        // Files and Trash are separate mounts in the container, so the move is a real copy, also on one disk.
+        reservations.push(await writes.reserveStorageOperation(account, 0, await treeFileBytes(destination), config.dataDir));
+        guard();
+        await storage.trash(username, userId, destinationPath);
+        trashId = (db.prepare('SELECT id FROM trash WHERE user_id=? AND original_path=? ORDER BY rowid DESC LIMIT 1')
+          .get(userId, destinationPath) as any)?.id || null;
+      }
       try {
         await storage.safeMove(payload, destination);
       } catch (error) {
-        if (hadDestination && await exists(rollback)) await storage.safeMove(rollback, destination).catch(() => {});
+        if (trashId) {
+          try { await writes.restoreTrashAtomic(account as any, trashId, { samePlaceOnly: true }); }
+          catch { throw Object.assign(httpError('restore_failed_previous_in_trash', 500), { cause: error }); }
+        }
         throw error;
       }
-      await fsp.rm(rollback, { recursive: true, force: true });
       guard();
       const sync = await reconcileRestoredSync(userId, username, destinationPath);
       guard();
-      return { snapshotId, sourcePath, destinationPath, mode, restored: relevant.length, skipped: 0, replaced: hadDestination, sync };
+      return { snapshotId, sourcePath, destinationPath, mode, restored: fileCount, skipped: 0, replaced: hadDestination, sync };
     } finally {
       await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
       for (const reservation of reservations) writes.releaseStorage(reservation);
     }
-  });
+  }
 }
 
 function ensurePolicy(userId: number) {

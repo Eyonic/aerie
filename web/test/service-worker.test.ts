@@ -16,7 +16,7 @@ function testCacheKey(input: string): string {
 }
 
 function keyOf(input: RequestInfo | URL): string {
-  if (typeof input === 'string') return input;
+  if (typeof input === 'string') return new URL(input, 'https://aerie.example').toString();
   if (input instanceof URL) return input.toString();
   return input.url;
 }
@@ -24,18 +24,23 @@ function keyOf(input: RequestInfo | URL): string {
 class WorkerCache {
   readonly values = new Map<string, Response>();
 
-  async addAll() { /* shell installation is outside these fetch tests */ }
+  constructor(private readonly network: (input: string) => Promise<Response>) {}
+  async addAll(paths: string[]) {
+    await Promise.all(paths.map(async path => this.put(path, await this.network(path))));
+  }
   async match(input: RequestInfo | URL) { return this.values.get(keyOf(input))?.clone(); }
   async put(input: RequestInfo | URL, response: Response) { this.values.set(keyOf(input), response.clone()); }
   async delete(input: RequestInfo | URL) { return this.values.delete(keyOf(input)); }
+  async keys() { return [...this.values.keys()].map(url => ({ url: new URL(url, 'https://aerie.example').toString() })); }
 }
 
 class WorkerCaches {
   readonly values = new Map<string, WorkerCache>();
+  constructor(private readonly network: (input: string) => Promise<Response>) {}
 
   async open(name: string) {
     let cache = this.values.get(name);
-    if (!cache) { cache = new WorkerCache(); this.values.set(name, cache); }
+    if (!cache) { cache = new WorkerCache(this.network); this.values.set(name, cache); }
     return cache;
   }
 
@@ -52,8 +57,8 @@ class WorkerCaches {
 
 function workerHarness() {
   const listeners = new Map<string, (event: any) => void>();
-  const caches = new WorkerCaches();
-  const network = vi.fn(async () => new Response('network'));
+  const network = vi.fn(async (_input?: unknown) => new Response('network'));
+  const caches = new WorkerCaches(network);
   const workerSelf = {
     location: { origin: 'https://aerie.example' },
     clients: { claim: vi.fn(async () => undefined) },
@@ -65,6 +70,7 @@ function workerHarness() {
     self: workerSelf,
     caches,
     fetch: network,
+    setTimeout: (done: () => void) => done(),
     URL,
     TextEncoder,
     Response,
@@ -78,9 +84,16 @@ function workerHarness() {
     Array,
   });
 
+  const pending: Promise<unknown>[] = [];
   return {
     caches,
     network,
+    settled: () => Promise.all(pending),
+    async install() {
+      let work: Promise<unknown> = Promise.resolve();
+      listeners.get('install')!({ waitUntil: (value: Promise<unknown>) => { work = value; } });
+      await work;
+    },
     message(clientId: string, data: Record<string, unknown>) {
       listeners.get('message')!({ source: { id: clientId }, data });
     },
@@ -90,7 +103,7 @@ function workerHarness() {
         clientId,
         request,
         respondWith: (response: Promise<Response> | Response) => { result = Promise.resolve(response); },
-        waitUntil: vi.fn(),
+        waitUntil: (work: Promise<unknown>) => { pending.push(work); },
       });
       if (!result) throw new Error('worker_did_not_respond');
       return result;
@@ -155,5 +168,82 @@ describe('offline service-worker authorization', () => {
 
     harness.message('member-seven', { type: 'AERIE_OFFLINE_LOCK' });
     expect(await (await harness.fetch('member-seven', new Request(url))).text()).toBe('network');
+  });
+});
+
+describe('offline app shell', () => {
+  const origin = 'https://aerie.example';
+  const page = (build: string) => `<title>Aerie</title><div id="root"></div><script src="/assets/index-${build}.js"></script>`;
+  const html = (body: string) => new Response(body, { headers: { 'Content-Type': 'text/html' } });
+  // Node refuses mode "navigate" in the Request constructor; the worker only reads these fields.
+  const navigation = (path: string) => ({ url: origin + path, method: 'GET', mode: 'navigate' }) as unknown as Request;
+
+  it('keeps a built file although the page reads it at once, and does not fetch it again', async () => {
+    const harness = workerHarness();
+    const url = `${origin}/assets/index-new.js`;
+    const first = await harness.fetch('tab', new Request(url));
+    expect(await first.text()).toBe('network');
+    await harness.settled();
+    expect(await (await harness.fetch('tab', new Request(url))).text()).toBe('network');
+    expect(harness.network).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts offline with the newest page and drops the files of older builds', async () => {
+    const harness = workerHarness();
+    const cache = await harness.caches.open('aerie-v2');
+    await cache.put('/', html(page('old')));
+    await cache.put(`${origin}/assets/index-old.js`, new Response('old'));
+    await cache.put(`${origin}/assets/index-new.js`, new Response('new'));
+    await cache.put(`${origin}/logo.png`, new Response('logo'));
+    harness.network.mockResolvedValueOnce(html(page('new')));
+    expect(await (await harness.fetch('tab', navigation('/movies'))).text()).toBe(page('new'));
+    await harness.settled();
+    expect(await cache.match(`${origin}/assets/index-old.js`)).toBeUndefined();
+    expect(await cache.match(`${origin}/assets/index-new.js`)).toBeDefined();
+    expect(await cache.match(`${origin}/logo.png`)).toBeDefined();
+
+    harness.network.mockRejectedValueOnce(new Error('offline'));
+    expect(await (await harness.fetch('tab', navigation('/music'))).text()).toBe(page('new'));
+  });
+
+  it('never keeps an error page or a foreign page as the offline start', async () => {
+    const harness = workerHarness();
+    const cache = await harness.caches.open('aerie-v2');
+    await cache.put('/', html(page('old')));
+    harness.network.mockResolvedValueOnce(new Response(page('x'), { status: 502, headers: { 'Content-Type': 'text/html' } }));
+    await harness.fetch('tab', navigation('/'));
+    harness.network.mockResolvedValueOnce(html('<h1>Sign in to the wifi</h1>'));
+    await harness.fetch('tab', navigation('/'));
+    await harness.settled();
+    expect(await (await cache.match('/'))!.text()).toBe(page('old'));
+  });
+
+  it('keeps the old start page when the files of the new one do not arrive', async () => {
+    const harness = workerHarness();
+    const cache = await harness.caches.open('aerie-v2');
+    await cache.put('/', html(page('old')));
+    await cache.put(`${origin}/assets/index-old.js`, new Response('old'));
+    harness.network.mockResolvedValueOnce(html(page('new'))).mockRejectedValueOnce(new Error('connection lost'));
+    await harness.fetch('tab', navigation('/'));
+    await harness.settled();
+    expect(await (await cache.match('/'))!.text()).toBe(page('old'));
+    expect(await cache.match(`${origin}/assets/index-old.js`)).toBeDefined();
+  });
+
+  it('does not take the page of a craft app for its own', async () => {
+    const harness = workerHarness();
+    const cache = await harness.caches.open('aerie-v2');
+    await cache.put('/', html(page('old')));
+    harness.network.mockResolvedValueOnce(html('<title>Paint</title><div id="root"></div>'));
+    await harness.fetch('tab', navigation('/craft/paint/'));
+    await harness.settled();
+    expect(await (await cache.match('/'))!.text()).toBe(page('old'));
+  });
+
+  it('has the files of the start page after the first visit', async () => {
+    const harness = workerHarness();
+    harness.network.mockResolvedValueOnce(html(page('new')));
+    await harness.install();
+    expect(await (await harness.caches.match(`${origin}/assets/index-new.js`))!.text()).toBe('network');
   });
 });

@@ -87,10 +87,14 @@ mock.module(new URL('../src/services/lidarr.js', import.meta.url).href, {
   },
 });
 
+mock.module(new URL('../src/services/audiobook-catalog.js', import.meta.url).href, {
+  namedExports: { status: async () => ({ online: false, live: false, requests: false, catalogSize: 0 }) },
+});
 mock.module(new URL('../src/services/image-cache.js', import.meta.url).href, {
   namedExports: {
     cachedWebp: async () => ({ hit: false, file: '/tmp/not-used' }),
     imageWidth: () => 480,
+    acceptsAvif: () => false,
   },
 });
 
@@ -193,6 +197,13 @@ test('POST validates media before the upstream call and records its exact reques
     '127.0.0.1',
     { jellyseerrRequestId: 900, mediaType: 'tv', mediaId: 20 },
   ]]);
+});
+
+test('a title somebody already asked for is reported as such and stays theirs', async () => {
+  submittedResult = { already: true };
+  const again = await invoke('post', '/', { user: { id: 8, username: 'eight' }, body: { mediaType: 'movie', mediaId: 10 }, ip: '127.0.0.1' });
+  assert.deepEqual(again.body, { ok: true, already: true });
+  assert.equal(writtenAudits.length, 0);
 });
 
 test.after(() => mock.reset());

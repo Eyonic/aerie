@@ -1,4 +1,4 @@
-// AI Music Studio — generate music with ACE-Step. Async job model.
+// AI Music Studio — generate music with the YuE2 engine (ACE-Step-compatible API). Async job model.
 import { Router } from 'express';
 import { type AuthedRequest } from '../lib/auth.js';
 import * as mg from '../services/musicgen.js';
@@ -25,6 +25,8 @@ r.get('/audio/:filename', async (req: AuthedRequest, res) => {
   if (!p) return res.status(404).end();
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Accept-Ranges', 'bytes');
+  // Per-user content: set before sendFile, which would otherwise default to "public".
+  res.setHeader('Cache-Control', 'private, max-age=86400');
   res.sendFile(p);
 });
 

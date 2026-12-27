@@ -1,4 +1,4 @@
-import { getToken, setToken } from './api';
+import { getToken, setToken, signInUrl } from './api';
 
 export type TimeMachineEntry = {
   path: string;
@@ -72,7 +72,7 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
   const response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (response.status === 401) {
     setToken(null);
-    if (!location.pathname.startsWith('/login')) location.href = '/login';
+    if (!location.pathname.startsWith('/login')) location.href = signInUrl();
     throw new TimeMachineError(401, 'unauthorized');
   }
   if (!response.ok) {

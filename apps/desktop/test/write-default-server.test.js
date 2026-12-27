@@ -6,8 +6,8 @@ const path = require('node:path');
 const { defaultServerPayload, writeDefaultServer } = require('../write-default-server');
 
 test('default server payload is valid JSON with a real trailing newline', () => {
-  const payload = defaultServerPayload(' http://192.168.1.11:8200/ ');
-  assert.deepEqual(JSON.parse(payload), { url: 'http://192.168.1.11:8200' });
+  const payload = defaultServerPayload(' http://192.168.0.10:8200/ ');
+  assert.deepEqual(JSON.parse(payload), { url: 'http://192.168.0.10:8200' });
   assert.equal(payload.endsWith('\n'), true);
   assert.equal(payload.endsWith('\\n'), false);
 });

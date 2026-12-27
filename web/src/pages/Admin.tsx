@@ -1,12 +1,15 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import QRCode from 'qrcode';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
-import { copyText, cx, formatRelative, initials, colorFor } from '../lib/utils';
+import { accountErrorMessage, copyText, cx, formatRelative, initials, colorFor, parseUtcTs } from '../lib/utils';
 import { useAuth, toast } from '../lib/store';
 import { PageLoader, EmptyState, PageHeader, Modal, ConfirmModal, Badge, Spinner } from '../components/ui';
+import { TONE, textOn } from '../lib/tones';
 import type { User, UserFeatures, AuditEvent, Role, AiMode, HouseholdInvite } from '../lib/model';
 
+import { currentLocale } from '../lib/i18n';
 type Tab = 'users' | 'settings' | 'audit';
 
 const ROLE_COLOR: Record<Role, 'brand' | 'slate'> = { admin: 'brand', user: 'slate' };
@@ -24,8 +27,51 @@ const AI_LABEL = (m: AiMode) => AI_MODES.find(x => x.value === m)?.label ?? m;
 function formatQuota(bytes: number): string {
   const gb = bytes / 1e9;
   if (gb >= 1000) return `${parseFloat((gb / 1000).toFixed(1))} TB`;
+  if (gb < 1) return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
   return `${parseFloat(gb.toFixed(gb < 10 && gb % 1 !== 0 ? 1 : 0))} GB`;
 }
+// Form value for a stored quota: keeps decimals (0.4 GB must not show as 0).
+const quotaGbInput = (bytes: number | null | undefined) => bytes == null ? '' : String(parseFloat((bytes / 1e9).toFixed(3)));
+// '' → unlimited (null); a positive number → bytes; anything else is rejected.
+function parseQuotaGb(raw: string): number | null | undefined {
+  if (raw.trim() === '') return null;
+  const bytes = Math.round(Number(raw) * 1e9);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+}
+// Codes only the control panel can get back; the rest is shared with Settings.
+const ADMIN_ERRORS: Record<string, string> = {
+  max_upload_invalid: 'The largest upload must be a whole number between 1 and 1048576 MB.',
+  allowed_file_types_invalid: 'Write the file types as extensions with commas between them, such as jpg, png, pdf. Use * for any type.',
+  cannot_deactivate_self: 'You cannot deactivate your own account.',
+  already_deactivated: 'This account was already deactivated.',
+  already_active: 'This account is already active.',
+  invite_not_found: 'This invitation was already used, revoked or expired.',
+};
+const adminError = (error: any, fallback?: string) => ADMIN_ERRORS[error?.message] ?? accountErrorMessage(error?.message, fallback);
+
+function LoadFailed({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <div role="alert">
+      <EmptyState icon={<Icon.Refresh size={28} />} title={`Could not load the ${what}`} subtitle="Check the connection and try again."
+        action={<button className="btn-secondary" onClick={onRetry}>Try again</button>} />
+    </div>
+  );
+}
+
+/** A form with typed input asks before a stray tap, Escape or Back throws it away. */
+function useSafeClose(changed: boolean, saving: boolean, onClose: () => void) {
+  const [asking, setAsking] = useState(false);
+  const close = () => {
+    if (saving) return false;
+    if (changed) { setAsking(true); return false; }
+    onClose();
+  };
+  const question = <ConfirmModal open={asking} onClose={() => setAsking(false)} onConfirm={onClose} danger
+    title="Discard what you filled in?" confirmLabel="Discard" message="Nothing has been saved yet." />;
+  return { close, question };
+}
+
+const QUOTA_HINT = 'Blank = unlimited. Decimals allowed (0.5 = 500 MB).';
 
 // ---- shared small form pieces ----------------------------------------------
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
@@ -74,41 +120,54 @@ const emptyForm = (): UserForm => ({ username: '', displayName: '', email: '', p
 function UserModal({ open, onClose, editing, onSaved }: { open: boolean; onClose: () => void; editing: User | null; onSaved: () => void }) {
   const [form, setForm] = useState<UserForm>(() => emptyForm());
   const [saving, setSaving] = useState(false);
+  const [initial, setInitial] = useState<UserForm>(form);
+  const [resetStage, setResetStage] = useState<'idle' | 'confirm' | 'busy' | 'done'>('idle');
+  const me = useAuth(state => state.user);
   const isEdit = !!editing;
 
   useEffect(() => {
     if (!open) return;
+    setResetStage('idle');
     if (editing) {
-      setForm({
+      // The admin's AI mode is the member's ceiling; show that, not the member's own (possibly stricter) pick.
+      const start: UserForm = {
         username: editing.username,
         displayName: editing.displayName,
         email: editing.email ?? '',
         password: '',
         role: editing.role,
-        quotaGb: editing.storageQuotaBytes == null ? '' : String(Math.round(editing.storageQuotaBytes / 1e9)),
-        aiMode: editing.aiMode,
+        quotaGb: quotaGbInput(editing.storageQuotaBytes),
+        aiMode: editing.aiModeMax ?? editing.aiMode,
         access: Object.fromEntries(ACCESS_FEATURES.map(f => [f.key, editing.features?.[f.key] !== false])) as Record<AccessKey, boolean>,
-      });
-    } else setForm(emptyForm());
+      };
+      setInitial(start); setForm(start);
+    } else { const start = emptyForm(); setInitial(start); setForm(start); }
   }, [open, editing]);
+  const changed = JSON.stringify(form) !== JSON.stringify(initial);
+  const { close, question } = useSafeClose(changed, saving, onClose);
 
   const set = <K extends keyof UserForm>(k: K, v: UserForm[K]) => setForm(f => ({ ...f, [k]: v }));
 
   async function save() {
+    if (saving) return;
     if (!form.username.trim() || !form.displayName.trim()) { toast('Missing fields', 'warning', 'Username and display name are required.'); return; }
     if (!isEdit && !form.password) { toast('Password required', 'warning', 'Set an initial password for the new user.'); return; }
+    if (form.password && form.password.length < 12) { toast('Password too short', 'warning', 'Passwords must be at least 12 characters long.'); return; }
+    const quotaBytes = parseQuotaGb(form.quotaGb);
+    if (quotaBytes === undefined) { toast('Invalid storage quota', 'warning', 'Enter a size greater than zero, or leave it blank for unlimited.'); return; }
     setSaving(true);
     try {
-      const quotaBytes = form.quotaGb.trim() === '' ? null : Math.round(parseFloat(form.quotaGb) * 1e9);
       const payload: any = {
         username: form.username.trim(),
         displayName: form.displayName.trim(),
         email: form.email.trim() || null,
         role: form.role,
-        storageQuotaBytes: quotaBytes,
-        aiMode: form.aiMode,
         features: form.access,
       };
+      // On edit, quota and AI ceiling are sent only when the admin touched them:
+      // re-saving a displayed (rounded) value must never rewrite the stored one.
+      if (!isEdit || form.quotaGb.trim() !== initial.quotaGb) payload.storageQuotaBytes = quotaBytes;
+      if (!isEdit || form.aiMode !== initial.aiMode) payload.aiMode = form.aiMode;
       if (form.password) payload.password = form.password;
       if (isEdit) await api.admin.updateUser(editing!.id, payload);
       else await api.admin.createUser(payload);
@@ -116,54 +175,79 @@ function UserModal({ open, onClose, editing, onSaved }: { open: boolean; onClose
       onSaved();
       onClose();
     } catch (e: any) {
-      toast('Save failed', 'error', e?.message || 'Could not save the user.');
+      toast('Save failed', 'error', adminError(e, 'Could not save the user.'));
     } finally { setSaving(false); }
   }
 
-  return (
-    <Modal open={open} onClose={onClose} title={isEdit ? `Edit ${editing?.displayName}` : 'Add user'} size="md"
+  async function resetTwoFactor() {
+    if (!editing) return;
+    if (resetStage !== 'confirm') { setResetStage('confirm'); return; }
+    setResetStage('busy');
+    try {
+      await api.admin.resetTwoFactor(editing.id);
+      toast('Two-factor authentication reset', 'success', `${editing.displayName} now signs in with a password only.`);
+      onSaved();
+      // Other edits in this form are not saved yet: keep it open for them.
+      if (changed) setResetStage('done'); else onClose();
+    } catch (e: any) {
+      toast('Could not reset 2FA', 'error', accountErrorMessage(e?.message));
+      setResetStage('idle');
+    }
+  }
+
+  return (<>
+    <Modal open={open} onClose={close} title={isEdit ? `Edit ${editing?.displayName}` : 'Add user'} size="md"
       footer={
         <>
-          <button className="btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn-primary" onClick={save} disabled={saving}>
+          <button className="btn-ghost" onClick={close} disabled={saving}>Cancel</button>
+          <button className="btn-primary" type="submit" form="admin-user-form" disabled={saving}>
             {saving && <Spinner size={16} />} {isEdit ? 'Save changes' : 'Create user'}
           </button>
         </>
       }>
-      <div className="grid sm:grid-cols-2 gap-4">
-        <Field label="Username"><input className="input" value={form.username} disabled={isEdit}
+      <form id="admin-user-form" noValidate className="grid sm:grid-cols-2 gap-4" onSubmit={e => { e.preventDefault(); void save(); }}>
+        <Field label="Username"><input className="input" value={form.username} disabled={isEdit} autoCapitalize="none" autoCorrect="off" spellCheck={false}
           onChange={e => set('username', e.target.value)} placeholder="jdoe" /></Field>
         <Field label="Display name"><input className="input" value={form.displayName}
           onChange={e => set('displayName', e.target.value)} placeholder="Jane Doe" /></Field>
         <Field label="Email"><input className="input" type="email" value={form.email}
           onChange={e => set('email', e.target.value)} placeholder="jane@home.local" /></Field>
-        <Field label={isEdit ? 'New password' : 'Password'} hint={isEdit ? 'Leave blank to keep current' : undefined}>
-          <input className="input" type="password" value={form.password}
+        <Field label={isEdit ? 'New password' : 'Password'} hint={isEdit ? `Leave blank to keep the current one. A new password signs out ${editing?.id === me?.id ? 'your other devices' : 'all their devices'}.` : 'At least 12 characters'}>
+          <input className="input" type="password" autoComplete="new-password" value={form.password}
             onChange={e => set('password', e.target.value)}
             placeholder={isEdit ? '' : 'Set an initial password'} /></Field>
-        <Field label="Role">
+        <Field label="Role" hint="An admin can change every account and all settings.">
           <Select value={form.role} onChange={v => set('role', v as Role)}
             options={[{ value: 'user', label: 'User' }, { value: 'admin', label: 'Admin' }]} /></Field>
-        <Field label="Storage quota (GB)" hint="Blank = unlimited">
-          <input className="input" type="number" min={0} value={form.quotaGb}
+        <Field label="Storage quota (GB)" hint={QUOTA_HINT}>
+          <input className="input" type="number" min={0} step="any" value={form.quotaGb}
             onChange={e => set('quotaGb', e.target.value)} placeholder="Unlimited" /></Field>
         <div className="sm:col-span-2">
-          <Field label="AI mode">
+          <Field label="AI mode (maximum)" hint="The member can choose this mode or a stricter one in their own settings.">
             <Select value={form.aiMode} onChange={v => set('aiMode', v as AiMode)} options={AI_MODES} />
           </Field>
         </div>
+        {isEdit && editing?.twoFactorEnabled && editing.id !== me?.id && resetStage !== 'done' && (
+          <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+            <div className="min-w-0"><p className="text-sm text-slate-200">Two-factor authentication is on</p><p className="text-[11px] text-slate-500">Reset it only if they lost their authenticator and recovery codes.</p></div>
+            <button type="button" className="btn-danger !py-1.5" disabled={resetStage === 'busy'} onClick={() => void resetTwoFactor()}>
+              {resetStage === 'busy' ? <Spinner size={15} /> : resetStage === 'confirm' ? 'Click again to confirm' : 'Reset 2FA'}
+            </button>
+          </div>
+        )}
         <div className="sm:col-span-2">
           <p className="text-sm font-medium text-slate-200 mb-2">Library access</p>
           <div className="grid sm:grid-cols-2 gap-2">
-            {ACCESS_FEATURES.map(feature => <div key={feature.key} className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+            {ACCESS_FEATURES.map(feature => <label key={feature.key} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
               <div className="min-w-0"><p className="text-sm text-slate-200">{feature.label}</p><p className="text-[11px] text-slate-500 truncate">{feature.desc}</p></div>
               <Toggle label={`${feature.label} access`} on={form.access[feature.key]} onChange={v => set('access', { ...form.access, [feature.key]: v })} />
-            </div>)}
+            </label>)}
           </div>
         </div>
-      </div>
+      </form>
     </Modal>
-  );
+    {question}
+  </>);
 }
 
 interface InviteForm { displayName: string; email: string; role: Role; quotaGb: string; aiMode: AiMode; expiresInHours: string; access: Record<AccessKey, boolean>; }
@@ -184,7 +268,8 @@ function InviteModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
   const create = async () => {
     setSaving(true);
     try {
-      const quota = form.quotaGb.trim() === '' ? null : Math.round(Number(form.quotaGb) * 1e9);
+      const quota = parseQuotaGb(form.quotaGb);
+      if (quota === undefined) { toast('Invalid storage quota', 'warning', 'Enter a size greater than zero, or leave it blank for unlimited.'); return; }
       const created = await api.admin.createInvite({
         displayName: form.displayName.trim(), email: form.email.trim() || null, role: form.role,
         storageQuotaBytes: quota, aiMode: form.aiMode, features: form.access,
@@ -194,28 +279,29 @@ function InviteModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
       const qr = await QRCode.toDataURL(url, { width: 220, margin: 1, errorCorrectionLevel: 'M' });
       setResult({ url, qr, invite: created.invite });
       onCreated();
-    } catch (error: any) { toast('Could not create invitation', 'error', error?.message); }
+    } catch (error: any) { toast('Could not create invitation', 'error', adminError(error)); }
     finally { setSaving(false); }
   };
 
-  const close = () => { if (!saving) onClose(); };
-  if (result) return <Modal open={open} onClose={close} title="Invitation ready" size="md" dismissible={!saving}>
+  const { close, question } = useSafeClose(!result && JSON.stringify(form) !== JSON.stringify(emptyInviteForm()), saving, onClose);
+  // The link is shown once: only Done closes it, never a stray tap or Back.
+  if (result) return <><Modal open={open} onClose={close} title="Invitation ready" size="md" dismissible={false}>
     <div className="text-center">
-      <div className="mx-auto w-fit rounded-2xl bg-white p-3"><img src={result.qr} alt="QR code for the one-time invitation" className="h-[220px] w-[220px]" /></div>
+      <div className="mx-auto w-fit rounded-2xl bg-paper p-3"><img src={result.qr} alt="QR code for the one-time invitation" className="h-[220px] w-[220px]" /></div>
       <p className="mt-4 text-sm text-slate-300">Have {result.invite.displayName || 'the new member'} scan this code, or securely send the link below.</p>
-      <div className="mt-3 flex items-center gap-2 rounded-xl border border-white/[0.08] bg-black/20 p-2">
+      <div className="mt-3 flex items-center gap-2 rounded-xl border border-edge bg-ink-900 p-2">
         <input className="min-w-0 flex-1 bg-transparent px-2 text-xs text-slate-300 outline-none" value={result.url} readOnly aria-label="Invitation link" />
         <button className="btn-secondary shrink-0 !py-1.5" onClick={async () => {
           const copied = await copyText(result.url);
           toast(copied ? 'Invitation link copied' : 'Copy failed', copied ? 'success' : 'error');
         }}><Icon.Copy size={14} /> Copy</button>
       </div>
-      <div className="mt-4 rounded-xl border border-accent-amber/20 bg-accent-amber/[0.06] p-3 text-left text-xs text-amber-100">The secret link is shown only now. It expires {new Date(result.invite.expiresAt).toLocaleString()} and stops working immediately after one account is created.</div>
+      <div className="mt-4 rounded-xl border border-accent-amber/20 bg-accent-amber/[0.06] p-3 text-left text-xs text-white">The secret link is shown only now. It expires {new Date(result.invite.expiresAt).toLocaleString(currentLocale())} and stops working immediately after one account is created.</div>
       <button className="btn-primary mt-5 w-full" onClick={close}>Done</button>
     </div>
-  </Modal>;
+  </Modal>{question}</>;
 
-  return <Modal open={open} onClose={close} title="Invite a household member" size="lg" dismissible={!saving}
+  return <><Modal open={open} onClose={close} title="Invite a household member" size="lg" dismissible={!saving}
     footer={<><button className="btn-ghost" disabled={saving} onClick={close}>Cancel</button><button className="btn-primary" disabled={saving} onClick={() => void create()}>{saving && <Spinner size={15} />} Create secure invitation</button></>}>
     <p className="mb-5 text-sm muted">They choose their own username and password. Aerie stores only a hash of the one-time invitation secret.</p>
     <div className="grid gap-4 sm:grid-cols-2">
@@ -223,21 +309,21 @@ function InviteModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
       <Field label="Email" hint="Optional label; Aerie does not send email"><input className="input" type="email" value={form.email} onChange={event => set('email', event.target.value)} placeholder="jane@home.local" /></Field>
       <Field label="Role"><Select value={form.role} onChange={value => set('role', value as Role)} options={[{ value: 'user', label: 'User' }, { value: 'admin', label: 'Administrator' }]} /></Field>
       <Field label="Invitation expires"><Select value={form.expiresInHours} onChange={value => set('expiresInHours', value)} options={[{ value: '24', label: 'In 24 hours' }, { value: '48', label: 'In 2 days' }, { value: '168', label: 'In 7 days' }, { value: '720', label: 'In 30 days' }]} /></Field>
-      <Field label="Storage quota (GB)" hint="Blank = unlimited"><input className="input" type="number" min={0} value={form.quotaGb} onChange={event => set('quotaGb', event.target.value)} placeholder="Unlimited" /></Field>
-      <Field label="AI mode"><Select value={form.aiMode} onChange={value => set('aiMode', value as AiMode)} options={AI_MODES} /></Field>
+      <Field label="Storage quota (GB)" hint={QUOTA_HINT}><input className="input" type="number" min={0} step="any" value={form.quotaGb} onChange={event => set('quotaGb', event.target.value)} placeholder="Unlimited" /></Field>
+      <Field label="AI mode (maximum)"><Select value={form.aiMode} onChange={value => set('aiMode', value as AiMode)} options={AI_MODES} /></Field>
       <div className="sm:col-span-2">
         <p className="mb-2 text-sm font-medium text-slate-200">Library access</p>
-        <div className="grid gap-2 sm:grid-cols-2">{ACCESS_FEATURES.map(feature => <div key={feature.key} className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"><div className="min-w-0"><p className="text-sm text-slate-200">{feature.label}</p><p className="truncate text-[11px] text-slate-500">{feature.desc}</p></div><Toggle label={`${feature.label} access`} on={form.access[feature.key]} onChange={value => set('access', { ...form.access, [feature.key]: value })} /></div>)}</div>
+        <div className="grid gap-2 sm:grid-cols-2">{ACCESS_FEATURES.map(feature => <label key={feature.key} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"><div className="min-w-0"><p className="text-sm text-slate-200">{feature.label}</p><p className="truncate text-[11px] text-slate-500">{feature.desc}</p></div><Toggle label={`${feature.label} access`} on={form.access[feature.key]} onChange={value => set('access', { ...form.access, [feature.key]: value })} /></label>)}</div>
       </div>
     </div>
-  </Modal>;
+  </Modal>{question}</>;
 }
 
 function UserAvatar({ u }: { u: User }) {
   const c = u.avatarColor || colorFor(u.username);
   return (
-    <div className="w-9 h-9 rounded-full grid place-items-center text-sm font-semibold text-white shrink-0"
-      style={{ background: `linear-gradient(135deg, ${c}, ${c}bb)` }}>
+    <div className={cx('w-9 h-9 rounded-full grid place-items-center text-sm font-semibold shrink-0', textOn(c))}
+      style={{ background: c }}>
       {initials(u.displayName || u.username)}
     </div>
   );
@@ -251,14 +337,17 @@ function UsersTab({ me }: { me: User }) {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [editing, setEditing] = useState<User | null>(null);
   const [toDeactivate, setToDeactivate] = useState<User | null>(null);
+  const [toRevoke, setToRevoke] = useState<HouseholdInvite | null>(null);
   const [restoring, setRestoring] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
 
+  // A failed refresh keeps the list that is already on screen.
   async function load() {
-    try {
-      const [members, pending] = await Promise.all([api.admin.users(), api.admin.invites()]);
-      setUsers(members); setInvites(pending.items || []);
-    }
-    catch { setUsers([]); toast('Could not load users', 'error'); }
+    setFailed(false);
+    await Promise.all([
+      api.admin.users().then(setUsers).catch(() => { setFailed(true); toast('Could not load users', 'error'); }),
+      api.admin.invites().then(pending => setInvites(pending.items || [])).catch(() => toast('Could not load invitations', 'error')),
+    ]);
   }
   useEffect(() => { load(); }, []);
 
@@ -276,7 +365,7 @@ function UsersTab({ me }: { me: User }) {
       toast('Account deactivated', 'success', `${toDeactivate.displayName} no longer has access. Their data is preserved.`);
       setToDeactivate(null);
       load();
-    } catch (e: any) { toast('Deactivation failed', 'error', e?.message); }
+    } catch (e: any) { toast('Deactivation failed', 'error', adminError(e)); load(); }
   }
 
   async function restore(user: User) {
@@ -285,7 +374,7 @@ function UsersTab({ me }: { me: User }) {
       await api.admin.restoreUser(user.id);
       toast('Account restored', 'success', `${user.displayName} can sign in again.`);
       load();
-    } catch (e: any) { toast('Restore failed', 'error', e?.message); }
+    } catch (e: any) { toast('Restore failed', 'error', adminError(e)); load(); }
     finally { setRestoring(null); }
   }
 
@@ -294,17 +383,17 @@ function UsersTab({ me }: { me: User }) {
       await api.admin.revokeInvite(invite.id);
       setInvites(old => old.map(item => item.id === invite.id ? { ...item, status: 'revoked', revokedAt: new Date().toISOString() } : item));
       toast('Invitation revoked', 'success');
-    } catch (error: any) { toast('Could not revoke invitation', 'error', error?.message); }
+    } catch (error: any) { toast('Could not revoke invitation', 'error', adminError(error)); load(); }
   }
 
-  if (!users) return <PageLoader />;
+  if (!users) return failed ? <LoadFailed what="members" onRetry={() => void load()} /> : <PageLoader />;
 
   return (
     <div className="animate-fade-in">
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <div className="relative min-w-[14rem] flex-1 sm:max-w-sm">
           <Icon.Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input className="input pl-9" placeholder="Search users…" value={q} onChange={e => setQ(e.target.value)} />
+          <input className="input pl-9" placeholder="Search users…" aria-label="Search users" value={q} onChange={e => setQ(e.target.value)} />
         </div>
         <div className="muted text-sm ml-auto hidden sm:block">
           {users.filter(user => !user.disabledAt).length} active
@@ -319,9 +408,9 @@ function UsersTab({ me }: { me: User }) {
       {invites.some(invite => invite.status === 'active') && <section className="card mb-5 p-4">
         <div className="mb-3"><h2 className="text-sm font-semibold text-white">Pending invitations</h2><p className="text-xs muted">One-time links waiting for a household member.</p></div>
         <div className="space-y-2">{invites.filter(invite => invite.status === 'active').map(invite => <div key={invite.id} className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
-          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-brand-500/12 text-brand-300"><Icon.Link size={16} /></div>
-          <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium text-white">{invite.displayName || invite.email || 'Household member'}</p><p className="text-xs muted">{invite.role} · expires {new Date(invite.expiresAt).toLocaleString()}</p></div>
-          <button className="btn-ghost !py-1.5 text-accent-red" onClick={() => void revokeInvite(invite)}>Revoke</button>
+          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-brand-500/15 text-brand-400"><Icon.Link size={16} /></div>
+          <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium text-white">{invite.displayName || invite.email || 'Household member'}</p><p className="text-xs muted">{invite.role}{invite.createdByUsername ? ` · invited by @${invite.createdByUsername}` : ''} · expires {new Date(invite.expiresAt).toLocaleString(currentLocale())}</p></div>
+          <button className="btn-ghost !py-1.5 text-accent-red" onClick={() => setToRevoke(invite)}>Revoke</button>
         </div>)}</div>
       </section>}
 
@@ -338,23 +427,23 @@ function UsersTab({ me }: { me: User }) {
                 <div className="min-w-0 flex-1">
                   <div className="font-medium text-white flex items-center gap-2">
                     <span className="truncate">{u.displayName}</span>
-                    {u.id === me.id && <span className="text-[10px] uppercase tracking-wide text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded shrink-0">You</span>}
-                    {u.disabledAt && <span className="text-[10px] uppercase tracking-wide text-slate-300 bg-slate-500/15 px-1.5 py-0.5 rounded shrink-0">Deactivated</span>}
+                    {u.id === me.id && <span className="text-[11px] text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded shrink-0">You</span>}
+                    {u.disabledAt && <span className="text-[11px] text-slate-300 bg-slate-500/15 px-1.5 py-0.5 rounded shrink-0">Deactivated</span>}
                   </div>
                   <div className="text-xs text-slate-500 font-mono truncate">@{u.username}{u.email ? ` · ${u.email}` : ''}</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button className="icon-btn" title="Edit" onClick={() => { setEditing(u); setModalOpen(true); }}>
+                  <button className="icon-btn" title="Edit" aria-label={`Edit ${u.displayName}`} onClick={() => { setEditing(u); setModalOpen(true); }}>
                     <Icon.Edit size={16} />
                   </button>
                   {u.disabledAt ? (
                     <button className="icon-btn text-slate-400 hover:text-accent-green disabled:opacity-30"
-                      title="Restore account" disabled={restoring === u.id} onClick={() => restore(u)}>
+                      title="Restore account" aria-label={`Restore ${u.displayName}`} disabled={restoring === u.id} onClick={() => restore(u)}>
                       <Icon.Refresh size={16} />
                     </button>
                   ) : (
                     <button className="icon-btn text-slate-400 hover:text-accent-red disabled:opacity-30"
-                      title={u.id === me.id ? "You can't deactivate yourself" : 'Deactivate account'} disabled={u.id === me.id}
+                      title={u.id === me.id ? "You can't deactivate yourself" : 'Deactivate account'} aria-label={`Deactivate ${u.displayName}`} disabled={u.id === me.id}
                       onClick={() => setToDeactivate(u)}>
                       <Icon.Pause size={16} />
                     </button>
@@ -374,7 +463,7 @@ function UsersTab({ me }: { me: User }) {
           <div className="overflow-x-auto">
             <table className="w-full text-sm min-w-[720px]">
               <thead>
-                <tr className="text-left text-xs uppercase tracking-wide text-slate-500 border-b border-white/[0.06]">
+                <tr className="text-left text-xs text-slate-500 border-b border-white/[0.06]">
                   <th className="font-medium px-5 py-3">User</th>
                   <th className="font-medium px-4 py-3">Username</th>
                   <th className="font-medium px-4 py-3">Email</th>
@@ -393,30 +482,30 @@ function UsersTab({ me }: { me: User }) {
                         <div className="min-w-0">
                           <div className="font-medium text-white flex items-center gap-2">
                             {u.displayName}
-                            {u.id === me.id && <span className="text-[10px] uppercase tracking-wide text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded">You</span>}
-                            {u.disabledAt && <span className="text-[10px] uppercase tracking-wide text-slate-300 bg-slate-500/15 px-1.5 py-0.5 rounded">Deactivated</span>}
+                            {u.id === me.id && <span className="text-[11px] text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded">You</span>}
+                            {u.disabledAt && <span className="text-[11px] text-slate-300 bg-slate-500/15 px-1.5 py-0.5 rounded">Deactivated</span>}
                           </div>
                         </div>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-slate-400 font-mono text-xs">@{u.username}</td>
-                    <td className="px-4 py-3 text-slate-400">{u.email || <span className="text-slate-600">—</span>}</td>
+                    <td className="px-4 py-3 text-slate-400">{u.email || <span className="text-slate-500">—</span>}</td>
                     <td className="px-4 py-3"><Badge color={ROLE_COLOR[u.role]}>{u.role}</Badge></td>
                     <td className="px-4 py-3 text-slate-300">{u.storageQuotaBytes == null ? <span className="text-slate-500">Unlimited</span> : formatQuota(u.storageQuotaBytes)}</td>
                     <td className="px-4 py-3 text-slate-400">{AI_LABEL(u.aiMode)}</td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1">
-                        <button className="icon-btn" title="Edit" onClick={() => { setEditing(u); setModalOpen(true); }}>
+                        <button className="icon-btn" title="Edit" aria-label={`Edit ${u.displayName}`} onClick={() => { setEditing(u); setModalOpen(true); }}>
                           <Icon.Edit size={16} />
                         </button>
                         {u.disabledAt ? (
                           <button className="icon-btn text-slate-400 hover:text-accent-green disabled:opacity-30"
-                            title="Restore account" disabled={restoring === u.id} onClick={() => restore(u)}>
+                            title="Restore account" aria-label={`Restore ${u.displayName}`} disabled={restoring === u.id} onClick={() => restore(u)}>
                             <Icon.Refresh size={16} />
                           </button>
                         ) : (
                           <button className="icon-btn text-slate-400 hover:text-accent-red disabled:opacity-30 disabled:hover:text-slate-400"
-                            title={u.id === me.id ? "You can't deactivate yourself" : 'Deactivate account'} disabled={u.id === me.id}
+                            title={u.id === me.id ? "You can't deactivate yourself" : 'Deactivate account'} aria-label={`Deactivate ${u.displayName}`} disabled={u.id === me.id}
                             onClick={() => setToDeactivate(u)}>
                             <Icon.Pause size={16} />
                           </button>
@@ -437,6 +526,9 @@ function UsersTab({ me }: { me: User }) {
       <ConfirmModal open={!!toDeactivate} onClose={() => setToDeactivate(null)} onConfirm={doDeactivate} danger
         title="Deactivate account?" confirmLabel="Deactivate account"
         message={`${toDeactivate?.displayName} will be signed out immediately. Public shares and background work will pause, while files, snapshots, settings, and history remain intact for restoration.`} />
+      <ConfirmModal open={!!toRevoke} onClose={() => setToRevoke(null)} onConfirm={() => { if (toRevoke) void revokeInvite(toRevoke); }} danger
+        title="Revoke invitation?" confirmLabel="Revoke invitation"
+        message={`The one-time link for ${toRevoke?.displayName || toRevoke?.email || 'this household member'} stops working immediately. You can send a new invitation at any time.`} />
     </div>
   );
 }
@@ -475,8 +567,8 @@ const TOGGLES: { key: keyof SettingsShape; icon: keyof typeof Icon; title: strin
 function Toggle({ label, on, onChange }: { label: string; on: boolean; onChange: (v: boolean) => void }) {
   return (
     <button type="button" onClick={() => onChange(!on)} role="switch" aria-checked={on} aria-label={label}
-      className={cx('relative w-11 h-6 rounded-full transition-colors shrink-0', on ? 'bg-brand-500' : 'bg-ink-700')}>
-      <span className={cx('absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform', on && 'translate-x-5')} />
+      className={cx('relative w-11 h-6 rounded-full transition-colors shrink-0', on ? 'bg-brand-500' : 'bg-ink-600 ring-1 ring-inset ring-edge')}>
+      <span className={cx('absolute top-0.5 left-0.5 w-5 h-5 rounded-full transition-transform', on ? 'translate-x-5 bg-ink-950' : 'bg-white')} />
     </button>
   );
 }
@@ -487,16 +579,21 @@ function SettingsTab() {
   // records the precise setting(s) touched, not all six every time).
   const [baseline, setBaseline] = useState<SettingsShape | null>(null);
   const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [confirmErase, setConfirmErase] = useState(false);
 
-  useEffect(() => {
+  // Never show made-up values after a failed load: saving would compare against them.
+  const load = () => {
+    setFailed(false);
     api.admin.settings()
       .then((s: any) => { const merged = settingsFromApi(s); setSettings(merged); setBaseline(merged); })
-      .catch(() => { const d = { ...SETTINGS_DEFAULTS }; setSettings(d); setBaseline(d); });
-  }, []);
+      .catch(() => setFailed(true));
+  };
+  useEffect(load, []);
 
   const set = <K extends keyof SettingsShape>(k: K, v: SettingsShape[K]) => setSettings(s => s ? { ...s, [k]: v } : s);
 
-  async function save() {
+  async function save(eraseConfirmed = false) {
     if (!settings || !baseline) return;
     if (!Number.isFinite(settings.maxUploadMb) || settings.maxUploadMb < 1) {
       toast('Invalid upload size', 'warning', 'Max upload size must be at least 1 MB.');
@@ -510,16 +607,17 @@ function SettingsTab() {
       toast('Nothing to save', 'info', 'No settings have changed.');
       return;
     }
+    if (changed.locationIndexing === false && !eraseConfirmed) { setConfirmErase(true); return; }
     setSaving(true);
     try {
       await api.admin.saveSettings(changed);
       setBaseline(settings);
-      toast('Settings saved', 'success', 'Your privacy preferences are now in effect.');
-    } catch (e: any) { toast('Save failed', 'error', e?.message); }
+      toast('Settings saved', 'success', 'The changes are now in effect.');
+    } catch (e: any) { toast('Save failed', 'error', adminError(e)); }
     finally { setSaving(false); }
   }
 
-  if (!settings) return <PageLoader />;
+  if (!settings) return failed ? <LoadFailed what="settings" onRetry={load} /> : <PageLoader />;
 
   return (
     <div className="animate-fade-in max-w-3xl space-y-6">
@@ -547,9 +645,9 @@ function SettingsTab() {
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
               <span className="font-medium text-white">Face recognition</span>
-              <Badge color="slate">Unavailable</Badge>
+              <Badge color="slate">Per account</Badge>
             </div>
-            <p className="muted text-sm mt-0.5 leading-relaxed">This release does not include face detection or clustering, so there is no setting that would imply it is active.</p>
+            <p className="muted text-sm mt-0.5 leading-relaxed">Everybody decides this for their own photos, in Photos under People. It is off until they turn it on, and it all stays on this server.</p>
           </div>
         </div>
       </div>
@@ -567,11 +665,14 @@ function SettingsTab() {
       </div>
 
       <div className="flex items-center gap-3">
-        <button className="btn-primary" onClick={save} disabled={saving}>
+        <button className="btn-primary" onClick={() => void save()} disabled={saving}>
           {saving && <Spinner size={16} />} Save settings
         </button>
         <span className="muted text-xs flex items-center gap-1.5"><Icon.Shield size={13} /> Privacy-first defaults minimize external data sharing.</span>
       </div>
+      <ConfirmModal open={confirmErase} onClose={() => setConfirmErase(false)} onConfirm={() => void save(true)} danger
+        title="Erase photo places?" confirmLabel="Save and erase"
+        message="Turning off location indexing removes the places of everybody's photos from Aerie right away. The photos themselves do not change." />
     </div>
   );
 }
@@ -581,29 +682,19 @@ function SettingsTab() {
 // =============================================================================
 function actionMeta(action: string): { icon: keyof typeof Icon; color: string } {
   const a = action.toLowerCase();
-  if (a.includes('login') || a.includes('auth')) return { icon: 'Shield', color: '#6366f1' };
-  if (a.includes('logout')) return { icon: 'Logout', color: '#64748b' };
-  if (a.includes('delete') || a.includes('remove') || a.includes('purge') || a.includes('deactiv')) return { icon: 'Trash', color: '#ef4444' };
-  if (a.includes('restore')) return { icon: 'Refresh', color: '#10b981' };
-  if (a.includes('create') || a.includes('add') || a.includes('mkdir')) return { icon: 'Plus', color: '#10b981' };
-  if (a.includes('upload')) return { icon: 'Upload', color: '#06b6d4' };
-  if (a.includes('download')) return { icon: 'Download', color: '#06b6d4' };
-  if (a.includes('update') || a.includes('edit') || a.includes('rename') || a.includes('save') || a.includes('settings')) return { icon: 'Edit', color: '#f59e0b' };
-  if (a.includes('share')) return { icon: 'Share', color: '#a855f7' };
-  if (a.includes('move') || a.includes('copy')) return { icon: 'Files', color: '#94a3b8' };
-  return { icon: 'Info', color: '#94a3b8' };
+  if (a.includes('login') || a.includes('auth')) return { icon: 'Shield', color: TONE.steel };
+  if (a.includes('logout')) return { icon: 'Logout', color: TONE.quiet };
+  if (a.includes('delete') || a.includes('remove') || a.includes('purge') || a.includes('deactiv')) return { icon: 'Trash', color: TONE.error };
+  if (a.includes('restore')) return { icon: 'Refresh', color: TONE.done };
+  if (a.includes('create') || a.includes('add') || a.includes('mkdir')) return { icon: 'Plus', color: TONE.done };
+  if (a.includes('upload')) return { icon: 'Upload', color: TONE.sea };
+  if (a.includes('download')) return { icon: 'Download', color: TONE.sea };
+  if (a.includes('update') || a.includes('edit') || a.includes('rename') || a.includes('save') || a.includes('settings')) return { icon: 'Edit', color: TONE.ochre };
+  if (a.includes('share')) return { icon: 'Share', color: TONE.clay };
+  if (a.includes('move') || a.includes('copy')) return { icon: 'Files', color: TONE.quiet };
+  return { icon: 'Info', color: TONE.quiet };
 }
 const humanize = (s: string) => s.replace(/[._]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-
-// The server emits UTC timestamps like "2026-07-04 09:03:18" with no zone
-// marker, which the browser would otherwise parse as LOCAL time (off by the
-// UTC offset). Normalize to an explicit ISO-8601 UTC string so Date parses it
-// correctly and formatRelative / toLocaleString render in the viewer's zone.
-function parseUtcTs(ts: string | null | undefined): string {
-  if (!ts) return '';
-  if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(ts)) return ts; // already carries a zone
-  return ts.trim().replace(' ', 'T') + 'Z';
-}
 
 // Friendly labels for settings keys logged in admin_setting_changed targets.
 const SETTING_LABELS: Record<string, string> = {
@@ -621,9 +712,9 @@ const settingLabel = (k: string) => SETTING_LABELS[k] || humanize(k.replace(/([a
 // array in admin_setting_changed into a readable list.
 function formatTarget(e: AuditEvent, userMap: Record<number, string>): React.ReactNode {
   const t = e.target;
-  if (!t) return <span className="text-slate-600">—</span>;
+  if (!t) return <span className="text-slate-500">—</span>;
   if (e.action === 'admin_user_updated' || e.action === 'admin_user_deleted'
-    || e.action === 'admin_user_deactivated' || e.action === 'admin_user_restored') {
+    || e.action === 'admin_user_deactivated' || e.action === 'admin_user_restored' || e.action === 'admin_2fa_reset') {
     const id = Number(t);
     if (Number.isInteger(id) && String(id) === t.trim()) {
       return userMap[id] || `User #${id}`;
@@ -642,6 +733,7 @@ function formatTarget(e: AuditEvent, userMap: Record<number, string>): React.Rea
 }
 
 const AUDIT_PAGE = 200;
+const AUDIT_MAX = 500; // the server never returns more than this
 
 function AuditTab() {
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
@@ -652,8 +744,14 @@ function AuditTab() {
   // Whether the last fetch returned a full page — i.e. more rows may exist.
   const [hasMore, setHasMore] = useState(false);
 
+  const [failed, setFailed] = useState(false);
+
+  const load = () => {
+    setFailed(false);
+    api.activity(AUDIT_PAGE).then(e => { setEvents(e); setHasMore(e.length >= AUDIT_PAGE); }).catch(() => setFailed(true));
+  };
   useEffect(() => {
-    api.activity(AUDIT_PAGE).then(e => { setEvents(e); setHasMore(e.length >= AUDIT_PAGE); }).catch(() => { setEvents([]); });
+    load();
     // Used to resolve numeric user-IDs in targets back to usernames.
     api.admin.users()
       .then(us => setUserMap(Object.fromEntries(us.map(u => [u.id, u.username]))))
@@ -661,13 +759,13 @@ function AuditTab() {
   }, []);
 
   async function loadMore() {
-    const next = limit + AUDIT_PAGE;
+    const next = Math.min(limit + AUDIT_PAGE, AUDIT_MAX);
     setLoadingMore(true);
     try {
       const e = await api.activity(next);
       setEvents(e);
       setLimit(next);
-      setHasMore(e.length >= next);
+      setHasMore(e.length >= next && next < AUDIT_MAX);
     } catch { toast('Could not load more', 'error'); }
     finally { setLoadingMore(false); }
   }
@@ -680,14 +778,19 @@ function AuditTab() {
     return sorted.filter(e => [e.username, e.action, e.target, e.ip].filter(Boolean).some(x => String(x).toLowerCase().includes(s)));
   }, [events, q]);
 
-  if (!events) return <PageLoader />;
+  if (!events) return failed ? <LoadFailed what="audit log" onRetry={load} /> : <PageLoader />;
+  const more = hasMore && (
+    <button className="btn-ghost" onClick={loadMore} disabled={loadingMore}>
+      {loadingMore && <Spinner size={16} />} {q ? 'Search older events' : 'Load more'}
+    </button>
+  );
 
   return (
     <div className="animate-fade-in">
       <div className="flex items-center gap-3 mb-4">
         <div className="relative flex-1 max-w-sm">
           <Icon.Filter size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input className="input pl-9" placeholder="Filter by user, action, target, IP…" value={q} onChange={e => setQ(e.target.value)} />
+          <input className="input pl-9" placeholder="Filter by user, action, target, IP…" aria-label="Filter the audit log" value={q} onChange={e => setQ(e.target.value)} />
         </div>
         <div className="muted text-sm ml-auto hidden sm:block">{filtered.length} event{filtered.length !== 1 && 's'}</div>
       </div>
@@ -695,7 +798,7 @@ function AuditTab() {
       {events.length === 0 ? (
         <EmptyState icon={<Icon.Clock size={28} />} title="No activity yet" subtitle="Audit events will appear here as members use Aerie." />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={<Icon.Search size={28} />} title="No matching events" subtitle="Try a different filter term." />
+        <EmptyState icon={<Icon.Search size={28} />} title="No matching events" subtitle={hasMore ? `Searched the last ${events.length} events.` : 'Try a different filter term.'} action={more || undefined} />
       ) : (
         <>
         {/* Mobile: stacked cards */}
@@ -712,7 +815,7 @@ function AuditTab() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium text-slate-200 truncate">{humanize(e.action)}</span>
-                      <span className="text-xs text-slate-500 shrink-0 whitespace-nowrap" title={new Date(parseUtcTs(e.ts)).toLocaleString()}>{formatRelative(parseUtcTs(e.ts))}</span>
+                      <span className="text-xs text-slate-500 shrink-0 whitespace-nowrap" title={new Date(parseUtcTs(e.ts)).toLocaleString(currentLocale())}>{formatRelative(parseUtcTs(e.ts))}</span>
                     </div>
                     {e.target && <p className="text-xs text-slate-400 font-mono truncate mt-0.5" title={e.target}>{formatTarget(e, userMap)}</p>}
                     <p className="text-[11px] text-slate-500 font-mono mt-1">{e.username || '—'}{e.ip ? ` · ${e.ip}` : ''}</p>
@@ -727,7 +830,7 @@ function AuditTab() {
           <div className="overflow-x-auto">
             <table className="w-full text-sm min-w-[760px]">
               <thead>
-                <tr className="text-left text-xs uppercase tracking-wide text-slate-500 border-b border-white/[0.06]">
+                <tr className="text-left text-xs text-slate-500 border-b border-white/[0.06]">
                   <th className="font-medium px-5 py-3">Action</th>
                   <th className="font-medium px-4 py-3">User</th>
                   <th className="font-medium px-4 py-3">Target</th>
@@ -752,7 +855,7 @@ function AuditTab() {
                       <td className="px-4 py-3 text-slate-300 font-mono text-xs">{e.username || '—'}</td>
                       <td className="px-4 py-3 text-slate-400 font-mono text-xs max-w-[280px] truncate" title={e.target}>{formatTarget(e, userMap)}</td>
                       <td className="px-4 py-3 text-slate-500 font-mono text-xs">{e.ip || '—'}</td>
-                      <td className="px-4 py-3 text-slate-400 text-right whitespace-nowrap" title={new Date(parseUtcTs(e.ts)).toLocaleString()}>{formatRelative(parseUtcTs(e.ts))}</td>
+                      <td className="px-4 py-3 text-slate-400 text-right whitespace-nowrap" title={new Date(parseUtcTs(e.ts)).toLocaleString(currentLocale())}>{formatRelative(parseUtcTs(e.ts))}</td>
                     </tr>
                   );
                 })}
@@ -760,15 +863,9 @@ function AuditTab() {
             </table>
           </div>
         </div>
-        {hasMore && !q && (
-          <div className="flex justify-center mt-4">
-            <button className="btn-ghost" onClick={loadMore} disabled={loadingMore}>
-              {loadingMore && <Spinner size={16} />} Load more
-            </button>
-          </div>
-        )}
+        {more && <div className="flex justify-center mt-4">{more}</div>}
         {!hasMore && events.length >= AUDIT_PAGE && (
-          <p className="text-center muted text-xs mt-4">End of the audit trail.</p>
+          <p className="text-center muted text-xs mt-4">{events.length >= AUDIT_MAX ? `Only the last ${AUDIT_MAX} events are shown here.` : 'End of the audit trail.'}</p>
         )}
         </>
       )}
@@ -792,7 +889,7 @@ export default function Admin() {
   if (!user || user.role !== 'admin') {
     return (
       <div className="animate-fade-in">
-        <PageHeader title="Admin" subtitle="Control panel" icon={<Icon.Admin size={22} />} />
+        <PageHeader title="Admin" subtitle="Control panel" icon={<NavIcon.Admin size={26} />} />
         <div className="mt-10">
           <EmptyState icon={<Icon.Shield size={30} />} title="Admins only"
             subtitle="You don't have permission to view the control panel. Ask an administrator if you need access." />
@@ -804,17 +901,17 @@ export default function Admin() {
   return (
     <div className="animate-fade-in">
       <PageHeader title="Control panel" subtitle="Manage members, privacy, and the audit trail for your private cloud."
-        icon={<Icon.Admin size={22} />} />
+        icon={<NavIcon.Admin size={26} />} />
 
-      <div className="flex items-center gap-1 p-1 rounded-xl bg-ink-900/60 border border-white/[0.05] w-fit max-w-full overflow-x-auto mb-6">
+      <div className="flex items-center gap-1 p-1 rounded-xl bg-ink-900 border border-white/[0.05] w-fit max-w-full overflow-x-auto mb-6">
         {TABS.map(t => {
           const Ic = Icon[t.icon];
           const active = tab === t.id;
           return (
-            <button key={t.id} onClick={() => setTab(t.id)}
+            <button key={t.id} onClick={() => setTab(t.id)} aria-pressed={active}
               className={cx('flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all shrink-0',
-                active ? 'bg-brand-500/15 text-white shadow-glow' : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]')}>
-              <Ic size={16} className={active ? 'text-brand-400' : ''} /> {t.label}
+                active ? 'bg-white font-semibold text-ink-950' : 'text-slate-400 hover:text-white hover:bg-ink-700')}>
+              <Ic size={16} /> {t.label}
             </button>
           );
         })}

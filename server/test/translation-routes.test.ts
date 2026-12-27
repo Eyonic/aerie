@@ -20,7 +20,8 @@ mock.module(new URL('../src/config.js', import.meta.url).href, {
   namedExports: { config: testConfig },
 });
 mock.module(new URL('../src/lib/auth.js', import.meta.url).href, {
-  namedExports: { rowToUser: (row: any) => row },
+  // settings.ts also pulls in the second-factor check and (via device-trust) findUserById.
+  namedExports: { rowToUser: (row: any) => row, verifySecondFactor: () => null, findUserById: () => undefined },
 });
 mock.module(new URL('../src/lib/db.js', import.meta.url).href, {
   namedExports: {
@@ -68,6 +69,7 @@ mock.module(new URL('../src/services/aitools.js', import.meta.url).href, {
 mock.module(new URL('../src/services/subtitles.js', import.meta.url).href, {
   namedExports: {
     authorizeSubtitleItem: async () => 'movies',
+    isSubtitleSource: (_itemId: unknown, source: any) => source?.type === 'custom' || source?.type === 'jf',
     translateSubtitles: (...args: any[]) => { subtitleCalls.push(args); return 'job-translation'; },
   },
 });

@@ -40,6 +40,21 @@ describe('normalizeInternalRoute', () => {
     expect(normalizeInternalRoute(value, ORIGIN)).toBeNull();
   });
 
+  it('keeps a single encoded path inside the query (deep links into Files)', () => {
+    expect(normalizeInternalRoute('/files?path=%2FPhotos%2F2024', ORIGIN)).toBe('/files?path=%2FPhotos%2F2024');
+    expect(normalizeInternalRoute('/image-editor?src=%2Fapi%2Ffiles%2Fraw%3Fpath%3D%252Fa.png', ORIGIN)).not.toBeNull();
+  });
+
+  it.each([
+    '/next?to=https:%2F%2Fevil.example',
+    '/next?to=%252f%252fevil.example',
+    '/next?to=%5cevil.example',
+    '/next?to=a%0d%0ab',
+    '/next#%2f%2fevil.example',
+  ])('still rejects a second URL smuggled through the query or hash: %s', value => {
+    expect(normalizeInternalRoute(value, ORIGIN)).toBeNull();
+  });
+
   it.each([
     '/jobs\n/admin',
     '/jobs\u0085admin',

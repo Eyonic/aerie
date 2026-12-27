@@ -157,6 +157,13 @@ const KIND_BY_EXT: Record<string, FileKind> = {
   '.html': 'code', '.css': 'code', '.sh': 'code', '.go': 'code', '.rs': 'code', '.java': 'code', '.c': 'code', '.cpp': 'code',
 };
 
+/** Directories are never typed from their name ("sub" is a folder, not a DVB
+ * subtitle), and an extension-less file name is not an extension either. */
+export function mimeOf(name: string, isFolder: boolean): string {
+  if (isFolder) return 'inode/directory';
+  return (path.extname(name) ? mime.lookup(name) : false) || 'application/octet-stream';
+}
+
 export function kindOf(name: string, isFolder: boolean): FileKind {
   if (isFolder) return 'folder';
   return KIND_BY_EXT[path.extname(name).toLowerCase()] || 'other';
@@ -183,7 +190,7 @@ export function entryFor(username: string, userId: number, real: string, starred
     path: vpath,
     parent: path.posix.dirname(vpath),
     kind,
-    mime: (mime.lookup(name) || (isFolder ? 'inode/directory' : 'application/octet-stream')) as string,
+    mime: mimeOf(name, isFolder),
     size: isFolder ? 0 : st.size,
     modifiedAt: st.mtime.toISOString(),
     createdAt: st.birthtime.toISOString(),
@@ -197,6 +204,10 @@ export function entryFor(username: string, userId: number, real: string, starred
   return entry;
 }
 
+// One shared collator: localeCompare with options builds a new one per call and
+// held up the whole server for a third of a second on a folder with 10,000 photos.
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 async function visibleChildCount(directory: string): Promise<number> {
   let count = 0;
   const handle = await fsp.opendir(directory);
@@ -205,7 +216,7 @@ async function visibleChildCount(directory: string): Promise<number> {
 }
 
 export async function entryForAsync(username: string, userId: number, real: string,
-  starredOverride?: boolean): Promise<FileEntry> {
+  starredOverride?: boolean, countChildren = true): Promise<FileEntry> {
   const st = await fsp.lstat(real);
   if (st.isSymbolicLink()) throw Object.assign(new Error('unsafe_symlink'), { status: 400 });
   const isFolder = st.isDirectory();
@@ -219,25 +230,40 @@ export async function entryForAsync(username: string, userId: number, real: stri
     path: vpath,
     parent: path.posix.dirname(vpath),
     kind,
-    mime: (mime.lookup(name) || (isFolder ? 'inode/directory' : 'application/octet-stream')) as string,
+    mime: mimeOf(name, isFolder),
     size: isFolder ? 0 : st.size,
     modifiedAt: st.mtime.toISOString(),
     createdAt: st.birthtime.toISOString(),
     isFolder,
     starred: starredOverride ?? star(userId, vpath),
-    ...(isFolder ? { itemCount: await visibleChildCount(real) } : {}),
+    ...(isFolder && countChildren ? { itemCount: await visibleChildCount(real) } : {}),
   };
   if (kind === 'image' || kind === 'video') entry.thumbUrl = `/api/files/thumb?path=${encodeURIComponent(vpath)}`;
   return entry;
 }
 
 export async function listAsync(username: string, userId: number, vpath: string,
-  opts: { sort?: string; dir?: 'asc' | 'desc' } = {}): Promise<FileListing> {
+  opts: { sort?: string; dir?: 'asc' | 'desc'; limit?: number; offset?: number; query?: string } = {}): Promise<FileListing> {
   const real = await resolveAsync(username, vpath);
   const rootStat = await fsp.lstat(real);
   if (rootStat.isSymbolicLink()) throw Object.assign(new Error('unsafe_symlink'), { status: 400 });
   if (!rootStat.isDirectory()) throw Object.assign(new Error('not_a_folder'), { status: 400 });
-  const dirents = (await fsp.readdir(real, { withFileTypes: true })).filter(entry => !entry.name.startsWith('.'));
+  // iPhones and Macs store "é" as two characters; compare one spelling.
+  const fold = (value: string) => value.normalize('NFC').toLocaleLowerCase();
+  const query = opts.query ? fold(opts.query) : '';
+  let dirents = (await fsp.readdir(real, { withFileTypes: true })).filter(entry => !entry.name.startsWith('.') && !entry.isSymbolicLink()
+    && (!query || fold(entry.name).includes(query)));
+  const total = dirents.length;
+  const limit = opts.limit == null ? undefined : Math.min(200, Math.max(1, Math.floor(opts.limit)));
+  const offset = Math.min(Math.max(0, Math.floor(opts.offset || 0)), limit && total ? Math.floor((total - 1) / limit) * limit : total);
+  // Name-sorted pages need metadata only for the visible entries. Other sorts
+  // still use fresh filesystem metadata before taking their bounded page.
+  const namePage = limit !== undefined && (!opts.sort || opts.sort === 'name');
+  if (namePage) {
+    dirents.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) ||
+      byName.compare(a.name, b.name) * (opts.dir === 'desc' ? -1 : 1) || a.name.localeCompare(b.name));
+    dirents = dirents.slice(offset, offset + limit!);
+  }
   const starred = new Set((db.prepare('SELECT path FROM stars WHERE user_id=?').all(userId) as any[])
     .map(row => String(row.path)));
   const entries: FileEntry[] = [];
@@ -248,7 +274,7 @@ export async function listAsync(username: string, userId: number, vpath: string,
       try {
         const full = path.join(real, entry.name);
         const itemPath = toVirtual(username, full);
-        return await entryForAsync(username, userId, full, starred.has(itemPath));
+        return await entryForAsync(username, userId, full, starred.has(itemPath), namePage || limit === undefined);
       } catch { return null; }
     }));
     entries.push(...batch.filter((entry): entry is FileEntry => !!entry));
@@ -262,9 +288,15 @@ export async function listAsync(username: string, userId: number, vpath: string,
     if (sort === 'size') comparison = a.size - b.size;
     else if (sort === 'modified') comparison = a.modifiedAt.localeCompare(b.modifiedAt);
     else if (sort === 'kind') comparison = a.kind.localeCompare(b.kind);
-    else comparison = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    return comparison * direction;
+    else comparison = byName.compare(a.name, b.name);
+    return comparison * direction || a.path.localeCompare(b.path);
   });
+  const visible = !namePage && limit !== undefined ? entries.slice(offset, offset + limit) : entries;
+  await Promise.all(visible.map(async entry => {
+    if (entry.isFolder && entry.itemCount === undefined) {
+      entry.itemCount = await visibleChildCount(path.join(real, entry.name)).catch(() => 0);
+    }
+  }));
   const clean = toVirtual(username, real);
   const parts = clean.split('/').filter(Boolean);
   const breadcrumbs = [{ name: 'Home', path: '/' }];
@@ -273,7 +305,7 @@ export async function listAsync(username: string, userId: number, vpath: string,
     accumulated += '/' + part;
     breadcrumbs.push({ name: part, path: accumulated });
   }
-  return { path: clean, parent: clean === '/' ? null : path.posix.dirname(clean), breadcrumbs, entries };
+  return { path: clean, parent: clean === '/' ? null : path.posix.dirname(clean), breadcrumbs, entries: visible, total, offset, limit };
 }
 
 export function list(username: string, userId: number, vpath: string, opts: { sort?: string; dir?: 'asc' | 'desc' } = {}): FileListing {
@@ -324,7 +356,13 @@ export async function safeMove(src: string, dest: string): Promise<void> {
     await fsp.rename(src, dest);
   } catch (e: any) {
     if (e && e.code === 'EXDEV') {
-      await fsp.cp(src, dest, { recursive: true });
+      const destinationExisted = await fsp.lstat(dest).then(() => true, () => false);
+      try { await fsp.cp(src, dest, { recursive: true, preserveTimestamps: true }); }
+      catch (error) {
+        // The source is still whole; do not leave a half copy behind.
+        if (!destinationExisted) await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
       await fsp.rm(src, { recursive: true, force: true });
     } else {
       throw e;
@@ -339,7 +377,16 @@ export async function trash(username: string, userId: number, vpath: string): Pr
   try { ({ real, stat } = await statRealAsync(username, vpath)); }
   catch (e: any) { if (e?.code === 'ENOENT') return; throw e; }
   const id = 't_' + crypto.randomUUID();
-  const trashedPath = path.join(trashRoot, id + '__' + path.basename(vpath));
+  // The on-disk name is only a hint (the trash row keeps the real name); clip it
+  // so the id prefix never pushes a legal 255-byte name past the filesystem limit.
+  let hint = path.basename(vpath);
+  const budget = 255 - Buffer.byteLength(id + '__');
+  if (Buffer.byteLength(hint) > budget) {
+    const chars = Array.from(hint);
+    while (chars.length && Buffer.byteLength(chars.join('')) > budget) chars.pop();
+    hint = chars.join('');
+  }
+  const trashedPath = path.join(trashRoot, id + '__' + hint);
   db.prepare(`INSERT INTO storage_operations (id,user_id,kind,path,stage_path,status)
     VALUES (?,?,?,?,?,'staged')`).run(id, userId, 'trash', vpath, trashedPath);
   try {

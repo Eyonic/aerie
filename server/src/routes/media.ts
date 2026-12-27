@@ -8,16 +8,19 @@ import * as progress from '../services/progress.js';
 import {
   progressItem, reconcileMissingItem, reconcileMissingSeries,
 } from '../services/jellyfin-progress.js';
-import { cachedWebp, fetchImage, imageWidth } from '../services/image-cache.js';
+import { acceptsAvif, cachedWebp, fetchImage, imageWidth } from '../services/image-cache.js';
+import { jellyfinVariant } from '../services/artwork.js';
 import { jellyfinSource, videoFrame } from '../services/video-thumbnail.js';
 import type { MediaItem } from '../lib/model.js';
+import { genreFilterParam, genreLanguage, normalizeGenreList } from '../lib/genres.js';
 import {
-  copyMediaHeaders, mediaBytes, mediaText, openMediaStream, pipeMediaBody,
+  SUBTITLE_FETCH, copyMediaHeaders, mediaBytes, mediaText, openMediaStream, pipeMediaBody,
 } from '../services/media-proxy.js';
 import { config } from '../config.js';
 import {
   credentialFreeHlsTarget, HlsCapabilityStore, rewriteHlsPlaylist, withJellyfinHlsAuth,
 } from '../services/hls-capability.js';
+import { cached } from '../services/media-cache.js';
 import {
   adaptiveMasterPlaylist, buildPlaybackPlan, chooseVideoSource, parsePlaybackRequest,
   playbackAudioBitrate, playbackAudioChannels, playbackVariants, variantFromRequest,
@@ -30,17 +33,37 @@ const hlsCapabilities = new HlsCapabilityStore(config.jwtSecret);
 // high-frame-rate media can legitimately exceed the old 2 MiB ceiling, while
 // 8 MiB remains a strict authenticated-response bound.
 const MAX_HLS_PLAYLIST_BYTES = 8 * 1024 * 1024;
+// A cold HEVC Main 10 transcode can take longer than the ordinary 15-second
+// media header deadline to produce its first HLS segment. If Aerie cancels at
+// that point Jellyfin tears down FFmpeg, and the player's retry starts the same
+// doomed cycle again. Keep the longer allowance scoped to authenticated HLS
+// segments; body transfer still has the separate idle watchdog.
+const HLS_SEGMENT_HEADER_TIMEOUT_MS = 60_000;
 const itemTypeCache = new Map<string, { type: string; expires: number }>();
+// Jellyfin item / media-source ids are GUIDs; same shape as books.ts SAFE_ID.
+const MEDIA_ID = /^[A-Za-z0-9_-]{1,64}$/;
+// The newer browse/detail/favourite routes accept nothing looser than a real Jellyfin GUID.
+const HEX_ID = /^[a-f0-9]{32}$/i;
 function featureForType(type: string): 'videos' | 'movies' | 'tv' | 'music' {
   if (type === 'Movie') return 'movies';
   if (['Series', 'Season', 'Episode'].includes(type)) return 'tv';
   if (['Audio', 'MusicAlbum', 'MusicArtist'].includes(type)) return 'music';
   return 'videos';
 }
+async function loadItemType(id: string) {
+  const item = await jf.itemDetail(id);
+  const entry = { type: item.type, expires: Date.now() + 5 * 60_000 };
+  itemTypeCache.set(id, entry);
+  return entry;
+}
 async function itemAllowed(req: AuthedRequest, id: string) {
   let cached = itemTypeCache.get(id);
-  if (!cached || cached.expires < Date.now()) {
-    const item = await jf.itemDetail(id); cached = { type: item.type, expires: Date.now() + 5 * 60_000 }; itemTypeCache.set(id, cached);
+  if (!cached) cached = await loadItemType(id);
+  else if (cached.expires < Date.now()) {
+    // An item keeps its type: check again behind the scenes, so a running film
+    // never waits for (or fails on) a busy library.
+    cached.expires = Date.now() + 30_000;
+    void loadItemType(id).catch(error => { if (error?.status === 404) itemTypeCache.delete(id); });
   }
   return req.user!.features?.[featureForType(cached.type)] !== false;
 }
@@ -58,8 +81,13 @@ r.use(async (req: AuthedRequest, res, next) => {
   }
   try {
     const parts = p.split('/').filter(Boolean);
-    const dynamic = ['item', 'playback', 'direct', 'stream', 'offline', 'streams', 'hls', 'image', 'preview', 'similar', 'subtitle'].includes(parts[0]);
-    const id = dynamic ? parts[1] : (p === '/progress' || p === '/played') ? String(req.body?.id || '') : '';
+    const dynamic = ['item', 'playback', 'direct', 'stream', 'offline', 'streams', 'hls', 'image', 'preview', 'similar', 'subtitle', 'video-thumbnail'].includes(parts[0]);
+    const bodyId = p === '/progress' || p === '/played';
+    let id = dynamic ? parts[1] : bodyId ? req.body?.id : '';
+    if (dynamic && id) { try { id = decodeURIComponent(id); } catch { id = '\0'; } }
+    // The id is spliced into Jellyfin URLs: anything but a plain token could
+    // redirect the (API-key bearing) upstream request to another endpoint.
+    if ((bodyId || (dynamic && parts.length > 1)) && (typeof id !== 'string' || !MEDIA_ID.test(id))) return res.status(400).json({ error: 'invalid_id' });
     if (id && !await itemAllowed(req, id)) return res.status(403).json({ error: 'feature_disabled' });
     next();
   } catch (e) { next(e); }
@@ -103,21 +131,69 @@ function pageParams(req: AuthedRequest, defaults: Record<string, any>) {
   const sortMap: Record<string, [string, string]> = {
     recent: ['DateCreated', 'Descending'], title: ['SortName', 'Ascending'],
     rating: ['CommunityRating', 'Descending'], year: ['ProductionYear', 'Descending'],
+    release: ['PremiereDate,ProductionYear,SortName', 'Descending'], runtime: ['Runtime,SortName', 'Descending'],
   };
   const pair = sortMap[sort];
   return {
     ...defaults,
     ...(pair ? { SortBy: pair[0], SortOrder: pair[1] } : {}),
     ...(req.query.q ? { SearchTerm: String(req.query.q).slice(0, 120) } : {}),
-    ...(req.query.genre && req.query.genre !== 'all' ? { Genres: String(req.query.genre).slice(0, 120) } : {}),
+    // A genre chip matches every language the library uses for it (Actie|Action).
+    ...(req.query.genre && req.query.genre !== 'all' ? { Genres: genreFilterParam(String(req.query.genre)) } : {}),
+    ...browseFilters(req.query as Record<string, unknown>),
   };
 }
+
+/** person / studio / year / letter → Jellyfin query parameters. Every value is
+ * shape-checked: ids are 32-hex, the year is a plausible integer and the letter
+ * is one character, so nothing caller-shaped reaches the upstream query. A
+ * malformed value is a 400 — silently dropping it would answer "films with X"
+ * with the whole library. */
+export function browseFilters(query: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const read = (name: string, valid: (value: string) => boolean): string => {
+    const raw = query[name];
+    if (raw == null || raw === '') return '';
+    if (typeof raw !== 'string' || !valid(raw.trim())) throw Object.assign(new Error('invalid_filter'), { status: 400 });
+    return raw.trim();
+  };
+  const person = read('person', v => HEX_ID.test(v));
+  if (person) out.PersonIds = person.toLowerCase();
+  const studio = read('studio', v => HEX_ID.test(v));
+  if (studio) out.StudioIds = studio.toLowerCase();
+  const year = read('year', v => /^\d{4}$/.test(v) && Number(v) >= 1870 && Number(v) <= 2100);
+  if (year) out.Years = year;
+  const letter = read('letter', v => /^[A-Za-z#]$/.test(v)).toUpperCase();
+  if (letter === '#') out.NameLessThan = 'A';
+  else if (letter) out.NameStartsWith = letter;
+  return out;
+}
+
+const flag = (value: unknown) => value === '1' || value === 'true';
 
 async function pagedLibrary(req: AuthedRequest, type: string, defaults: Record<string, any>) {
   const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
   const limit = Math.min(100, Math.max(1, Math.floor(Number(req.query.limit) || 50)));
+  const unwatched = flag(req.query.unwatched);
+  const mine = flag(req.query.favorites);
+  if (unwatched || mine) {
+    // Played state and "My list" are Aerie's own per-user data (Jellyfin is one
+    // shared account, so IsUnplayed/IsFavorite would be the household's). Filter
+    // the cached full listing here and page the result.
+    const favoriteIds = mine ? new Set(favoriteRows(req.user!.id).map(row => row.item_id)) : null;
+    if (favoriteIds && !favoriteIds.size) return { items: [], total: 0, offset, limit, hasMore: false };
+    const all = overlayItems(req.user!.id, await jf.listAllByType(type, pageParams(req, defaults)))
+      .filter(item => (!unwatched || !item.played) && (!favoriteIds || favoriteIds.has(item.id)));
+    const items = all.slice(offset, offset + limit);
+    return { items, total: all.length, offset, limit, hasMore: offset + items.length < all.length };
+  }
   const page = await jf.pageByType(type, offset, limit, pageParams(req, defaults));
   return { items: overlayItems(req.user!.id, page.items), total: page.total, offset, limit, hasMore: offset + page.items.length < page.total };
+}
+
+function favoriteRows(userId: number): { item_id: string; type: string }[] {
+  return db.prepare('SELECT item_id,type FROM media_favorites WHERE user_id=? ORDER BY created_at DESC, rowid DESC LIMIT 500')
+    .all(userId) as { item_id: string; type: string }[];
 }
 
 async function resumeItems(userId: number, media: 'video' | 'audio', limit = 20): Promise<MediaItem[]> {
@@ -159,9 +235,50 @@ r.get('/music/artists', async (req: AuthedRequest, res, next) => {
   catch (e) { if (!jf.configured()) return res.json([]); next(e); }
 });
 r.get('/music/songs', async (req: AuthedRequest, res, next) => {
-  try { res.json(req.query.paged ? await pagedLibrary(req, 'Audio', { SortBy: 'SortName' }) : overlayItems(req.user!.id, await libraryItems(req, 'Audio', { SortBy: 'SortName' }))); }
+  // Jellyfin prefixes an Audio SortName with disc/track numbers, so SortName
+  // would order the Songs tab by track number instead of title.
+  try { res.json(req.query.paged ? await pagedLibrary(req, 'Audio', { SortBy: 'Name' }) : overlayItems(req.user!.id, await libraryItems(req, 'Audio', { SortBy: 'Name' }))); }
   catch (e) { if (!jf.configured()) return res.json([]); next(e); }
 });
+r.get('/music/artists/:id/items', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!/^[a-f0-9]{32}$/i.test(id)) return res.status(400).json({ error: 'invalid_id' });
+    if (!jf.configured()) return res.json({ albums: [], songs: [] });
+    const { albums, songs } = await jf.artistItems(id);
+    res.json({ albums: overlayItems(req.user!.id, albums), songs: overlayItems(req.user!.id, songs) });
+  } catch (e) { next(e); }
+});
+// "Recently added" rail for the media pages: newest by date added, whatever the grid's sort.
+const RECENT_TYPES: Record<string, { type: string; feature: 'movies' | 'tv' | 'music' }> = {
+  movies: { type: 'Movie', feature: 'movies' }, series: { type: 'Series', feature: 'tv' }, albums: { type: 'MusicAlbum', feature: 'music' },
+};
+const recentItems = (type: string, limit = 18): Promise<MediaItem[]> => cached(`recent:${type}`, 2 * 60_000,
+  () => jf.listByType(type, { SortBy: 'DateCreated', SortOrder: 'Descending', Limit: limit }), undefined, jf.LIST_WAIT_MS);
+r.get('/recent/:kind', async (req: AuthedRequest, res, next) => {
+  try {
+    const kind = RECENT_TYPES[String(req.params.kind)];
+    if (!kind) return res.status(400).json({ error: 'invalid_kind' });
+    if (req.user!.features?.[kind.feature] === false) return res.status(403).json({ error: 'feature_disabled' });
+    if (!jf.configured()) return res.json([]);
+    res.json(overlayItems(req.user!.id, await recentItems(kind.type)));
+  } catch (e) { next(e); }
+});
+// Liked Songs live in user preferences as ids; resolve them independently of
+// whichever page of the library the client happens to have loaded.
+r.post('/music/songs/by-ids', async (req: AuthedRequest, res, next) => {
+  try {
+    const raw: unknown = req.body?.ids;
+    if (!Array.isArray(raw) || raw.length > 500) return res.status(400).json({ error: 'invalid_ids' });
+    const ids = Array.from(new Set(raw.filter((id): id is string => typeof id === 'string' && /^[a-f0-9]{32}$/i.test(id))));
+    if (!ids.length || !jf.configured()) return res.json({ items: [] });
+    res.json({ items: overlayItems(req.user!.id, await jf.songsByIds(ids)) });
+  } catch (e) { next(e); }
+});
+
+// Genre chips in one language for the whole library (TRANSLATE_LANG Dutch →
+// Dutch names, otherwise English) — the same vocabulary item genres use.
+const genreLanguageFor = (_userId: number) => genreLanguage(config.translateLang);
 
 r.get('/genres/:type', async (req, res, next) => {
   try {
@@ -170,7 +287,7 @@ r.get('/genres/:type', async (req, res, next) => {
     if (!type) return res.status(400).json({ error: 'invalid_media_type' });
     const feature = type === 'Movie' ? 'movies' : 'tv';
     if ((req as AuthedRequest).user!.features?.[feature] === false) return res.status(403).json({ error: 'feature_disabled' });
-    res.json({ genres: await jf.genres(type) });
+    res.json({ genres: normalizeGenreList(await jf.genres(type), genreLanguageFor((req as AuthedRequest).user!.id)) });
   } catch (e) { next(e); }
 });
 
@@ -199,6 +316,84 @@ r.get('/item/:id/children', async (req: AuthedRequest, res, next) => {
   try { res.json(overlayItems(req.user!.id, await jf.children(String(req.params.id)))); } catch (e) { next(e); }
 });
 
+// Rich detail: cast & crew, studios, rating, trailer link, versions, box set.
+// The router guard above has already feature-gated the id by its item type.
+r.get('/item/:id/detail', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!HEX_ID.test(id)) return res.status(400).json({ error: 'invalid_id' });
+    const user = req.user!;
+    const allowed = (i: MediaItem) => user.features?.[featureForType(i.type)] !== false;
+    const [extras, collection] = await Promise.all([
+      jf.itemExtras(id, user.role === 'admin'),
+      jf.collectionFor(id).catch(() => null),
+    ]);
+    const members = collection ? overlayItems(user.id, collection.items.filter(allowed)) : [];
+    const favorite = !!db.prepare('SELECT 1 FROM media_favorites WHERE user_id=? AND item_id=?').get(user.id, id.toLowerCase());
+    res.json({ ...extras, favorite, collection: collection && members.length > 1 ? { id: collection.id, name: collection.name, items: members } : null });
+  } catch (e) { next(e); }
+});
+
+// Person portraits. People are not library items with a feature of their own,
+// so this is gated on the sections that show a cast rail rather than by type.
+r.get('/person-image/:id', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id).toLowerCase();
+    if (!HEX_ID.test(id)) return res.status(400).json({ error: 'invalid_id' });
+    if (req.user!.features?.movies === false && req.user!.features?.tv === false) return res.status(403).json({ error: 'feature_disabled' });
+    const rawTag = typeof req.query.tag === 'string' ? req.query.tag.toLowerCase() : '';
+    const tag = HEX_ID.test(rawTag) ? rawTag : '';
+    const width = imageWidth(req.query.w, 240, 480);
+    const cached = await cachedWebp({
+      namespace: 'jellyfin',
+      key: `person:${id}:${tag || 'untagged'}`,
+      avif: acceptsAvif(req.headers?.accept),
+      width,
+      quality: 80,
+      maxAgeMs: tag ? undefined : 7 * 86400_000,
+      source: () => fetchImage(jf.directPersonImageUrl(id, width)),
+    });
+    res.setHeader('Content-Type', cached.type || 'image/webp'); res.setHeader('Vary', 'Accept');
+    res.setHeader('Cache-Control', tag ? 'private, max-age=604800, immutable' : 'private, max-age=86400');
+    res.sendFile(cached.file);
+  } catch (e) { next(e); }
+});
+
+// My list: per-user favourites for movies and series (Aerie-owned, see migration 11).
+r.get('/favorites', async (req: AuthedRequest, res, next) => {
+  try {
+    const user = req.user!;
+    const rows = favoriteRows(user.id).filter(row => user.features?.[featureForType(row.type)] !== false);
+    if (!rows.length || !jf.configured()) return res.json({ items: [] });
+    const limit = Math.min(500, Math.max(1, Math.floor(Number(req.query.limit) || 500)));
+    res.json({ items: overlayItems(user.id, await jf.videosByIds(rows.slice(0, limit).map(row => row.item_id))) });
+  } catch (e) { next(e); }
+});
+r.get('/favorites/ids', (req: AuthedRequest, res) => {
+  res.json({ ids: favoriteRows(req.user!.id).map(row => row.item_id) });
+});
+r.put('/favorites/:id', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id).toLowerCase();
+    if (!HEX_ID.test(id)) return res.status(400).json({ error: 'invalid_id' });
+    // The type comes from Jellyfin, never from the client, so a favourite can
+    // only ever be a real movie/series in a section this user may open.
+    const item = await jf.itemDetail(id);
+    if (item.type !== 'Movie' && item.type !== 'Series') return res.status(400).json({ error: 'unsupported_media_type' });
+    if (req.user!.features?.[featureForType(item.type)] === false) return res.status(403).json({ error: 'feature_disabled' });
+    const count = (db.prepare('SELECT COUNT(*) count FROM media_favorites WHERE user_id=?').get(req.user!.id) as any).count;
+    if (count >= 500) return res.status(409).json({ error: 'favorites_limit_reached' });
+    db.prepare('INSERT OR IGNORE INTO media_favorites (user_id,item_id,type) VALUES (?,?,?)').run(req.user!.id, id, item.type);
+    res.json({ ok: true, favorite: true });
+  } catch (e) { next(e); }
+});
+r.delete('/favorites/:id', (req: AuthedRequest, res) => {
+  const id = String(req.params.id).toLowerCase();
+  if (!HEX_ID.test(id)) return res.status(400).json({ error: 'invalid_id' });
+  db.prepare('DELETE FROM media_favorites WHERE user_id=? AND item_id=?').run(req.user!.id, id);
+  res.json({ ok: true, favorite: false });
+});
+
 r.get('/search', async (req: AuthedRequest, res, next) => {
   try { res.json((await jf.search(String(req.query.q || ''))).filter(i => req.user!.features?.[featureForType(i.type)] !== false)); } catch (e) { if (!jf.configured()) return res.json([]); next(e); }
 });
@@ -211,16 +406,10 @@ r.get('/image/:id/:type', async (req, res, next) => {
     if (!/^(Primary|Backdrop|Thumb|Logo|Banner|Art)$/i.test(type)) return res.status(400).end();
     const fallback = type.toLowerCase() === 'backdrop' ? 1280 : type.toLowerCase() === 'thumb' ? 640 : 480;
     const width = imageWidth(req.query.w, fallback, type.toLowerCase() === 'backdrop' ? 1920 : 960);
-    const tag = String(req.query.tag || '').slice(0, 160);
-    const cached = await cachedWebp({
-      namespace: 'jellyfin',
-      key: `${id}:${type}:${tag || 'untagged'}`,
-      width,
-      quality: type.toLowerCase() === 'backdrop' ? 76 : 80,
-      maxAgeMs: tag ? undefined : 7 * 86400_000,
-      source: () => fetchImage(jf.directImageUrl(id, type, width)),
-    });
-    res.setHeader('Content-Type', 'image/webp');
+    const variant = jellyfinVariant(id, type, req.query.tag, width, acceptsAvif(req.headers?.accept));
+    const tag = variant.maxAgeMs === undefined;
+    const cached = await cachedWebp(variant);
+    res.setHeader('Content-Type', cached.type || 'image/webp'); res.setHeader('Vary', 'Accept');
     res.setHeader('Cache-Control', tag ? 'private, max-age=604800, immutable' : 'private, max-age=86400');
     res.setHeader('X-Aerie-Image-Cache', cached.hit ? 'HIT' : 'MISS');
     res.sendFile(cached.file);
@@ -319,7 +508,7 @@ r.patch('/item/:id/metadata', requireAdmin, async (req: AuthedRequest, res, next
     if (b.overview !== undefined) changes.Overview = String(b.overview).slice(0, 20_000);
     if (b.year !== undefined) changes.ProductionYear = b.year ? Math.max(1800, Math.min(2200, Number(b.year))) : null;
     if (b.genres !== undefined) changes.Genres = (Array.isArray(b.genres) ? b.genres : String(b.genres).split(',')).map((x: any) => String(x).trim()).filter(Boolean).slice(0, 30);
-    if (b.communityRating !== undefined) changes.CommunityRating = b.communityRating === '' ? null : Math.max(0, Math.min(10, Number(b.communityRating)));
+    if (b.communityRating !== undefined) changes.CommunityRating = b.communityRating === '' || b.communityRating === null ? null : Math.max(0, Math.min(10, Number(b.communityRating)));
     if (b.officialRating !== undefined) changes.OfficialRating = String(b.officialRating).slice(0, 30);
     await jf.updateMetadata(String(req.params.id), changes); audit(req.user!.id, req.user!.username, 'media_metadata_updated', String(req.params.id)); res.json({ ok: true });
   } catch (e) { next(e); }
@@ -339,9 +528,12 @@ r.get('/collections', (req: AuthedRequest, res) => {
     .map(x => ({ ...x, rule: JSON.parse(x.rule || '{}'), builtin: false }));
   res.json({ items: [...Object.entries(BUILTIN_COLLECTIONS).map(([id, c]) => ({ id, ...c, builtin: true })), ...saved] });
 });
+const validCollectionNumbers = (rule: any) => [rule?.minRating, rule?.year]
+  .every(value => value == null || value === '' || Number.isFinite(Number(value)));
 r.post('/collections', (req: AuthedRequest, res) => {
   const id = crypto.randomUUID(); const name = String(req.body?.name || 'New collection').trim().slice(0, 120);
   const rule = req.body?.rule && typeof req.body.rule === 'object' ? req.body.rule : {};
+  if (!validCollectionNumbers(rule)) return res.status(400).json({ error: 'invalid_rule' });
   db.prepare('INSERT INTO smart_collections (id,user_id,name,rule) VALUES (?,?,?,?)').run(id, req.user!.id, name, JSON.stringify(rule));
   res.json({ id, name, rule, builtin: false });
 });
@@ -350,6 +542,7 @@ r.patch('/collections/:id', (req: AuthedRequest, res) => {
   if (!old) return res.status(404).json({ error: 'not_found' });
   const name = req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 120) : old.name;
   const rule = req.body?.rule && typeof req.body.rule === 'object' ? req.body.rule : JSON.parse(old.rule || '{}');
+  if (req.body?.rule && !validCollectionNumbers(rule)) return res.status(400).json({ error: 'invalid_rule' });
   db.prepare("UPDATE smart_collections SET name=?,rule=?,updated_at=datetime('now') WHERE id=?").run(name, JSON.stringify(rule), old.id);
   res.json({ id: old.id, name, rule, builtin: false });
 });
@@ -362,8 +555,10 @@ r.get('/collections/:id/items', async (req: AuthedRequest, res, next) => {
     if (!rule) { const row = db.prepare('SELECT rule FROM smart_collections WHERE id=? AND user_id=?').get(id, req.user!.id) as any; if (!row) return res.status(404).json({ error: 'not_found' }); rule = JSON.parse(row.rule || '{}'); }
     const types = ['Movie', 'Series', 'MusicAlbum', 'Audio'].includes(rule.types) || /^((Movie|Series|MusicAlbum|Audio),?)+$/.test(rule.types || '') ? rule.types : 'Movie,Series';
     const params: Record<string, any> = { SortBy: rule.sort || 'SortName', SortOrder: rule.order || 'Ascending' };
-    if (rule.genre) params.Genres = String(rule.genre).slice(0, 100); if (rule.minRating) params.MinCommunityRating = Number(rule.minRating);
-    if (rule.year) params.Years = Number(rule.year);
+    // Stored rules may predate validation: a NaN here made Jellyfin answer 400 (→ 503).
+    const minRating = Number(rule.minRating), year = Number(rule.year);
+    if (rule.genre) params.Genres = genreFilterParam(String(rule.genre).slice(0, 100)); if (rule.minRating && minRating > 0 && minRating <= 10) params.MinCommunityRating = minRating;
+    if (rule.year && Number.isInteger(year) && year > 1800 && year < 3000) params.Years = year;
     const page = await jf.pageByType(types, 0, 50, params);
     let items = overlayItems(req.user!.id, page.items);
     if (rule.unwatched) items = items.filter(i => !i.played && (i.progressPct || 0) < 95);
@@ -372,12 +567,18 @@ r.get('/collections/:id/items', async (req: AuthedRequest, res, next) => {
   } catch (e) { next(e); }
 });
 
-async function pipeStream(req: AuthedRequest, res: any, target: string) {
+async function pipeStream(req: AuthedRequest, res: any, target: string, headerTimeoutMs = 15_000) {
   const range = req.headers.range;
-  const opened = await openMediaStream(target, jf.jellyfinBase(), range ? { Range: range } : {});
+  let opened: Awaited<ReturnType<typeof openMediaStream>>;
+  try { opened = await openMediaStream(target, jf.jellyfinBase(), range ? { Range: range } : {}, headerTimeoutMs, res); }
+  catch {
+    if (res.destroyed) return; // the viewer left before the first byte
+    return res.status(503).json({ error: 'stream_unavailable' });
+  }
   if (opened.response.status < 200 || opened.response.status >= 300) {
+    // A 404 here also means "this transcode was stopped or crashed", so stream
+    // errors never touch the viewer's saved position.
     opened.controller.abort();
-    if (opened.response.status === 404) progress.remove(req.user!.id, String(req.params.id || ''));
     return res.status(opened.response.status === 404 ? 404 : 503).json({ error: 'stream_unavailable' });
   }
   copyMediaHeaders(opened.response, res);
@@ -388,9 +589,26 @@ function playbackRequest(req: AuthedRequest): PlaybackRequest {
   return parsePlaybackRequest(req.query as Record<string, unknown>);
 }
 
-async function playbackSource(id: string, request: PlaybackRequest, evaluateProfile = false): Promise<VideoMediaSource> {
-  const sources = await jf.videoPlaybackSources(id, evaluateProfile ? request : undefined);
-  return chooseVideoSource(sources, request);
+// A direct-played film asks for its source again on every seek, and an HLS start
+// right after its plan. Every new plan reads the list afresh.
+const SOURCES_FRESH_MS = 5 * 60_000;
+const sourcesCache = new Map<string, { at: number; sources: Promise<VideoMediaSource[]> }>();
+function readSources(id: string): Promise<VideoMediaSource[]> {
+  const entry = { at: Date.now(), sources: jf.videoPlaybackSources(id) };
+  sourcesCache.delete(id);
+  sourcesCache.set(id, entry);
+  if (sourcesCache.size > 200) sourcesCache.delete(sourcesCache.keys().next().value!);
+  entry.sources.catch(() => { if (sourcesCache.get(id) === entry) sourcesCache.delete(id); });
+  return entry.sources;
+}
+
+async function playbackSource(id: string, request: PlaybackRequest): Promise<VideoMediaSource> {
+  const hit = sourcesCache.get(id);
+  if (hit && Date.now() - hit.at < SOURCES_FRESH_MS) {
+    const sources = await hit.sources.catch(() => null);
+    if (sources?.length && (!request.sourceId || sources.some(source => source.id === request.sourceId))) return chooseVideoSource(sources, request);
+  }
+  return chooseVideoSource(await readSources(id), request);
 }
 
 function jellyfinHlsMaster(id: string, source: VideoMediaSource, request: PlaybackRequest,
@@ -398,19 +616,26 @@ function jellyfinHlsMaster(id: string, source: VideoMediaSource, request: Playba
   const target = new URL(`${jf.jellyfinBase()}/Videos/${encodeURIComponent(id)}/master.m3u8`);
   target.searchParams.set('api_key', jf.jellyfinKey());
   target.searchParams.set('MediaSourceId', source.id);
-  target.searchParams.set('VideoCodec', 'h264');
+  // Stream v2: a remux copies the source video into fMP4 segments (HEVC/AV1/VP9 can't go in TS for MSE);
+  // only a real transcode produces H.264 in MPEG-TS.
+  const remux = variant.delivery === 'remux';
+  target.searchParams.set('VideoCodec', remux ? source.video.codec : 'h264');
   target.searchParams.set('AudioCodec', 'aac');
   target.searchParams.set('TranscodingMaxAudioChannels', String(request.capabilities.maxAudioChannels));
   target.searchParams.set('MaxAudioChannels', String(request.capabilities.maxAudioChannels));
-  target.searchParams.set('SegmentContainer', 'ts');
+  target.searchParams.set('SegmentContainer', remux ? 'mp4' : 'ts');
   target.searchParams.set('MinSegments', '1');
   target.searchParams.set('MaxStreamingBitrate', String(variant.bitrate));
   target.searchParams.set('VideoBitrate', String(variant.videoBitrate));
   target.searchParams.set('AudioBitrate', String(playbackAudioBitrate(source, request)));
   target.searchParams.set('MaxHeight', String(variant.height || source.video.height || 1080));
   if (variant.width) target.searchParams.set('MaxWidth', String(variant.width));
-  target.searchParams.set('EnableAutoStreamCopy', 'True');
-  target.searchParams.set('AllowVideoStreamCopy', 'True');
+  // The planner accounts for browser-decodable H.264 profiles and the chosen
+  // resolution/bitrate. Do not let Jellyfin second-guess a transcode decision:
+  // in particular, copying Hi10P H.264 produces valid HLS that browsers cannot
+  // decode even though Jellyfin's own clients can play the source.
+  target.searchParams.set('EnableAutoStreamCopy', variant.delivery === 'remux' ? 'True' : 'False');
+  target.searchParams.set('AllowVideoStreamCopy', variant.delivery === 'remux' ? 'True' : 'False');
   target.searchParams.set('AllowAudioStreamCopy', 'True');
   // Every request in one player load shares a server-issued session. Randomizing
   // this per playlist/variant leaves orphaned FFmpeg jobs behind and prevents
@@ -418,6 +643,10 @@ function jellyfinHlsMaster(id: string, source: VideoMediaSource, request: Playba
   target.searchParams.set('PlaySessionId', request.playSessionId || crypto.randomBytes(16).toString('hex'));
   if (!request.nativeHls) target.searchParams.set('BreakOnNonKeyFrames', 'True');
   if (request.audioStreamIndex !== null) target.searchParams.set('AudioStreamIndex', String(request.audioStreamIndex));
+  if (request.burnSubtitleIndex !== null) {
+    target.searchParams.set('SubtitleStreamIndex', String(request.burnSubtitleIndex));
+    target.searchParams.set('SubtitleMethod', 'Encode');
+  }
   return target;
 }
 
@@ -435,7 +664,6 @@ async function sendJellyfinHls(req: AuthedRequest, res: any, id: string, source:
   const masterUrl = jellyfinHlsMaster(id, source, request, variant);
   const upstream = await mediaText(masterUrl, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
   if (upstream.status < 200 || upstream.status >= 300) {
-    if (upstream.status === 404) progress.remove(req.user!.id, id);
     return res.status(upstream.status === 404 ? 404 : 503).json({ error: 'stream_unavailable' });
   }
 
@@ -450,7 +678,6 @@ async function sendJellyfinHls(req: AuthedRequest, res: any, id: string, source:
     const authenticated = withJellyfinHlsAuth(clean, jf.jellyfinKey());
     const media = await mediaText(authenticated, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
     if (media.status < 200 || media.status >= 300) {
-      if (media.status === 404) progress.remove(req.user!.id, id);
       return res.status(media.status === 404 ? 404 : 503).json({ error: 'stream_unavailable' });
     }
     text = media.body;
@@ -474,6 +701,7 @@ r.get('/playback/:id', async (req: AuthedRequest, res, next) => {
     const id = String(req.params.id);
     const request = playbackRequest(req);
     request.playSessionId = crypto.randomBytes(16).toString('hex');
+    readSources(id).catch(() => {}); // ready by the time the player opens the stream
     const sources = await jf.videoPlaybackSources(id, request);
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildPlaybackPlan(id, sources, request));
@@ -488,6 +716,7 @@ r.post('/playback/:id/stop', async (req: AuthedRequest, res, next) => {
     const id = String(req.params.id);
     const playSessionId = parsePlaybackRequest({ playSession: req.body?.playSessionId }).playSessionId;
     if (!playSessionId) return res.status(400).json({ error: 'invalid_playback_options' });
+    hlsCapabilities.revokeSession(req.user!.id, playSessionId);
     await jf.stopVideoPlayback(id, playSessionId);
     res.json({ ok: true });
   } catch (e) { next(e); }
@@ -561,7 +790,6 @@ r.get('/hls/:id', async (req: AuthedRequest, res, next) => {
     if (isPlaylist) {
       const upstream = await mediaText(abs, base, { timeoutMs: 15_000, maxBytes: MAX_HLS_PLAYLIST_BYTES, requireOk: false });
       if (upstream.status < 200 || upstream.status >= 300) {
-        if (upstream.status === 404) progress.remove(req.user!.id, id);
         return res.status(upstream.status === 404 ? 404 : 503).end();
       }
       const text = upstream.body;
@@ -569,7 +797,7 @@ r.get('/hls/:id', async (req: AuthedRequest, res, next) => {
       res.setHeader('Cache-Control', 'no-cache');
       return res.send(rewriteHlsPlaylist(text, target.toString(), base, id, req.user!.id, hlsCapabilities, mediaSourceId));
     }
-    return pipeStream(req, res, abs.toString());
+    return pipeStream(req, res, abs.toString(), HLS_SEGMENT_HEADER_TIMEOUT_MS);
   } catch (e) { next(e); }
 });
 
@@ -584,59 +812,114 @@ r.get('/streams/:id', async (req, res, next) => {
 // Subtitle proxy (VTT).
 r.get('/subtitle/:id/:src/:index', async (req: AuthedRequest, res, next) => {
   try {
-    const url = jf.directSubtitleUrl(String(req.params.id), String(req.params.src), Number(req.params.index));
-    const up = await mediaBytes(url, jf.jellyfinBase(), { timeoutMs: 20_000, maxBytes: 16 * 1024 * 1024, requireOk: false });
-    if (up.status < 200 || up.status >= 300) {
-      if (up.status === 404) progress.remove(req.user!.id, String(req.params.id));
-      return res.status(up.status === 404 ? 404 : 503).end();
-    }
+    const index = /^\d{1,6}$/.test(String(req.params.index)) ? Number(req.params.index) : NaN;
+    if (!jf.validSubtitleSource(String(req.params.id), String(req.params.src), index)) return res.status(400).json({ error: 'invalid_subtitle' });
+    const url = jf.directSubtitleUrl(String(req.params.id), String(req.params.src), index);
+    const up = await mediaBytes(url, jf.jellyfinBase(), SUBTITLE_FETCH);
+    // A 404 here usually means "no such track/source" (the item itself already
+    // passed the feature gate), so it must not delete the user's progress row.
+    if (up.status < 200 || up.status >= 300) return res.status(up.status === 404 ? 404 : 503).end();
     res.setHeader('Content-Type', 'text/vtt');
     res.end(up.body);
   } catch (e) { next(e); }
 });
 
+// Body ticks/ids reach SQLite bindings: a string or object used to surface as a 500.
+const ticks = (value: unknown): number | null =>
+  value == null ? 0 : typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+const optionalSeriesId = (value: unknown): string | undefined | null =>
+  value == null || value === '' ? undefined : typeof value === 'string' && MEDIA_ID.test(value) ? value : null;
+
 r.post('/progress', async (req, res) => {
-  const { id, positionTicks, durationTicks, seriesId } = req.body || {};
-  progress.report((req as AuthedRequest).user!.id, id, 'video', positionTicks || 0, durationTicks || 0, seriesId);
+  const { id } = req.body || {};
+  const positionTicks = ticks(req.body?.positionTicks);
+  const durationTicks = ticks(req.body?.durationTicks);
+  const seriesId = optionalSeriesId(req.body?.seriesId);
+  if (positionTicks === null || durationTicks === null || seriesId === null) return res.status(400).json({ error: 'invalid_progress' });
+  const userId = (req as AuthedRequest).user!.id;
+  const finished = !!seriesId && durationTicks > 0 && positionTicks >= durationTicks * 0.95 && !progress.get(userId, id)?.played;
+  progress.report(userId, id, 'video', positionTicks, durationTicks, seriesId);
+  if (finished) void updateNextUp(userId, seriesId!);
   res.json({ ok: true });
 });
 
-r.post('/played', async (req, res) => {
-  const { id, played, durationTicks } = req.body || {};
-  progress.setPlayed((req as AuthedRequest).user!.id, id, 'video', played !== false, durationTicks || 0);
-  res.json({ ok: true });
+r.post('/played', async (req, res, next) => {
+  try {
+    const userId = (req as AuthedRequest).user!.id;
+    const { id } = req.body || {};
+    const played = req.body?.played !== false;
+    const durationTicks = ticks(req.body?.durationTicks);
+    const clientSeriesId = optionalSeriesId(req.body?.seriesId);
+    if (durationTicks === null || clientSeriesId === null) return res.status(400).json({ error: 'invalid_progress' });
+    // Per-user state is Aerie-owned, so nothing cascades in Jellyfin: a Series or
+    // Season must be expanded into its episodes here, and an episode row needs
+    // its series_id or Next Up never learns about it. Best effort: if Jellyfin
+    // is unreachable the single row is still written.
+    const item = await jf.itemDetail(id).catch(() => null);
+    if (item && (item.type === 'Series' || item.type === 'Season')) {
+      const episodes = await jf.episodes(item.id);
+      const rows = progress.mapFor(userId, episodes.map(ep => ep.id));
+      progress.setPlayedMany(userId, 'video', played, episodes
+        // Unmarking only clears what "watched" set; a partly re-watched episode keeps its position.
+        .filter(ep => played || rows.get(ep.id)?.played)
+        .map(ep => ({ itemId: ep.id, durationTicks: ep.runtimeTicks || 0, seriesId: ep.seriesId || (item.type === 'Series' ? item.id : item.seriesId) })));
+    }
+    progress.setPlayed(userId, id, 'video', played, durationTicks || item?.runtimeTicks || 0,
+      item?.type === 'Episode' ? item.seriesId || clientSeriesId : item ? undefined : clientSeriesId);
+    // A show with an unwatched episode is no longer a watched show.
+    const parent = item?.type === 'Episode' || item?.type === 'Season' ? item.seriesId : undefined;
+    if (!played && parent && progress.get(userId, parent)?.played) progress.setPlayed(userId, parent, 'video', false);
+    const show = item?.type === 'Series' ? item.id : item?.seriesId || clientSeriesId;
+    if (show) await updateNextUp(userId, show);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
 });
+
+/** The episode after the furthest one this member started in a show. */
+async function nextUpOf(userId: number, seriesId: string): Promise<MediaItem | undefined> {
+  const episodes = overlayItems(userId, await jf.episodes(seriesId));
+  // Un-marking an episode leaves a played=0 / position=0 row; that is not
+  // "watching this show" and must neither anchor nor create a Next Up entry.
+  const touched = episodes.map((ep, idx) => ({ ep, idx }))
+    .filter(x => x.ep.played || (x.ep.positionTicks || 0) > 5 * 1e7);
+  if (!touched.length) return undefined;
+  const start = Math.max(...touched.map(x => x.idx));
+  return episodes.slice(start).find(ep => {
+    const pos = ep.positionTicks || 0;
+    const dur = ep.runtimeTicks || 0;
+    const inProgress = pos > 5 * 1e7 && (!dur || pos < dur * 0.95);
+    return ep.playedPct !== 100 && !inProgress;
+  });
+}
 
 // Recommendations: Next Up, suggestions, recently added.
-r.get('/recommendations', async (req: AuthedRequest, res, next) => {
-  try {
+async function buildRecommendations(req: AuthedRequest): Promise<{ complete: boolean; value: Recommendations }> {
     const userId = req.user!.id;
+    // When Jellyfin does not answer, a rail keeps what it showed before instead of going empty.
+    const previous = recsCache.get(userId)?.value;
+    let complete = true;
     const nextUp: MediaItem[] = [];
     const seen = new Set<string>();
-    for (const s of progress.seriesProgress(userId).slice(0, 15)) {
+    const watching = progress.seriesProgress(userId).slice(0, 15);
+    for (const s of watching) {
       if (nextUp.length >= 20) break;
       try {
-        const episodes = overlayItems(userId, await jf.episodes(s.seriesId));
-        const touched = episodes.map((ep, idx) => ({ ep, idx })).filter(x => progress.get(userId, x.ep.id));
-        const start = touched.length ? Math.max(...touched.map(x => x.idx)) : 0;
-        const pick = episodes.slice(start).find(ep => {
-          const pos = ep.positionTicks || 0;
-          const dur = ep.runtimeTicks || 0;
-          const inProgress = pos > 5 * 1e7 && (!dur || pos < dur * 0.95);
-          return ep.playedPct !== 100 && !inProgress;
-        });
+        const pick = await nextUpOf(userId, s.seriesId);
         if (pick && !seen.has(pick.id)) { seen.add(pick.id); nextUp.push(pick); }
       } catch (error) {
-        reconcileMissingSeries(error, userId, s.seriesId);
+        if (reconcileMissingSeries(error, userId, s.seriesId)) continue;
+        complete = false;
+        const kept = previous?.nextUp.find(ep => ep.seriesId === s.seriesId);
+        if (kept && !seen.has(kept.id)) { seen.add(kept.id); nextUp.push(kept); }
       }
     }
-    const catalog = await jf.recommendationCatalog();
+    const catalog = await jf.recommendationCatalog().catch(() => { complete = false; return { suggestions: previous?.suggestions || [] }; });
     // Build a private taste profile from this Aerie user's own recent playback.
     // Jellyfin is shared by the household, so its Suggestions endpoint alone is
     // not personal enough.
     const recent = db.prepare(`SELECT item_id FROM playback_progress WHERE user_id=? AND media='video'
       ORDER BY updated_at DESC LIMIT 30`).all(userId) as { item_id: string }[];
-    const touched = new Set(recent.map(x => x.item_id));
+    const touched = new Set([...recent.map(x => x.item_id), ...watching.map(s => s.seriesId)]);
     const genreCounts = new Map<string, number>();
     for (const row of recent.slice(0, 12)) {
       const item = await progressItem(userId, row.item_id);
@@ -646,22 +929,82 @@ r.get('/recommendations', async (req: AuthedRequest, res, next) => {
     let personal: MediaItem[] = [];
     for (const genre of topGenres) {
       try {
-        const page = await jf.pageByType('Movie,Series', 0, 24, { Genres: genre, SortBy: 'CommunityRating', SortOrder: 'Descending' });
+        const page = await jf.pageByType('Movie,Series', 0, 24, { Genres: genreFilterParam(genre), SortBy: 'CommunityRating', SortOrder: 'Descending' });
         for (const item of page.items) if (!touched.has(item.id) && !personal.some(x => x.id === item.id)) personal.push(item);
       } catch { /* one genre should not fail all recommendations */ }
     }
-    personal = personal.slice(0, 24);
-    const combined = [...personal, ...catalog.suggestions].filter((x, i, all) => all.findIndex(y => y.id === x.id) === i).slice(0, 24);
+    // Nothing this member has already seen or is watching now.
+    const unseen = (items: MediaItem[]) => overlayItems(userId, items.filter(x => !touched.has(x.id))).filter(x => !x.played);
+    personal = unseen(personal).slice(0, 24);
+    const combined = [...personal, ...unseen(catalog.suggestions)].filter((x, i, all) => all.findIndex(y => y.id === x.id) === i).slice(0, 24);
     const allowed = (i: MediaItem) => req.user!.features?.[featureForType(i.type)] !== false;
-    res.json({ nextUp: nextUp.filter(allowed), personalized: personal.filter(allowed), becauseGenres: topGenres,
-      suggestions: combined.filter(allowed), recentlyAdded: catalog.recentlyAdded.filter(allowed) });
+    return { complete, value: { nextUp: nextUp.filter(allowed), personalized: personal.filter(allowed), becauseGenres: topGenres,
+      suggestions: combined.filter(allowed) } };
+}
+
+// Building the rails walks Jellyfin series by series (~3 s). The last result is
+// served at once and rebuilt in the background when it is over two minutes old,
+// so "Next up" catches up by the following visit without anyone waiting.
+const RECS_FRESH_MS = 2 * 60_000;
+const RECS_KEEP_MS = 24 * 60 * 60_000;
+type Recommendations = { nextUp: MediaItem[]; personalized: MediaItem[]; becauseGenres: string[]; suggestions: MediaItem[] };
+const recsCache = new Map<number, { at: number; value: Recommendations }>();
+const recsPending = new Map<number, Promise<Recommendations>>();
+function refreshRecommendations(req: AuthedRequest): Promise<Recommendations> {
+  const userId = req.user!.id;
+  let job = recsPending.get(userId);
+  if (!job) {
+    job = buildRecommendations(req)
+      // An incomplete result counts as old at once: the next visit tries again.
+      .then(({ complete, value }) => { recsCache.set(userId, { at: Date.now() - (complete ? 0 : RECS_FRESH_MS + 1), value }); return value; })
+      .finally(() => recsPending.delete(userId));
+    recsPending.set(userId, job);
+  }
+  return job;
+}
+/** The kept rails may be a day old: put the right next episode of one show in them
+ * as soon as something in it was finished or (un)marked. Best effort. */
+async function updateNextUp(userId: number, seriesId: string): Promise<void> {
+  const patch = async () => {
+    if (!recsCache.has(userId)) return;
+    const pick = await nextUpOf(userId, seriesId);
+    const hit = recsCache.get(userId)!;
+    const others = hit.value.nextUp.filter(ep => ep.seriesId !== seriesId);
+    hit.value = { ...hit.value, nextUp: pick ? [pick, ...others] : others };
+  };
+  // A rebuild that started before this change would bring the old episode back.
+  void recsPending.get(userId)?.then(patch).catch(() => {});
+  await patch().catch(() => {});
+}
+r.get('/recommendations', async (req: AuthedRequest, res, next) => {
+  try {
+    // New additions come from their own copy, which is newer than the slowly built rails.
+    const recent = async () => ({ recentlyAdded: (await recentItems('Movie,Series', 20).catch(() => []))
+      .filter(i => req.user!.features?.[featureForType(i.type)] !== false) });
+    const hit = recsCache.get(req.user!.id);
+    if (hit && Date.now() - hit.at < RECS_KEEP_MS) {
+      if (Date.now() - hit.at > RECS_FRESH_MS) void refreshRecommendations(req).catch(() => {});
+      return res.json({ ...hit.value, ...await recent() });
+    }
+    const [value, added] = await Promise.all([refreshRecommendations(req), recent()]);
+    res.json({ ...value, ...added });
   }
   catch (e) { if (!jf.configured()) return res.json({ nextUp: [], suggestions: [], recentlyAdded: [] }); next(e); }
 });
 
 // "More like this".
-r.get('/similar/:id', async (req, res, next) => {
-  try { res.json(await jf.similar(req.params.id)); } catch (e) { next(e); }
+r.get('/similar/:id', async (req: AuthedRequest, res, next) => {
+  try { res.json(overlayItems(req.user!.id, await jf.similar(String(req.params.id)))); } catch (e) { next(e); }
+});
+
+// "Play similar" for a song, album or artist. The guard above has checked the id
+// and the member's access to its section.
+r.get('/similar/:id/songs', async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!HEX_ID.test(id)) return res.status(400).json({ error: 'invalid_id' });
+    res.json(overlayItems(req.user!.id, await jf.similarSongs(id)));
+  } catch (e) { next(e); }
 });
 
 // A cached type lookup can outlive an item by a few minutes. Reconcile the

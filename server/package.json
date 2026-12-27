@@ -1,6 +1,6 @@
 {
   "name": "aerie-server",
-  "version": "1.9.1",
+  "version": "1.26.1",
   "description": "Aerie — self-hosted private cloud server",
   "license": "MIT",
   "repository": {
@@ -8,7 +8,7 @@
     "url": "https://github.com/Eyonic/aerie.git"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "type": "module",
   "private": true,
@@ -22,21 +22,21 @@
     "test": "node --experimental-test-module-mocks --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.8.1",
-    "compression": "^1.8.1",
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^13.2.0",
+    "compression": "^1.8.2",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "express": "^5.2.1",
-    "html-to-docx": "1.8.0",
-    "htmlparser2": "10.0.0",
+    "html-to-docx": "^2.0.0",
+    "htmlparser2": "^12.0.0",
     "jsonwebtoken": "^9.0.2",
     "jszip": "3.10.1",
-    "mime-types": "^2.1.35",
-    "multer": "^2.2.0",
-    "officeparser": "7.4.0",
-    "sanitize-html": "2.17.0",
-    "sharp": "^0.35.3",
+    "mime-types": "^3.0.2",
+    "multer": "^2.5.0",
+    "officeparser": "^8.9.1",
+    "sanitize-html": "^2.19.0",
+    "sharp": "^0.35.5",
     "tar-stream": "^3.2.0",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },

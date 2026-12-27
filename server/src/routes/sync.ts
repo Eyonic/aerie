@@ -39,7 +39,7 @@ import { KeyedLock } from '../lib/keyed-lock.js';
 const r = Router();
 const uploadTmp = path.join(config.filesRoot, '.sync-uploads-tmp');
 fs.mkdirSync(uploadTmp, { recursive: true });
-const upload = multer({ storage: boundedDiskStorage(uploadTmp), limits: {
+const upload = multer({ storage: boundedDiskStorage(uploadTmp), defParamCharset: 'utf8', limits: {
   files: 1, fields: 12, parts: 14, fieldNameSize: 100, fieldSize: 16 * 1024,
 } });
 const TOLERANCE_MS = 2000;
@@ -230,6 +230,12 @@ async function finalizeSyncUpload(req: AuthedRequest, input: SyncUploadInput): P
       ? !!current
       : !!expectedHash && (!current || current.content_hash !== expectedHash || current.rel_path !== rel);
 
+    // The same bytes are already there: an upload whose answer got lost, not a conflict.
+    if (violatesPrecondition && pathCurrent?.content_hash === contentHash
+      && (!stableCurrent || stableCurrent.stable_id === pathCurrent.stable_id)) {
+      return { ok: true, entry: publicRow(pathCurrent), cursor: latestCursor(u(req).id, base) };
+    }
+
     if (violatesPrecondition) {
       const conflictRel = deterministicConflictRel(rel, deviceId, contentHash);
       const existingConflict = activeByPath(u(req).id, base, conflictRel);
@@ -402,7 +408,8 @@ r.post('/delete', async (req: AuthedRequest, res, next) => {
         return { conflict: true, status: 409, current: publicRow(current), cursor: latestCursor(u(req).id, base) };
       }
       const real = await realFor(u(req).username, base, current.rel_path);
-      await fsp.unlink(real).catch((error: any) => { if (error?.code !== 'ENOENT') throw error; });
+      // A delete on one device reaches every device, so the last copy stays in the Files trash.
+      await storage.trash(u(req).username, u(req).id, '/' + path.posix.join(base, current.rel_path));
       await removeEmptyParents(real, await realFor(u(req).username, base));
       const deleted = registerDelete({ userId: u(req).id, stableId: current.stable_id, originDevice: deviceId });
       basesCache.delete(u(req).id);
@@ -437,6 +444,9 @@ r.post('/rename', async (req: AuthedRequest, res, next) => {
       }
       const src = await realFor(u(req).username, base, current.rel_path);
       const dest = await realFor(u(req).username, base, to);
+      if (await fsp.lstat(dest).catch(() => null)) {
+        return { conflict: true, status: 409, reason: 'destination_exists', current: null, cursor: latestCursor(u(req).id, base) };
+      }
       await fsp.mkdir(path.dirname(dest), { recursive: true });
       await fsp.rename(src, dest);
       await removeEmptyParents(src, await realFor(u(req).username, base));
@@ -480,14 +490,18 @@ r.post('/check', async (req: AuthedRequest, res, next) => {
       if (mtimeMs > st.mtimeMs + TOLERANCE_MS) needed.push(rel);
       else if (st.mtimeMs > mtimeMs + TOLERANCE_MS && st.size !== size) {
         const id = conflictId(u(req).id, base, rel);
-        const existing = db.prepare('SELECT resolution,status FROM sync_conflicts WHERE id=?').get(id) as any;
-        if (existing?.resolution === 'device') needed.push(rel);
-        else if (existing?.resolution !== 'server') {
+        const existing = db.prepare('SELECT * FROM sync_conflicts WHERE id=?').get(id) as any;
+        // An answer counts only for the two versions the person saw; a newer edit asks again.
+        const answered = existing && existing.status !== 'open'
+          && existing.device_size === size && Math.abs(existing.device_mtime - mtimeMs) < 1
+          && existing.server_size === st.size && Math.abs(existing.server_mtime - st.mtimeMs) < 1;
+        if (answered && existing.resolution === 'device') needed.push(rel);
+        else if (!answered) {
           conflicts.push(rel);
           db.prepare(`INSERT INTO sync_conflicts (id,user_id,base,rel_path,device_size,device_mtime,server_size,server_mtime,status,resolution)
             VALUES (?,?,?,?,?,?,?,?, 'open',NULL)
             ON CONFLICT(id) DO UPDATE SET device_size=excluded.device_size,device_mtime=excluded.device_mtime,
-              server_size=excluded.server_size,server_mtime=excluded.server_mtime,status='open',updated_at=datetime('now')`)
+              server_size=excluded.server_size,server_mtime=excluded.server_mtime,status='open',resolution=NULL,updated_at=datetime('now')`)
             .run(id, u(req).id, base, rel, size, mtimeMs, st.size, st.mtimeMs);
         }
       } else db.prepare('DELETE FROM sync_conflicts WHERE id=?').run(conflictId(u(req).id, base, rel));

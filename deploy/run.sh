@@ -22,6 +22,8 @@ AERIE_GID="${AERIE_GID:-100}"
 DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-120}"
 EXPECTED_VERSION="${EXPECTED_VERSION:-}"
 AERIE_STEREO_ENABLED="${AERIE_STEREO_ENABLED:-0}"
+# Extra docker networks the app joins (space separated), e.g. a private SearXNG for audiobook identification.
+AERIE_EXTRA_NETWORKS="${AERIE_EXTRA_NETWORKS:-}"
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
 command -v realpath >/dev/null 2>&1 || die "realpath is required for safe path validation"
@@ -71,7 +73,12 @@ fi
 
 echo ">> generating env (secrets stay on server)"
 # Use the repo copy: a stale local gen-env.sh can silently omit new variables.
-bash "$SRC/deploy/gen-env.sh"
+if [ "${DEPLOY_PRESERVE_ENV:-0}" = 1 ]; then
+  [ -s "$APPDIR/aerie.env" ] && [ ! -L "$APPDIR/aerie.env" ] || die "existing environment is missing or unsafe"
+  echo ">> preserving existing server environment"
+else
+  bash "$SRC/deploy/gen-env.sh"
+fi
 
 BUILD_ID="$(date -u +%Y%m%d%H%M%S)-$$"
 CANDIDATE_IMAGE="aerie:deploy-$BUILD_ID"
@@ -229,6 +236,10 @@ create_application_container() {
     -v "$APPDIR/downloads:/downloads:rw" \
     -v "$MEDIA_DIR:/media:ro" \
     "$CANDIDATE_IMAGE"
+  local net
+  for net in $AERIE_EXTRA_NETWORKS; do
+    docker network connect "$net" "$name" >/dev/null || die "could not join docker network $net"
+  done
 }
 
 wait_for_healthy() {

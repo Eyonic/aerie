@@ -246,3 +246,111 @@ test('migration 7 canonically adopts feature tables, preserves their rows, and b
     assert.equal((sqlite.prepare("SELECT 1 ok FROM sqlite_schema WHERE type='index' AND name='idx_audit_action_target'").get() as any).ok, 1);
   } finally { sqlite.close(); }
 });
+
+test('migration 10 adds the AI ceiling and TOTP replay guard without touching existing accounts', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const database = adapter(sqlite);
+    sqlite.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, ai_mode TEXT NOT NULL DEFAULT 'local_only');
+      INSERT INTO users (id,username,ai_mode) VALUES (1,'existing','external_allowed');`);
+    const migration = AERIE_MIGRATIONS.find(item => item.version === 10)!;
+    assert.equal(AERIE_MIGRATIONS.at(-1)!.version >= 10, true);
+    database.transaction(() => migration.up(database))();
+    database.transaction(() => migration.up(database))(); // re-running is harmless
+    const row = sqlite.prepare('SELECT ai_mode,ai_mode_max,totp_last_step FROM users WHERE id=1').get() as any;
+    assert.equal(row.ai_mode, 'external_allowed');
+    assert.equal(row.ai_mode_max, null, 'no ceiling until an administrator sets one');
+    assert.equal(row.totp_last_step, 0);
+  } finally { sqlite.close(); }
+});
+
+test('migration 11 adds per-user media favourites that cascade with the account', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const database = adapter(sqlite);
+    sqlite.exec(`PRAGMA foreign_keys = ON;
+      CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+      INSERT INTO users (id,username) VALUES (1,'ann'),(2,'bob');`);
+    const migration = AERIE_MIGRATIONS.find(item => item.version === 11)!;
+    database.transaction(() => migration.up(database))();
+    database.transaction(() => migration.up(database))(); // re-running is harmless
+    const id = 'a'.repeat(32);
+    sqlite.prepare('INSERT INTO media_favorites (user_id,item_id,type) VALUES (?,?,?)').run(1, id, 'Movie');
+    sqlite.prepare('INSERT INTO media_favorites (user_id,item_id,type) VALUES (?,?,?)').run(2, id, 'Series');
+    assert.throws(() => sqlite.prepare('INSERT INTO media_favorites (user_id,item_id,type) VALUES (?,?,?)').run(1, id, 'Movie'), /UNIQUE|constraint/i);
+    assert.throws(() => sqlite.prepare('INSERT INTO media_favorites (user_id,item_id,type) VALUES (?,?,?)').run(1, 'b'.repeat(32), 'Audio'), /CHECK|constraint/i);
+    sqlite.prepare('DELETE FROM users WHERE id=1').run();
+    const rows = sqlite.prepare('SELECT user_id FROM media_favorites').all() as any[];
+    assert.deepEqual(rows.map(row => row.user_id), [2], 'deleting an account leaves no favourites behind');
+  } finally { sqlite.close(); }
+});
+
+test('migration 12 adds StepRace day totals and hashed device tokens that cascade with the account', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const database = adapter(sqlite);
+    sqlite.exec(`PRAGMA foreign_keys = ON;
+      CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+      INSERT INTO users (id,username) VALUES (1,'ann'),(2,'bob');`);
+    const migration = AERIE_MIGRATIONS.find(item => item.version === 12)!;
+    assert.equal(AERIE_MIGRATIONS.at(-1)!.version >= 12, true);
+    database.transaction(() => migration.up(database))();
+    database.transaction(() => migration.up(database))(); // re-running is harmless
+    const day = sqlite.prepare('INSERT INTO step_days (user_id,day,steps,updated_at) VALUES (?,?,?,?)');
+    day.run(1, '2026-09-01', 1200, '2026-09-01T10:00:00.000Z');
+    day.run(2, '2026-09-01', 900, '2026-09-01T10:00:00.000Z');
+    assert.throws(() => day.run(1, '2026-09-01', 5, 'x'), /UNIQUE|constraint/i, 'one row per user per day');
+    assert.throws(() => day.run(1, '2026-9-1', 5, 'x'), /CHECK|constraint/i);
+    assert.throws(() => day.run(1, '2026-09-02', -1, 'x'), /CHECK|constraint/i);
+    assert.equal((sqlite.prepare("SELECT source FROM step_days WHERE user_id=1").get() as any).source, 'health-connect');
+    const token = sqlite.prepare('INSERT INTO step_tokens (id,user_id,token_hash,device_name,created_at) VALUES (?,?,?,?,?)');
+    token.run('st_a', 1, 'a'.repeat(64), 'Pixel', '2026-09-01T10:00:00.000Z');
+    token.run('st_b', 2, 'b'.repeat(64), 'Galaxy', '2026-09-01T10:00:00.000Z');
+    assert.throws(() => token.run('st_c', 2, 'a'.repeat(64), 'Clone', 'x'), /UNIQUE|constraint/i, 'a token hash identifies exactly one device');
+    sqlite.prepare('DELETE FROM users WHERE id=1').run();
+    assert.deepEqual((sqlite.prepare('SELECT user_id FROM step_days').all() as any[]).map(row => row.user_id), [2]);
+    assert.deepEqual((sqlite.prepare('SELECT id FROM step_tokens').all() as any[]).map(row => row.id), ['st_b'], 'deleting an account leaves no usable token behind');
+  } finally { sqlite.close(); }
+});
+
+test('migration 13 adds the StepRace v2 tables on top of v12 data, idempotently, with an idempotent reward ledger and account cascade', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const database = adapter(sqlite);
+    sqlite.exec(`PRAGMA foreign_keys = ON;
+      CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+      INSERT INTO users (id,username) VALUES (1,'ann'),(2,'bob');`);
+    database.transaction(() => AERIE_MIGRATIONS.find(item => item.version === 12)!.up(database))();
+    sqlite.prepare('INSERT INTO step_days (user_id,day,steps,updated_at) VALUES (?,?,?,?)').run(1, '2026-09-01', 1200, '2026-09-01T10:00:00.000Z');
+    const migration = AERIE_MIGRATIONS.find(item => item.version === 13)!;
+    assert.equal(AERIE_MIGRATIONS.at(-1)!.version >= 13, true);
+    database.transaction(() => migration.up(database))();
+    database.transaction(() => migration.up(database))(); // re-running is harmless
+    const day = sqlite.prepare('SELECT steps,goal,distance_m,calories,active_min,hours FROM step_days').get() as any;
+    assert.deepEqual([day.steps, day.goal, day.distance_m, day.calories, day.active_min, day.hours], [1200, null, null, null, null, null], 'v1 rows keep their data; NULL goal = the v1 10k goal');
+    const tables = (sqlite.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'step_%' ORDER BY name").all() as any[]).map(row => row.name);
+    assert.deepEqual(tables, ['step_achievements', 'step_ai_quests', 'step_chat', 'step_chat_reactions', 'step_chests', 'step_days', 'step_events', 'step_gifts', 'step_items',
+      'step_moment_reactions', 'step_moment_views', 'step_moments', 'step_nudges', 'step_profiles', 'step_quests', 'step_tokens']);
+    const stamp = '2026-09-01T10:00:00.000Z';
+    const event = sqlite.prepare('INSERT INTO step_events (user_id,kind,ref,xp,coins,created_at) VALUES (?,?,?,?,?,?)');
+    event.run(1, 'quest', 'q1', 40, 10, stamp);
+    event.run(2, 'quest', 'q1', 40, 10, stamp);
+    assert.throws(() => event.run(1, 'quest', 'q1', 40, 10, stamp), /UNIQUE|constraint/i, 'a reward is granted once per (user, kind, ref)');
+    assert.throws(() => sqlite.prepare("INSERT INTO step_profiles (user_id,tier,updated_at) VALUES (1,'pro',?)").run(stamp), /CHECK|constraint/i);
+    sqlite.prepare("INSERT INTO step_profiles (user_id,tier,updated_at) VALUES (1,'expert',?)").run(stamp);
+    sqlite.prepare("INSERT INTO step_chat (kind,user_id,text,created_at) VALUES ('text',1,'hi',?),('text',2,'yo',?)").run(stamp, stamp);
+    sqlite.prepare("INSERT INTO step_chat (kind,subject_user_id,text,dedup_key,created_at) VALUES ('system',1,'Ann reached the goal','goal:1:d',?)").run(stamp);
+    assert.throws(() => sqlite.prepare("INSERT INTO step_chat (kind,subject_user_id,text,dedup_key,created_at) VALUES ('system',1,'again','goal:1:d',?)").run(stamp), /UNIQUE|constraint/i);
+    sqlite.prepare("INSERT INTO step_gifts (id,from_user_id,to_user_id,kind,day,created_at) VALUES ('g1',1,2,'cheer','2026-09-01',?)").run(stamp);
+    sqlite.prepare("INSERT INTO step_moments (id,user_id,day,created_at,expires_at) VALUES ('m2',2,'2026-09-01',?,?)").run(stamp, stamp);
+    sqlite.prepare("INSERT INTO step_moment_views (moment_id,user_id,viewed_at) VALUES ('m2',1,?)").run(stamp);
+    sqlite.prepare("INSERT INTO step_ai_quests (period_key,tier,sex,kind,payload,created_at) VALUES ('2026-09-01','medium','any','fitness','{}',?)").run(stamp);
+    sqlite.prepare('DELETE FROM users WHERE id=1').run();
+    const left = (table: string) => Number((sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as any).n);
+    assert.deepEqual(['step_profiles', 'step_gifts', 'step_moment_views'].map(left), [0, 0, 0]);
+    assert.deepEqual((sqlite.prepare('SELECT user_id FROM step_events').all() as any[]).map(row => row.user_id), [2]);
+    assert.deepEqual((sqlite.prepare('SELECT text FROM step_chat').all() as any[]).map(row => row.text), ['yo'], 'messages by and system lines about a deleted account go with it');
+    assert.equal(left('step_moments'), 1);
+    assert.equal(left('step_ai_quests'), 1, 'the shared AI pool holds no personal data and belongs to no account');
+  } finally { sqlite.close(); }
+});

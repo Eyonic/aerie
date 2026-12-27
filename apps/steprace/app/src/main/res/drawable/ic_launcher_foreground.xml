@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Winding road climbing to a finish flag, with two footprints at the start.
+     All shapes stay inside the 66dp adaptive-icon safe zone (21..87). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- road body -->
+    <path
+        android:pathData="M40,84 C40,68 72,70 70,57 C68,45 40,50 44,38"
+        android:strokeColor="#7c6cff"
+        android:strokeWidth="11"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- centre line -->
+    <path
+        android:pathData="M40,84 C40,68 72,70 70,57 C68,45 40,50 44,38"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- flag pole -->
+    <path
+        android:pathData="M44,38 L44,23"
+        android:strokeColor="#ffffff"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round" />
+    <!-- flag -->
+    <path
+        android:fillColor="#ffb02e"
+        android:pathData="M45.2,23 L62,28 L45.2,33 Z" />
+    <!-- footprints -->
+    <path
+        android:fillColor="#ffffff"
+        android:pathData="M60,83m-2.6,0a2.6,3.6 0,1 1,5.2 0a2.6,3.6 0,1 1,-5.2 0" />
+    <path
+        android:fillColor="#ffffff"
+        android:pathData="M68,77m-2.6,0a2.6,3.6 0,1 1,5.2 0a2.6,3.6 0,1 1,-5.2 0" />
+</vector>

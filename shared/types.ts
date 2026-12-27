@@ -44,6 +44,9 @@ export interface FileEntry {
 }
 
 export interface FileListing {
+  total?: number;
+  offset?: number;
+  limit?: number;
   path: string;
   parent: string | null;
   breadcrumbs: { name: string; path: string }[];
@@ -74,6 +77,8 @@ export interface MediaItem {
   seriesName?: string;
   seasonNumber?: number;
   episodeNumber?: number;
+  episodeNumberEnd?: number;
+  seasonId?: string;
   albumArtist?: string;
   album?: string;
   replayGain?: {
@@ -290,7 +295,7 @@ export interface DashboardData {
   health: SystemHealth;
   services: ServiceStatus[];
   devices: Device[];
-  phoneBackup: { lastBackup: string | null; pending: number; status: string };
+  phoneBackup: { lastBackup: string | null; pending: number | null; status: string };
   notifications: Notification[];
 }
 
@@ -308,6 +313,7 @@ export interface SearchResult {
 }
 
 export interface SearchResponse {
+  unavailable?: string[];
   query: string;
   groups: { kind: string; label: string; results: SearchResult[] }[];
   contentIndex?: {

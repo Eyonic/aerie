@@ -56,6 +56,8 @@ let storedCounter = 0;
 const generationWaiters: Array<() => void> = [];
 const reservationWaiters: Array<() => void> = [];
 const resumedTaskIds: Array<string | undefined> = [];
+const generationParams: any[] = [];
+let reportedDuration = 0;
 const reservations = new Set<string>();
 const notices: Array<{ title: string; level: string }> = [];
 
@@ -92,15 +94,19 @@ mock.module(new URL('../src/services/policy.js', import.meta.url).href, {
 });
 mock.module(new URL('../src/services/musicgen.js', import.meta.url).href, {
   namedExports: {
-    generate: async (_params: any, options: any = {}) => {
+    generate: async (params: any, options: any = {}) => {
+      generationParams.push(params);
       generationCalls += 1;
       activeGenerations += 1;
       maximumGenerations = Math.max(maximumGenerations, activeGenerations);
       resumedTaskIds.push(options.taskId);
       try {
         if (!options.taskId) await options.onTaskId?.(`ace-task-${generationCalls}`);
+        options.onProgress?.(0.1);
+        options.onProgress?.(0.456);
+        options.onProgress?.(0.2); // progress never moves backwards
         if (blockGeneration) await new Promise<void>(resolve => generationWaiters.push(resolve));
-        return { audioPath: `/remote/audio-${generationCalls}.mp3` };
+        return { audioPath: `/remote/audio-${generationCalls}.mp3`, ...(reportedDuration ? { durationSec: reportedDuration } : {}) };
       } finally {
         activeGenerations -= 1;
       }
@@ -179,6 +185,8 @@ test.beforeEach(async () => {
   maximumGenerations = 0;
   storedCounter = 0;
   resumedTaskIds.length = 0;
+  generationParams.length = 0;
+  reportedDuration = 0;
   reservations.clear();
   notices.length = 0;
   musicJobs.musicJobTestApi.resetRecovery();
@@ -204,6 +212,17 @@ test('persists complete payloads, caps each user queue, and executes with concur
   assert.deepEqual(payload, { lyrics: '[inst]', durationSec: 44, steps: 33, guidance: 4.5, taskId: 'ace-task-1' });
   assert.equal(generationCalls, 1);
   assert.equal(maximumGenerations, 1);
+  // steps/guidance are still accepted and persisted, but the engine ignores
+  // them, so they are not sent; engine progress is mirrored onto the job.
+  assert.deepEqual(generationParams[0], { prompt: 'first track', lyrics: '[inst]', durationSec: 44 });
+  // The engine reports progress after the awaited task-id write, one tick later.
+  const progressOf = () => (sqlite.prepare('SELECT progress FROM jobs WHERE id=?').get(first.id) as any).progress;
+  await eventually(() => progressOf() === 0.46, 'engine progress was not mirrored onto the job');
+
+  // The page shows that progress, with the newest song first.
+  assert.deepEqual(musicJobs.listMusicTracks(user.id).map(track => [track.id, track.status, track.progress]), [
+    [third.id, 'queued', undefined], [second.id, 'queued', undefined], [first.id, 'running', 0.46],
+  ]);
 
   await releaseNextGeneration();
   await eventually(() => generationCalls === 2, 'second queued job did not start');
@@ -229,7 +248,7 @@ test('persists complete payloads, caps each user queue, and executes with concur
   assert.equal((sqlite.prepare('SELECT status FROM jobs WHERE id=?').get(first.id) as any).status, 'done');
 });
 
-test('restart recovery resumes a persisted ACE-Step task instead of submitting a duplicate', async () => {
+test('restart recovery resumes a persisted engine task instead of submitting a duplicate', async () => {
   const id = 'm_recover';
   const payload = {
     lyrics: null, durationSec: 30, steps: 60, guidance: 15,
@@ -249,6 +268,19 @@ test('restart recovery resumes a persisted ACE-Step task instead of submitting a
   assert.equal(JSON.parse(String((sqlite.prepare('SELECT payload FROM jobs WHERE id=?').get(id) as any).payload)).reservationId, undefined);
   assert.equal((sqlite.prepare('SELECT status FROM generated_music WHERE id=?').get(id) as any).status, 'done');
   assert.equal((sqlite.prepare('SELECT status FROM jobs WHERE id=?').get(id) as any).status, 'done');
+});
+
+test('the catalog shows the real track length when the engine ends a song early', async () => {
+  reportedDuration = 47.6;
+  const queued = musicJobs.enqueueMusicJob(user, { prompt: 'short song', durationSec: 120 });
+  await musicJobs.musicJobTestApi.waitForIdle();
+  assert.equal((sqlite.prepare('SELECT duration_sec FROM generated_music WHERE id=?').get(queued.id) as any).duration_sec, 48);
+  assert.equal(musicJobs.listMusicTracks(user.id)[0].durationSec, 48);
+
+  reportedDuration = 0;
+  const capped = musicJobs.enqueueMusicJob(user, { prompt: 'no duration reported', durationSec: 90 });
+  await musicJobs.musicJobTestApi.waitForIdle();
+  assert.equal((sqlite.prepare('SELECT duration_sec FROM generated_music WHERE id=?').get(capped.id) as any).duration_sec, 90);
 });
 
 test('restart recovery adopts a legacy active track that predates durable job payloads', async () => {

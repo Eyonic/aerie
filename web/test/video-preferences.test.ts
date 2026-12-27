@@ -10,9 +10,10 @@ import {
   sanitizeVideoChapters,
   saveVideoPlaybackPreferences,
   selectPreferredAudioTrack,
-  selectPreferredSubtitleTrack,
+  burnSubtitleIndex, matcherForPickedSubtitle, selectPreferredSubtitleTrack,
   videoPlaybackPreferencesKey,
 } from '../src/lib/video-preferences';
+import { subtitleCueText } from '../src/lib/media-tracks';
 
 function memoryStorage(): Storage {
   const entries = new Map<string, string>();
@@ -41,13 +42,13 @@ describe('account-scoped video playback preferences', () => {
       manualAudio: { language: 'JPN', label: '<Japanese Commentary>', forced: 1 },
       manualSubtitle: { language: {}, label: [] },
     })).toEqual({
-      version: 1,
+      version: 2,
       audioLanguage: 'en-us',
       subtitleLanguage: 'nl',
       subtitleMode: 'always',
       subtitleOffsetMs: 10_000,
       subtitleAppearance: { sizePct: 75, background: 'black', opacity: 0.2, edge: 'outline', contrast: 'high' },
-      autoplayNextEpisode: false,
+      autoplayNextEpisode: true,
       quality: 'auto',
       audioOutput: 'auto',
       manualAudio: { language: 'ja', label: 'japanese commentary', forced: false },
@@ -55,13 +56,23 @@ describe('account-scoped video playback preferences', () => {
     });
   });
 
+  it('autoplays the next episode by default, but keeps an explicit (v2) opt-out', () => {
+    expect(parseVideoPlaybackPreferences(null).autoplayNextEpisode).toBe(true);
+    // A v1 blob carried the old default `false` alongside any other saved change: not a choice.
+    expect(parseVideoPlaybackPreferences({ version: 1, subtitleMode: 'always', autoplayNextEpisode: false }).autoplayNextEpisode).toBe(true);
+    expect(parseVideoPlaybackPreferences({ version: 1, autoplayNextEpisode: true }).autoplayNextEpisode).toBe(true);
+    const optedOut = parseVideoPlaybackPreferences({ ...parseVideoPlaybackPreferences(null), autoplayNextEpisode: false });
+    expect(optedOut).toMatchObject({ version: 2, autoplayNextEpisode: false });
+    expect(parseVideoPlaybackPreferences(JSON.parse(JSON.stringify(optedOut))).autoplayNextEpisode).toBe(false);
+  });
+
   it('keeps the fallback cache isolated by immutable account and server', () => {
     const storage = memoryStorage();
-    saveVideoPlaybackPreferences(7, { subtitleMode: 'always', autoplayNextEpisode: true }, storage, 'https://aerie.test/path');
+    saveVideoPlaybackPreferences(7, { version: 2, subtitleMode: 'always', autoplayNextEpisode: false }, storage, 'https://aerie.test/path');
 
-    expect(loadVideoPlaybackPreferences(7, storage, 'https://aerie.test')).toMatchObject({ subtitleMode: 'always', autoplayNextEpisode: true });
-    expect(loadVideoPlaybackPreferences(8, storage, 'https://aerie.test')).toMatchObject({ subtitleMode: 'foreign-only', autoplayNextEpisode: false });
-    expect(loadVideoPlaybackPreferences(7, storage, 'https://other.test')).toMatchObject({ subtitleMode: 'foreign-only', autoplayNextEpisode: false });
+    expect(loadVideoPlaybackPreferences(7, storage, 'https://aerie.test')).toMatchObject({ subtitleMode: 'always', autoplayNextEpisode: false });
+    expect(loadVideoPlaybackPreferences(8, storage, 'https://aerie.test')).toMatchObject({ subtitleMode: 'foreign-only', autoplayNextEpisode: true });
+    expect(loadVideoPlaybackPreferences(7, storage, 'https://other.test')).toMatchObject({ subtitleMode: 'foreign-only', autoplayNextEpisode: true });
     expect(videoPlaybackPreferencesKey(7, 'https://aerie.test/path')).toContain('u7');
   });
 });
@@ -138,5 +149,62 @@ describe('video chapters and autoplay guard', () => {
     const now = 10 * AUTOPLAY_INACTIVITY_MS;
     expect(autoplayNeedsInteraction(now - AUTOPLAY_INACTIVITY_MS + 1, now)).toBe(false);
     expect(autoplayNeedsInteraction(now - AUTOPLAY_INACTIVITY_MS, now)).toBe(true);
+  });
+});
+
+describe('picture subtitles', () => {
+  const pictures = { index: 3, lang: 'eng', name: 'English - PGSSUB', default: true, forced: false, image: true };
+  const text = { index: 4, lang: 'eng', name: 'English - SUBRIP', default: false, forced: false, image: false };
+  const always = parseVideoPlaybackPreferences({ version: 2, subtitleMode: 'always', subtitleLanguage: 'en' });
+
+  it('prefers text in the same language, and uses pictures when there is nothing else', () => {
+    expect(selectPreferredSubtitleTrack([pictures, text], always)?.index).toBe(4);
+    expect(selectPreferredSubtitleTrack([pictures], always)?.index).toBe(3);
+  });
+
+  it('asks the server to draw only picture subtitles', () => {
+    expect(burnSubtitleIndex([pictures, text], 3)).toBe(3);
+    expect(burnSubtitleIndex([pictures, text], 4)).toBeNull();
+    expect(burnSubtitleIndex([pictures, text], null)).toBeNull();
+  });
+});
+
+describe('which subtitle appears by itself', () => {
+  const prefs = (value: object) => parseVideoPlaybackPreferences({ version: 2, ...value });
+  const pictures = { index: 3, lang: 'eng', name: 'English - PGSSUB', image: true };
+  const text = { index: 4, lang: 'eng', name: 'English - SUBRIP' };
+
+  it('keeps the picture subtitle the viewer picked, also next to a text one', () => {
+    const picked = prefs({ subtitleMode: 'always', subtitleLanguage: 'en', manualSubtitle: matcherForPickedSubtitle(pictures, [text, pictures]) });
+    expect(selectPreferredSubtitleTrack([text, pictures], picked)?.index).toBe(3);
+  });
+
+  it('goes back to text in the next film when pictures were the only choice before', () => {
+    const picked = prefs({ subtitleMode: 'always', subtitleLanguage: 'en', manualSubtitle: matcherForPickedSubtitle(pictures, [pictures]) });
+    expect(selectPreferredSubtitleTrack([pictures], picked)?.index).toBe(3);
+    expect(selectPreferredSubtitleTrack([pictures, text], picked)?.index).toBe(4);
+  });
+
+  it('does not show an unrelated language when the wanted one is missing', () => {
+    const dutch = prefs({ subtitleMode: 'always', subtitleLanguage: 'nl' });
+    const arabic = { index: 1, lang: 'ara', name: 'Arabic' };
+    const french = { index: 2, lang: 'fre', name: 'French' };
+    expect(selectPreferredSubtitleTrack([arabic, french, text], dutch)?.index).toBe(4);
+    expect(selectPreferredSubtitleTrack([arabic, { index: 9, name: 'SUBRIP' }], dutch)?.index).toBe(9);
+    expect(selectPreferredSubtitleTrack([arabic, french], dutch)).toBeNull();
+    expect(selectPreferredSubtitleTrack([arabic, { ...french, default: true }], dutch)?.index).toBe(2);
+  });
+
+  it('takes forced lines in the language of the sound', () => {
+    const tracks = [
+      { index: 1, lang: 'fre', name: 'French forced', forced: true },
+      { index: 2, lang: 'eng', name: 'English forced', forced: true },
+    ];
+    expect(selectPreferredSubtitleTrack(tracks, prefs({ subtitleMode: 'foreign-only', audioLanguage: 'en' }))?.index).toBe(2);
+  });
+
+  it('shows readable text without codes', () => {
+    expect(subtitleCueText('{\\an8}<i>Tom &amp; Jerry</i>')).toBe('Tom & Jerry');
+    expect(subtitleCueText('AT&T; it&#39;s {fine}')).toBe("AT&T; it's {fine}");
   });
 });

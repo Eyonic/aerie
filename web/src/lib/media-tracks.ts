@@ -10,3 +10,14 @@ export function preferredSubtitleIndex(tracks: SubtitleTrackPreference[]): numbe
     ?? tracks.find(track => track.default)?.index
     ?? null;
 }
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', lrm: '', rlm: '' };
+
+/** What a viewer should read of one cue: no style tags, no {\an8} position codes, and "&" instead of "&amp;". */
+export function subtitleCueText(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/&(#39|[a-z]+);/gi, (all, name: string) => name === '#39' ? "'" : ENTITIES[name.toLowerCase()] ?? all)
+    .trim();
+}

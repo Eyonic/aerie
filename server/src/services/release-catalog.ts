@@ -8,7 +8,7 @@ import {
   verifyDesktopReleaseSignature,
 } from './release-signature.js';
 
-export type ReleasePlatform = 'windows' | 'linux' | 'linux-deb' | 'android';
+export type ReleasePlatform = 'windows' | 'linux' | 'linux-deb' | 'android' | 'steprace' | 'frost';
 
 export type PublishedRelease = {
   key: ReleasePlatform;
@@ -67,6 +67,7 @@ type PlatformDefinition = {
   label: string;
   kind: string;
   match: RegExp;
+  exclude?: RegExp;
   preference?: RegExp;
 };
 
@@ -89,8 +90,13 @@ const PLATFORMS: PlatformDefinition[] = [
   { key: 'windows', label: 'Windows', match: /\.exe$/i, kind: 'Installer (.exe)', preference: /setup/i },
   { key: 'linux', label: 'Linux', match: /\.AppImage$/i, kind: 'AppImage' },
   { key: 'linux-deb', label: 'Linux (Debian/Ubuntu)', match: /\.deb$/i, kind: 'Package (.deb)' },
-  { key: 'android', label: 'Android', match: /\.apk$/i, kind: 'APK' },
+  // The Aerie Android app's self-updater installs whatever fills the `android`
+  // slot, so the separate companion apps (StepRace, Frost Recepten) must never be eligible for it.
+  { key: 'android', label: 'Android', match: /\.apk$/i, exclude: /^(?:StepRace|Frost)/i, kind: 'APK' },
+  { key: 'steprace', label: 'StepRace (Android)', match: /^StepRace.*\.apk$/i, kind: 'APK' },
+  { key: 'frost', label: 'Frost Recepten (Android)', match: /^Frost.*\.apk$/i, kind: 'APK' },
 ];
+const APK_PLATFORMS = new Set<ReleasePlatform>(['android', 'steprace', 'frost']);
 
 const hashCache = new Map<string, {
   identity: string;
@@ -246,7 +252,7 @@ async function candidateForDeclaration(
   // when the published APK is renamed. The adjacent path and hash still bind
   // that unsigned metadata. Desktop signatures always bind the exact name.
   const nameMatches = declaredName === file.name
-    || (platform.key === 'android' && source === 'sidecar' && Boolean(declaredName));
+    || (APK_PLATFORMS.has(platform.key) && source === 'sidecar' && Boolean(declaredName));
   const declaredHash = boundedString(declared?.sha256, 64, false)?.toLowerCase() || null;
   const verified = Boolean(declared && nameMatches && declaredHash && SHA256.test(declaredHash)
     && crypto.timingSafeEqual(Buffer.from(actualHash, 'hex'), Buffer.from(declaredHash, 'hex')));
@@ -255,7 +261,7 @@ async function candidateForDeclaration(
   const signatures = syntaxSignature(declared);
   let signatureVerified = false;
 
-  if (platform.key !== 'android' && declared) {
+  if (!APK_PLATFORMS.has(platform.key) && declared) {
     const signed = verifyDesktopReleaseSignature(declared, platform.key as DesktopReleasePlatform, desktopReleaseKey);
     signatureVerified = Boolean(signed && signed.filename === file.name && signed.sha256 === actualHash
       && signed.sizeBytes === file.size);
@@ -279,7 +285,7 @@ async function candidateForDeclaration(
     ...signatures,
     verified,
     signatureVerified,
-    trusted: platform.key === 'android'
+    trusted: APK_PLATFORMS.has(platform.key)
       ? Boolean(verified && certificate && SHA256.test(certificate))
       : signatureVerified,
     source,
@@ -361,7 +367,7 @@ export async function releaseCatalog(
   const [manifest, files] = await Promise.all([readManifest(downloadsDir), availableFiles(downloadsDir)]);
 
   const platforms = await Promise.all(PLATFORMS.map(async platform => {
-    const matching = files.filter(file => platform.match.test(file.name));
+    const matching = files.filter(file => platform.match.test(file.name) && !platform.exclude?.test(file.name));
     if (!matching.length) return unavailable(platform);
     const manifestRelease = manifest?.releases?.[platform.key] || null;
     const manifestName = safeFilename(manifestRelease?.filename);

@@ -4,9 +4,27 @@ import { Icon } from '../lib/icons';
 import type {
   AccountShare, AccountSharePermission, DocVersion, FileEntry, FileKind, FileListing, Share,
 } from '../lib/model';
-import { copyText, cx, formatBytes, formatDate, formatRelative } from '../lib/utils';
+import { useBackToClose } from '../lib/back-close';
+import { copyText, cx, formatBytes, formatDate, formatRelative, plural } from '../lib/utils';
 import { toast, usePlayer } from '../lib/store';
 import { Badge, ConfirmModal, EmptyState, Modal, Spinner } from './ui';
+
+const ACCESS = { viewer: 'View only', editor: 'Can edit' } as const;
+
+function reason(error: any): string {
+  const code = String(error?.message || '');
+  if (code === 'already_exists') return 'Something with this name is already there.';
+  if (code === 'shared_space_read_only') return 'You can only view this folder now. The owner changed your access.';
+  if (code === 'shared_space_unavailable' || code === 'not_found') return 'It was moved, removed or is no longer shared with you.';
+  if (code === 'revision_conflict') return 'Someone else changed this file. Close and open it again first.';
+  if (code === 'storage_quota_exceeded' || code === 'storage_device_full') return 'The owner has no storage space left.';
+  if (code === 'file_type_not_allowed') return 'This type of file is not allowed.';
+  if (code === 'file_too_large') return 'This file is too large.';
+  if (code === 'invalid_filename') return 'This name cannot be used. Try another one.';
+  // A broken connection can give no message at all; the answer must never be empty.
+  if (!code || /^[a-z][a-z0-9_]*$/.test(code) || error instanceof TypeError || error?.name === 'TimeoutError') return 'Please try again.';
+  return code;
+}
 
 const TEXT_KINDS: FileKind[] = ['text', 'markdown', 'code'];
 
@@ -72,18 +90,24 @@ function SharedPreview({ share, entry, onClose, onChanged }: {
   const [versions, setVersions] = useState<DocVersion[]>([]);
   const [loading, setLoading] = useState(textFile);
   const [saving, setSaving] = useState(false);
+  const [savedText, setSavedText] = useState('');
+  const [failed, setFailed] = useState('');
+  const [confirmClose, setConfirmClose] = useState(false);
+  const dirty = editable && textFile && !loading && !failed && text !== savedText;
+  const close = () => { if (dirty) { setConfirmClose(true); return false; } onClose(); };
+  useBackToClose(true, close);
 
   const load = useCallback(async () => {
     setLoading(textFile);
+    setFailed('');
+    // The history is extra: the file itself still opens without it.
+    void api.accountShares.versions(share.id, entry.path).then(setVersions, () => {});
     try {
-      const [content, history] = await Promise.all([
-        textFile ? api.accountShares.content(share.id, entry.path) : Promise.resolve(null),
-        api.accountShares.versions(share.id, entry.path),
-      ]);
-      if (content) { setText(content.content); setRevision(content.revision); }
-      setVersions(history);
+      if (!textFile) return;
+      const content = await api.accountShares.content(share.id, entry.path);
+      setText(content.content); setSavedText(content.content); setRevision(content.revision);
     } catch (error: any) {
-      toast('Could not open shared file', 'error', error?.message || 'The file may no longer be available.');
+      setFailed(error?.message === 'file_too_large_for_editor' ? 'This file is too large to show here. Download it to open it.' : reason(error));
     } finally { setLoading(false); }
   }, [entry.path, share.id, textFile]);
 
@@ -94,37 +118,41 @@ function SharedPreview({ share, entry, onClose, onChanged }: {
     try {
       const result = await api.accountShares.saveContent(share.id, entry.path, text, revision);
       setRevision(result.revision);
-      setVersions(await api.accountShares.versions(share.id, entry.path));
+      setSavedText(text);
+      void api.accountShares.versions(share.id, entry.path).then(setVersions, () => {});
       onChanged();
       toast('Shared file saved', 'success');
     } catch (error: any) {
       toast(error?.message === 'revision_conflict' ? 'Someone else changed this file' : 'Could not save shared file',
-        'error', error?.message === 'revision_conflict' ? 'Close and reopen it before applying your edit again.' : error?.message);
+        'error', error?.message === 'revision_conflict' ? 'Copy your text, then close and open the file again.' : reason(error));
     } finally { setSaving(false); }
   };
 
   const restore = async (version: DocVersion) => {
+    if (dirty) { toast('Save your changes first', 'info', 'Restoring an older version would replace what you typed.'); return; }
     try {
       const result = await api.accountShares.restoreVersion(share.id, entry.path, version.id, revision);
       setRevision(result.revision);
       await load();
       onChanged();
       toast('Version restored', 'success');
-    } catch (error: any) { toast('Could not restore version', 'error', error?.message); }
+    } catch (error: any) { toast('Could not restore version', 'error', reason(error)); }
   };
 
   const raw = api.accountShares.rawUrl(share.id, entry.path);
   let preview: React.ReactNode;
   if (loading) preview = <div className="grid place-items-center py-16 text-brand-400"><Spinner size={28} /></div>;
+  else if (failed) preview = <EmptyState icon={<Icon.Warning size={28} />} title="Could not open this file" subtitle={failed}
+    action={<button className="btn-secondary" onClick={() => void load()}><Icon.Refresh size={14} /> Try again</button>} />;
   else if (textFile) preview = editable
     ? <textarea value={text} onChange={event => setText(event.target.value)} aria-label={`Contents of ${entry.name}`}
-        className="form-input min-h-[18rem] font-mono text-sm resize-y" spellCheck={false} />
+        className="input min-h-[18rem] font-mono text-sm resize-y" spellCheck={false} />
     : <pre className="rounded-xl bg-ink-950 border border-white/[0.06] p-4 text-sm text-slate-200 font-mono whitespace-pre-wrap max-h-[55vh] overflow-auto">{text}</pre>;
   else if (entry.kind === 'image') preview = <div className="grid place-items-center rounded-xl bg-ink-950 overflow-hidden"><img src={raw} alt={entry.name} className="max-h-[60vh] object-contain" /></div>;
-  else if (entry.kind === 'video') preview = <video src={raw} controls className="w-full max-h-[60vh] rounded-xl bg-black" />;
+  else if (entry.kind === 'video') preview = <video src={raw} controls playsInline className="w-full max-h-[60vh] rounded-xl bg-black" />;
   else if (entry.kind === 'audio') preview = <div className="rounded-xl bg-ink-950 p-8 grid place-items-center text-center">
     <span className="text-brand-300 mb-3">{kindIcon('audio', 38)}</span>
-    <p className="text-sm text-slate-300 mb-4">Use Aerie’s persistent player so this shared audio keeps playing while you browse.</p>
+    <p className="text-sm text-slate-300 mb-4">It keeps playing while you look around in Aerie.</p>
     <button className="btn-primary" onClick={() => {
       playTrack({
         id: sharedAudioTrackId(share.id, entry.path),
@@ -136,22 +164,22 @@ function SharedPreview({ share, entry, onClose, onChanged }: {
       onClose();
     }}><Icon.Play size={16} /> Play audio</button>
   </div>;
-  else if (entry.kind === 'pdf') preview = <iframe src={raw} title={entry.name} className="w-full h-[60vh] rounded-xl bg-white" />;
+  else if (entry.kind === 'pdf') preview = <iframe src={raw} title={entry.name} className="w-full h-[60vh] rounded-xl bg-paper" />;
   else preview = <div className="grid place-items-center text-center rounded-xl bg-ink-950 py-14">
     <span className="text-brand-300 mb-3">{kindIcon(entry.kind, 36)}</span>
     <p className="text-white">No inline preview is available.</p>
     <p className="text-sm muted mt-1">Download the file to open it on this device.</p>
   </div>;
 
-  return <Modal open onClose={onClose} title={entry.name} size="xl" footer={<>
+  return <><Modal open onClose={close} backCloses={false} title={entry.name} size="xl" footer={<>
     <button className="btn-secondary" onClick={() => downloadShared(share.id, entry.path)}><Icon.Download size={15} /> Download</button>
-    {editable && textFile && <button className="btn-primary" onClick={save} disabled={saving}>
+    {editable && textFile && <button className="btn-primary" onClick={save} disabled={saving || loading || !!failed}>
       {saving ? <Spinner size={15} /> : <Icon.Check size={15} />} Save
     </button>}
   </>}>
     <div className="flex items-center gap-2 text-xs mb-4">
       <Badge color="slate">{entry.kind}</Badge><span className="muted">{formatBytes(entry.size)}</span>
-      <Badge color={editable ? 'green' : 'cyan'}>{share.permission}</Badge>
+      <Badge color={editable ? 'green' : 'cyan'}>{ACCESS[share.permission]}</Badge>
     </div>
     {preview}
     {versions.length > 0 && <div className="mt-5 border-t border-white/[0.06] pt-4">
@@ -165,7 +193,9 @@ function SharedPreview({ share, entry, onClose, onChanged }: {
         </div>)}
       </div>
     </div>}
-  </Modal>;
+  </Modal>
+  <ConfirmModal open={confirmClose} onClose={() => setConfirmClose(false)} onConfirm={onClose} danger confirmLabel="Discard changes"
+    title="Close without saving?" message="The changes you made to this file are not saved yet." /></>;
 }
 
 function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
@@ -189,14 +219,25 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
 
+  const request = useRef(0);
   const load = useCallback(async () => {
     if (!share.isFolder) return;
+    const current = ++request.current;
     setLoading(true); setError(null);
-    try { setListing(await api.accountShares.list(share.id, path)); }
-    catch (loadError: any) { setError(loadError?.message || 'shared_space_unavailable'); }
-    finally { setLoading(false); }
+    try {
+      const next = await api.accountShares.list(share.id, path);
+      if (current === request.current) setListing(next);
+    } catch (loadError: any) { if (current === request.current) setError(loadError?.message || 'shared_space_unavailable'); }
+    finally { if (current === request.current) setLoading(false); }
   }, [path, share.id, share.isFolder]);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { setQuery(''); }, [path]);
+  // Back goes up one folder, and from the top folder to the list of shares.
+  useBackToClose(true, () => {
+    if (!path) return onBack();
+    setPath(path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
+    return false;
+  });
 
   const rootFile: FileEntry | null = !share.isFolder ? {
     id: share.id, name: share.name, path: '', parent: '', kind: kindFromName(share.name),
@@ -211,7 +252,10 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
     return needle ? source.filter(entry => entry.name.toLowerCase().includes(needle)) : source;
   }, [listing, query]);
 
-  const changed = async () => { await load(); onUpdated(); };
+  // An upload can end after another folder was opened: reload the folder on screen.
+  const latestLoad = useRef(load);
+  latestLoad.current = load;
+  const changed = async () => { await latestLoad.current(); onUpdated(); };
   const createItem = async () => {
     const name = newName.trim();
     if (!name || !creating) return;
@@ -220,21 +264,21 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
       else await api.accountShares.createFile(share.id, path, name);
       setCreating(null); setNewName(''); await changed();
       toast(creating === 'folder' ? 'Shared folder created' : 'Shared file created', 'success');
-    } catch (createError: any) { toast('Could not create item', 'error', createError?.message); }
+    } catch (createError: any) { toast('Could not create item', 'error', reason(createError)); }
   };
   const renameItem = async () => {
     if (!rename || !renameValue.trim()) return;
     try {
       await api.accountShares.rename(share.id, rename.path, renameValue.trim());
       setRename(null); await changed(); toast('Shared item renamed', 'success');
-    } catch (renameError: any) { toast('Could not rename item', 'error', renameError?.message); }
+    } catch (renameError: any) { toast('Could not rename item', 'error', reason(renameError)); }
   };
   const deleteItem = async () => {
     if (!deleting) return;
     try {
       await api.accountShares.remove(share.id, [deleting.path]);
       setDeleting(null); await changed(); toast('Moved to the owner’s Trash', 'success');
-    } catch (deleteError: any) { toast('Could not delete item', 'error', deleteError?.message); }
+    } catch (deleteError: any) { toast('Could not delete item', 'error', reason(deleteError)); }
   };
   const upload = async (files: FileList | null) => {
     if (!files?.length) return;
@@ -242,7 +286,7 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
     try {
       await api.accountShares.upload(share.id, path, Array.from(files), undefined, setUploadPct);
       await changed(); toast('Shared upload complete', 'success');
-    } catch (uploadError: any) { toast('Shared upload failed', 'error', uploadError?.message); }
+    } catch (uploadError: any) { toast('Shared upload failed', 'error', reason(uploadError)); }
     finally { setUploadPct(null); if (uploadRef.current) uploadRef.current.value = ''; }
   };
 
@@ -251,16 +295,16 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
       <button className="icon-btn" onClick={onBack} aria-label="Back to Shared"><Icon.ChevronLeft size={18} /></button>
       <div className="min-w-0 flex-1">
         <h2 className="text-lg font-semibold text-white truncate">{share.name}</h2>
-        <p className="text-xs muted">Shared by {share.owner?.displayName || 'a household member'} · {share.permission}</p>
+        <p className="text-xs muted">Shared by {share.owner?.displayName || 'a household member'}</p>
       </div>
-      <Badge color={editable ? 'green' : 'cyan'}>{editable ? 'Can edit' : 'View only'}</Badge>
+      <Badge color={editable ? 'green' : 'cyan'}>{ACCESS[share.permission]}</Badge>
       <button className="btn-secondary !py-1.5" onClick={() => onLeave(share)}>Leave share</button>
     </div>
 
     {share.isFolder && <>
       <div className="flex items-center gap-2 flex-wrap">
         <div className="relative flex-1 min-w-[12rem]"><Icon.Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input className="form-input !pl-9" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find in this shared folder" aria-label="Find in shared folder" /></div>
+          <input className="input !pl-9" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find in this shared folder" aria-label="Find in shared folder" /></div>
         {editable && <>
           <input ref={uploadRef} type="file" multiple className="hidden" onChange={event => void upload(event.target.files)} />
           <button className="btn-secondary" onClick={() => uploadRef.current?.click()} disabled={uploadPct !== null}><Icon.Upload size={15} /> Upload</button>
@@ -286,7 +330,7 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
               : <span className="w-9 h-9 rounded-lg bg-brand-500/10 text-brand-300 grid place-items-center shrink-0">{kindIcon(entry.kind)}</span>}
             <button className="min-w-0 flex-1 text-left" onClick={() => entry.isFolder ? setPath(entry.path) : setPreview(entry)}>
               <span className="block text-sm text-white truncate">{entry.name}</span>
-              <span className="block text-xs muted">{entry.isFolder ? `${entry.itemCount || 0} items` : formatBytes(entry.size)} · {formatRelative(entry.modifiedAt)}</span>
+              <span className="block text-xs muted">{entry.isFolder ? plural(entry.itemCount || 0, 'item') : formatBytes(entry.size)} · {formatRelative(entry.modifiedAt)}</span>
             </button>
             {!entry.isFolder && <button className="icon-btn" onClick={() => downloadShared(share.id, entry.path)} aria-label={`Download ${entry.name}`}><Icon.Download size={15} /></button>}
             {editable && <>
@@ -300,10 +344,10 @@ function SharedBrowser({ share, onBack, onLeave, onUpdated }: {
     {preview && <SharedPreview share={share} entry={preview} onClose={() => { setPreview(null); if (!share.isFolder) onBack(); }} onChanged={() => void changed()} />}
     <Modal open={!!creating} onClose={() => setCreating(null)} title={creating === 'folder' ? 'New shared folder' : 'New shared file'} size="sm" footer={<>
       <button className="btn-secondary" onClick={() => setCreating(null)}>Cancel</button><button className="btn-primary" onClick={() => void createItem()} disabled={!newName.trim()}>Create</button>
-    </>}><label className="section-title block mb-2" htmlFor="shared-new-name">Name</label><input id="shared-new-name" data-modal-initial-focus className="form-input" value={newName} onChange={event => setNewName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void createItem(); }} /></Modal>
+    </>}><label className="section-title block mb-2" htmlFor="shared-new-name">Name</label><input id="shared-new-name" data-modal-initial-focus className="input" value={newName} onChange={event => setNewName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void createItem(); }} /></Modal>
     <Modal open={!!rename} onClose={() => setRename(null)} title={`Rename ${rename?.name || 'item'}`} size="sm" footer={<>
       <button className="btn-secondary" onClick={() => setRename(null)}>Cancel</button><button className="btn-primary" onClick={() => void renameItem()} disabled={!renameValue.trim()}>Rename</button>
-    </>}><label className="section-title block mb-2" htmlFor="shared-rename">New name</label><input id="shared-rename" data-modal-initial-focus className="form-input" value={renameValue} onChange={event => setRenameValue(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void renameItem(); }} /></Modal>
+    </>}><label className="section-title block mb-2" htmlFor="shared-rename">New name</label><input id="shared-rename" data-modal-initial-focus className="input" value={renameValue} onChange={event => setRenameValue(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void renameItem(); }} /></Modal>
     <ConfirmModal open={!!deleting} onClose={() => setDeleting(null)} onConfirm={() => void deleteItem()} danger confirmLabel="Move to Trash"
       title={`Delete ${deleting?.name || 'item'}?`} message="The item moves to the owner’s Trash, where the owner can recover it." />
   </div>;
@@ -319,17 +363,17 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
   const [owned, setOwned] = useState<AccountShare[]>([]);
   const [active, setActive] = useState<AccountShare | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [query, setQuery] = useState('');
   const [leaving, setLeaving] = useState<AccountShare | null>(null);
   const [revoking, setRevoking] = useState<AccountShare | null>(null);
 
   const refresh = useCallback(async () => {
-    setLoading(true);
     try {
       const [incoming, outgoing] = await Promise.all([api.accountShares.received(), api.accountShares.owned()]);
-      setReceived(incoming); setOwned(outgoing);
-      if (active) setActive(incoming.find(item => item.id === active.id) || null);
-    } catch (error: any) { toast('Could not load household shares', 'error', error?.message); }
+      setReceived(incoming); setOwned(outgoing); setLoadError('');
+      setActive(current => current && (incoming.find(item => item.id === current.id) || null));
+    } catch (error: any) { setLoadError(reason(error)); }
     finally { setLoading(false); }
   }, [active?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { void refresh(); }, [refreshKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -347,16 +391,16 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
       await refresh();
       toast('Household access revoked', 'success');
     }
-    catch (error: any) { toast('Could not revoke access', 'error', error?.message); }
+    catch (error: any) { toast('Could not revoke access', 'error', reason(error)); }
   };
   const changePermission = async (share: AccountShare, permission: AccountSharePermission) => {
     try { await api.accountShares.setPermission(share.id, permission); await refresh(); toast('Access updated', 'success'); }
-    catch (error: any) { toast('Could not update access', 'error', error?.message); }
+    catch (error: any) { toast('Could not update access', 'error', reason(error)); }
   };
   const leave = async () => {
     if (!leaving) return;
     try { await api.accountShares.leave(leaving.id); if (active?.id === leaving.id) setActive(null); setLeaving(null); await refresh(); toast('Shared space removed', 'success'); }
-    catch (error: any) { toast('Could not leave shared space', 'error', error?.message); }
+    catch (error: any) { toast('Could not leave shared space', 'error', reason(error)); }
   };
   const copyPublic = async (share: Share) => {
     const ok = await copyText(`${window.location.origin}/s/${share.id}`);
@@ -371,11 +415,14 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
   if (loading) return <div className="grid place-items-center py-20 text-brand-400"><Spinner size={30} /></div>;
   const incoming = visible(received), outgoing = visible(owned), links = visible(publicShares);
   const nothing = received.length + owned.length + publicShares.length === 0;
-  if (nothing) return <EmptyState icon={<Icon.Share size={28} />} title="Nothing shared yet" subtitle="Share a file with a household member or create a protected public link." />;
+  const retry = <button className="btn-secondary" onClick={() => { setLoading(true); void refresh(); }}><Icon.Refresh size={14} /> Try again</button>;
+  if (nothing && loadError) return <EmptyState icon={<Icon.Warning size={28} />} title="Could not load what is shared" subtitle={loadError} action={retry} />;
+  if (nothing) return <EmptyState icon={<Icon.Share size={28} />} title="Nothing shared yet" subtitle="Share a file with a household member or make a link for someone else." />;
 
   return <div className="space-y-6">
+    {loadError && <div role="alert" className="rounded-xl border border-white/[0.06] p-4 flex items-center gap-3 flex-wrap text-sm text-slate-300"><span className="flex-1">This list may be out of date. {loadError}</span>{retry}</div>}
     <div className="relative max-w-xl"><Icon.Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-      <input className="form-input !pl-9" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find people, files, and shared spaces" aria-label="Search shares" /></div>
+      <input className="input !pl-9" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find people, files, and shared spaces" aria-label="Search shares" /></div>
 
     <section aria-labelledby="shared-with-me-heading">
       <div className="flex items-center justify-between mb-2"><h3 id="shared-with-me-heading" className="section-title">Shared with me</h3><span className="text-xs muted">{received.length}</span></div>
@@ -383,7 +430,7 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
         : <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">{incoming.map(share => <div key={share.id} className="card !p-4 flex flex-col">
           <div className="flex items-start gap-3"><span className="w-10 h-10 rounded-xl bg-brand-500/15 text-brand-300 grid place-items-center shrink-0">{share.isFolder ? <Icon.Folder size={19} /> : <Icon.Doc size={19} />}</span>
             <div className="min-w-0 flex-1"><p className="text-sm font-medium text-white truncate">{share.name}</p><p className="text-xs muted truncate">from {share.owner?.displayName}</p></div>
-            <Badge color={share.permission === 'editor' ? 'green' : 'cyan'}>{share.permission}</Badge></div>
+            <Badge color={share.permission === 'editor' ? 'green' : 'cyan'}>{ACCESS[share.permission]}</Badge></div>
           <div className="mt-4 flex items-center gap-2"><button className="btn-primary !py-1.5 flex-1" disabled={!share.available} onClick={() => setActive(share)}>{share.isFolder ? 'Open' : 'View'}</button>
             <button className="icon-btn" onClick={() => setLeaving(share)} aria-label={`Leave ${share.name}`}><Icon.Close size={15} /></button></div>
           {!share.available && <p className="text-xs text-accent-amber mt-2">Currently unavailable</p>}
@@ -396,7 +443,7 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
         : <div className="card !p-0 overflow-hidden divide-y divide-white/[0.04]">{outgoing.map(share => <div key={share.id} className="flex items-center gap-3 px-3 sm:px-4 py-3">
           <span className="w-9 h-9 rounded-lg grid place-items-center text-white shrink-0" style={{ background: share.recipient?.avatarColor || '#475569' }}>{share.recipient?.displayName?.slice(0, 1).toUpperCase()}</span>
           <button className="min-w-0 flex-1 text-left" onClick={() => share.rootPath && onOpenOwned(share.rootPath)}><span className="block text-sm text-white truncate">{share.name}</span><span className="block text-xs muted truncate">{share.recipient?.displayName} · {share.rootPath}</span></button>
-          <select className="form-select !w-auto !py-1.5 text-xs" value={share.permission} onChange={event => void changePermission(share, event.target.value as AccountSharePermission)} aria-label={`Access for ${share.recipient?.displayName}`}>
+          <select className="input !w-auto !py-1.5 text-xs" value={share.permission} onChange={event => void changePermission(share, event.target.value as AccountSharePermission)} aria-label={`Access for ${share.recipient?.displayName}`}>
             <option value="viewer">Viewer</option><option value="editor">Editor</option>
           </select>
           <button className="icon-btn text-accent-red hover:bg-accent-red/10" onClick={() => setRevoking(share)} aria-label={`Revoke access for ${share.recipient?.displayName}`}><Icon.Trash size={15} /></button>
@@ -406,13 +453,14 @@ export function SharedSpaces({ publicShares, refreshKey = 0, onRevokePublic, onO
     <section aria-labelledby="public-links-heading">
       <div className="flex items-center justify-between mb-2"><h3 id="public-links-heading" className="section-title">Public links</h3><span className="text-xs muted">{publicShares.length}</span></div>
       {links.length === 0 ? <div className="rounded-xl border border-white/[0.06] p-4 text-sm muted">{query ? 'No matching public links.' : 'No public links are active.'}</div>
-        : <div className="card !p-0 overflow-hidden divide-y divide-white/[0.04]">{links.map(share => <div key={share.id} className="flex items-center gap-3 px-3 sm:px-4 py-3">
+        : <div className="card !p-0 overflow-hidden divide-y divide-white/[0.04]">{links.map(share => { const expired = !!share.expiresAt && Date.parse(share.expiresAt) <= Date.now(); return <div key={share.id} className="flex items-center gap-3 px-3 sm:px-4 py-3">
           <span className="w-9 h-9 rounded-lg bg-white/[0.05] text-slate-300 grid place-items-center"><Icon.Link size={16} /></span>
-          <button className="min-w-0 flex-1 text-left" onClick={() => onOpenOwned(share.path)}><span className="block text-sm text-white truncate">{share.name}</span><span className="block text-xs muted truncate">{share.path}</span></button>
+          <button className="min-w-0 flex-1 text-left" onClick={() => onOpenOwned(share.path)}><span className="block text-sm text-white truncate">{share.name}</span><span className="block text-xs muted truncate">{share.expiresAt && `${expired ? 'Expired' : 'Until'} ${formatDate(share.expiresAt)} · `}{share.path}</span></button>
+          {expired && <Badge color="slate">Expired</Badge>}
           {share.hasPassword && <Badge color="amber">Password</Badge>}
-          <button className="icon-btn" onClick={() => void copyPublic(share)} aria-label={`Copy link for ${share.name}`}><Icon.Copy size={15} /></button>
+          {!expired && <button className="icon-btn" onClick={() => void copyPublic(share)} aria-label={`Copy link for ${share.name}`}><Icon.Copy size={15} /></button>}
           <button className="icon-btn text-accent-red hover:bg-accent-red/10" onClick={() => void onRevokePublic(share.id)} aria-label={`Revoke link for ${share.name}`}><Icon.Trash size={15} /></button>
-        </div>)}</div>}
+        </div>; })}</div>}
     </section>
 
     <ConfirmModal open={!!leaving} onClose={() => setLeaving(null)} onConfirm={() => void leave()} danger confirmLabel="Leave share"

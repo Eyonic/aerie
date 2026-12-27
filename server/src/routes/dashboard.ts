@@ -92,11 +92,12 @@ r.get('/', async (req: AuthedRequest, res) => {
     photosEnabled ? safe(Promise.resolve(recentNativePhotos(user.id, 12)), [] as any[]) : Promise.resolve([]),
     videoEnabled ? safe(buildContinueWatching(user.id), [] as any[]) : Promise.resolve([]),
     audiobooksEnabled ? safe(buildContinueListening(user.id), [] as any[]) : Promise.resolve([]),
-    safe(serviceStatuses(), [] as any[]),
-    safe(systemHealth(), null as any),
-    safe(backupStatuses(), [] as any[]),
+    req.query.summary === '1' ? Promise.resolve([]) : safe(serviceStatuses(), [] as any[]),
+    req.query.summary === '1' ? Promise.resolve(null) : safe(systemHealth(), null as any),
+    req.query.summary === '1' ? Promise.resolve([]) : safe(backupStatuses(), [] as any[]),
   ]);
   const { recentFiles, storageUsage } = fileSummary;
+  const isAdmin = user.role === 'admin';
 
   const aiJobs = db.prepare('SELECT * FROM jobs WHERE user_id=? ORDER BY created_at DESC LIMIT 6').all(user.id) as any[];
   const genImages = db.prepare('SELECT * FROM generated_images WHERE user_id=? ORDER BY created_at DESC LIMIT 6').all(user.id) as any[];
@@ -111,11 +112,12 @@ r.get('/', async (req: AuthedRequest, res) => {
     continueListening,
     aiJobs: aiJobs.map(j => ({ id: j.id, type: j.type, status: j.status, prompt: j.prompt, progress: j.progress, createdAt: j.created_at, finishedAt: j.finished_at, resultUrls: j.result_urls ? JSON.parse(j.result_urls) : [] })),
     generatedImages: genImages.map(g => ({ id: g.id, prompt: g.prompt, url: `/api/images/file/${g.filename}`, thumbUrl: `/api/images/thumb/${g.filename}?w=640`, createdAt: g.created_at, width: g.width, height: g.height, workflow: g.workflow })),
-    backups,
+    // Members get status only: no internal service URLs, no backup sizes/notes.
+    backups: isAdmin ? backups : backups.map((b: any) => ({ key: b.key, name: b.name, lastRun: b.lastRun, success: b.success })),
     health,
-    services,
+    services: isAdmin ? services : services.map(({ url: _url, ...rest }: any) => rest),
     devices: devices.map(d => ({ id: d.id, name: d.name, type: d.type, lastSeen: d.last_seen, backupStatus: d.backup_status, trusted: !!d.trusted })),
-    phoneBackup: { lastBackup: recentPhotos[0]?.takenAt || null, pending: 0, status: recentPhotos.length ? 'completed' : 'idle' },
+    phoneBackup: { lastBackup: null, pending: null, status: 'unknown' },
     notifications: notifications.map(n => ({ id: n.id, ts: n.ts, title: n.title, body: n.body, level: n.level, read: !!n.read, link: n.link })),
   });
 });

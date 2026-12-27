@@ -57,9 +57,19 @@ if [ "${1:-http}" = "ssl" ] && [ -n "$CERTDIR" ]; then
   # look up NPM certificate row id matching this domain, if present
   CID=$(sqlite3 "$DB" "SELECT id FROM certificate WHERE domain_names LIKE '%$DOMAIN%' AND is_deleted=0 LIMIT 1;" 2>/dev/null || true)
   CERT_ID="${CID:-0}"
+  # HTTP/2 + HTTP/3: many parallel artwork/API requests share one connection
+  # instead of the browser's six HTTP/1.1 connections. HTTP/3 needs UDP 443
+  # published on the NPM container (and forwarded by the router); `reuseport`
+  # may appear on only one server per port, so only this host claims QUIC.
+  # No ssl_early_data: 0-RTT requests can be replayed.
   SSL_BLOCK=$(cat <<SSL
   listen 443 ssl;
   listen [::]:443 ssl;
+  listen 443 quic reuseport;
+  listen [::]:443 quic reuseport;
+  http2 on;
+  http3 on;
+  add_header Alt-Svc 'h3=":443"; ma=86400' always;
   include conf.d/include/ssl-ciphers.conf;
   ssl_certificate /etc/letsencrypt/live/$CERTDIR/fullchain.pem;
   ssl_certificate_key /etc/letsencrypt/live/$CERTDIR/privkey.pem;

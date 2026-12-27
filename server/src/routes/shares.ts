@@ -18,6 +18,8 @@ import * as accountShares from '../services/account-shares.js';
 import * as writes from '../services/storage-write.js';
 import { cachedWebp, imageWidth } from '../services/image-cache.js';
 import { markFileCatalogStale } from '../services/file-catalog.js';
+import { neutraliseUserContent } from '../lib/safe-send.js';
+import { FILE_DOWNLOAD_TTL_MS, mintFileDownloadTicket } from '../services/file-download.js';
 import {
   boundedDiskStorage, claimUploadIngress, releaseIngress, reserveUploadIngress, withUploadIngressCleanup,
 } from '../services/upload-ingress.js';
@@ -27,7 +29,7 @@ const SHARE_COOKIE = 'aerie_share';
 const attempts = new Map<string, { count: number; resetAt: number }>();
 const accountUploadTmp = path.join(config.filesRoot, '.uploads-tmp');
 fs.mkdirSync(accountUploadTmp, { recursive: true });
-const accountUpload = multer({ storage: boundedDiskStorage(accountUploadTmp), limits: {
+const accountUpload = multer({ storage: boundedDiskStorage(accountUploadTmp), defParamCharset: 'utf8', limits: {
   files: 100, fields: 200, parts: 301, fieldNameSize: 100, fieldSize: 16 * 1024,
 } });
 
@@ -55,8 +57,11 @@ function assertAvailable(share: any): void {
 
 function sendError(res: any, error: any) {
   const status = Number(error?.status) || 404;
+  // Only deliberate machine codes reach anonymous visitors; filesystem and
+  // programmer errors carry absolute server paths in their message.
+  const code = Number(error?.status) && /^[a-z][a-z0-9_]{1,100}$/i.test(String(error?.message || '')) ? String(error.message) : 'not_found';
   // A globally-disabled sharing feature should not disclose existing links.
-  res.status(error?.message === 'public_sharing_disabled' ? 404 : status).json({ error: error?.message || 'not_found' });
+  res.status(code === 'public_sharing_disabled' ? 404 : status).json({ error: code });
 }
 
 function requestIp(req: any): string {
@@ -73,6 +78,19 @@ function checkUnlockRate(req: any, shareId: string): void {
   }
   item.count++;
   if (item.count > 10) throw Object.assign(new Error('too_many_attempts'), { status: 429 });
+}
+
+// A video player asks for one file in many pieces. Those count as one download per
+// hour, whichever piece comes first, so no way of asking keeps a download out of the log.
+const partialDownloads = new Map<string, number>();
+function isNewDownload(req: any, shareId: string, selected: string): boolean {
+  if (!req.get('range')) return true;
+  const now = Date.now();
+  const key = `${requestIp(req)}:${shareId}:${selected}`;
+  if ((partialDownloads.get(key) || 0) > now) return false;
+  if (partialDownloads.size >= 5000) partialDownloads.clear();
+  partialDownloads.set(key, now + 3600_000);
+  return true;
 }
 
 function shareSession(req: any, share: any): boolean {
@@ -96,8 +114,8 @@ function setShareSession(req: any, res: any, share: any) {
 }
 
 function ownerFor(share: any): any {
-  const owner = db.prepare('SELECT id,username FROM users WHERE id=? AND disabled_at IS NULL').get(share.user_id) as any;
-  if (!owner) throw Object.assign(new Error('not_found'), { status: 404 });
+  const owner = db.prepare('SELECT * FROM users WHERE id=? AND disabled_at IS NULL').get(share.user_id) as any;
+  if (!owner || rowToUser(owner).features?.files === false) throw Object.assign(new Error('not_found'), { status: 404 });
   return owner;
 }
 
@@ -118,12 +136,13 @@ function selectedPath(share: any, requested: unknown): string {
   return selected;
 }
 
-async function publicInfo(share: any) {
+async function publicInfo(share: any, unlocked: boolean) {
   const { stat } = await shareStat(share);
+  // A file name can be private too: it stays hidden until the password is given.
   return {
-    id: share.id, name: share.name, hasPassword: !!share.password_hash,
+    id: share.id, name: unlocked ? share.name : '', hasPassword: !!share.password_hash,
     permission: 'view', allowDownload: !!share.allow_download,
-    isFolder: stat.isDirectory(), sizeBytes: stat.isFile() ? stat.size : null,
+    isFolder: stat.isDirectory(), sizeBytes: unlocked && stat.isFile() ? stat.size : null,
     expiresAt: share.expires_at,
   };
 }
@@ -134,7 +153,7 @@ r.get('/public/:id', async (req, res) => {
     const share = publicShare(req.params.id);
     assertAvailable(share);
     res.setHeader('Cache-Control', 'no-store');
-    res.json(await publicInfo(share));
+    res.json(await publicInfo(share, shareSession(req, share)));
   } catch (error) { sendError(res, error); }
 });
 
@@ -153,7 +172,7 @@ r.post('/public/:id/open', async (req, res) => {
     setShareSession(req, res, share);
     audit(share.user_id, 'public', 'share_unlocked', share.id, requestIp(req));
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, ...(await publicInfo(share)) });
+    res.json({ ok: true, ...(await publicInfo(share, true)) });
   } catch (error) { sendError(res, error); }
 });
 
@@ -190,7 +209,9 @@ r.get('/public/:id/download', async (req, res) => {
     const selected = selectedPath(share, req.query.path);
     const { real, stat } = await storage.statRealAsync(owner.username, selected);
     if (!stat.isFile()) return res.status(400).json({ error: 'is_folder' });
-    audit(share.user_id, 'public', 'share_downloaded', share.id, requestIp(req), { path: selected });
+    if (isNewDownload(req, share.id, selected)) {
+      audit(share.user_id, 'public', 'share_downloaded', share.id, requestIp(req), { path: selected });
+    }
     res.setHeader('Cache-Control', 'private, no-store');
     res.download(real, path.posix.basename(selected));
   } catch (error) { sendError(res, error); }
@@ -354,7 +375,7 @@ r.post('/account', async (req: AuthedRequest, res, next) => {
     });
     notify(recipient.id, `${owner.displayName} shared “${path.posix.basename(rootPath)}”`,
       permission === 'editor' ? 'You can view and edit this shared space.' : 'You can view this shared space.',
-      'info', '/files?tab=shared');
+      'info', '/files?tab=shared', { category: 'shares', actorId: owner.id });
     res.status(201).json({
       id, name: path.posix.basename(rootPath), rootPath, permission,
       isFolder: stat.isDirectory(), sizeBytes: stat.isFile() ? stat.size : null,
@@ -380,7 +401,7 @@ r.patch('/account/:id', (req: AuthedRequest, res, next) => {
     });
     notify(grant.recipientUserId, `Access to “${path.posix.basename(grant.rootPath)}” changed`,
       permission === 'editor' ? 'You can now edit this shared space.' : 'This shared space is now view-only.',
-      'info', '/files?tab=shared');
+      'info', '/files?tab=shared', { category: 'shares', push: false });
     res.json({ ok: true, permission });
   } catch (error) { next(error); }
 });
@@ -394,7 +415,7 @@ r.delete('/account/:id', (req: AuthedRequest, res, next) => {
       shareId: grant.id, recipientUserId: grant.recipientUserId, permission: grant.permission,
     });
     notify(grant.recipientUserId, `Access to “${path.posix.basename(grant.rootPath)}” was removed`,
-      'The owner revoked this household share.', 'info', '/files?tab=shared');
+      'The owner revoked this household share.', 'info', '/files?tab=shared', { category: 'shares', push: false });
     res.json({ ok: true });
   } catch (error) { next(error); }
 });
@@ -406,7 +427,7 @@ r.delete('/account/:id/leave', (req: AuthedRequest, res, next) => {
       WHERE id=? AND recipient_user_id=? AND revoked_at IS NULL`).run(access.grant.id, req.user!.id);
     accountAudit(req, access, 'account_share_left', access.grant.rootPath);
     notify(access.owner.id, `${req.user!.displayName} left “${path.posix.basename(access.grant.rootPath)}”`,
-      'Their household access was removed.', 'info', '/files?tab=shared');
+      'Their household access was removed.', 'info', '/files?tab=shared', { category: 'shares', push: false });
     res.json({ ok: true });
   } catch (error) { next(error); }
 });
@@ -432,7 +453,25 @@ r.get('/account/:id/raw', async (req: AuthedRequest, res, next) => {
       accountAudit(req, access, 'shared_file_downloaded', ownerPath, { relativePath });
       return res.download(real, path.posix.basename(ownerPath));
     }
+    neutraliseUserContent(res, ownerPath);
     res.sendFile(real);
+  } catch (error) { next(error); }
+});
+
+r.post('/account/:id/download-link', async (req: AuthedRequest, res, next) => {
+  try {
+    const access = accountAccess(req);
+    const { ownerPath, relativePath } = accountShares.ownerPathForGrant(access.grant, req.body?.path);
+    const { stat } = await storage.statRealAsync(access.owner.username, ownerPath);
+    if (!stat.isFile()) return res.status(400).json({ error: 'is_folder' });
+    const filename = path.posix.basename(ownerPath);
+    const ticket = mintFileDownloadTicket(relativePath, req.user!.id, Date.now(), { shareId: access.grant.id });
+    accountAudit(req, access, 'shared_file_downloaded', ownerPath, { relativePath });
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      url: `/api/files/dl/${ticket}/${encodeURIComponent(filename)}`,
+      filename, sizeBytes: stat.size, expiresInSec: Math.floor(FILE_DOWNLOAD_TTL_MS / 1000),
+    });
   } catch (error) { next(error); }
 });
 

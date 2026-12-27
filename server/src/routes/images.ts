@@ -12,16 +12,28 @@ import crypto from 'node:crypto';
 import * as writes from '../services/storage-write.js';
 import { validateVirtualPath } from '../lib/validation.js';
 import { saveGeneratedImages } from '../services/generated-media.js';
+import { recentImageJobs, trackInteractiveImageJob } from '../services/image-jobs.js';
 
 const r = Router();
+
+// Without a status of its own a time-out reaches the page as a nameless server error.
+function readable(error: any) {
+  return error?.message === 'comfyui timeout' ? Object.assign(new Error('image_timeout'), { status: 504 }) : error;
+}
 
 r.get('/status', async (_req, res) => {
   const { status } = await import('../services/gpu.js');
   res.json({ available: await sd.available(), gpu: status() });
 });
 
+r.get('/active', (req: AuthedRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(recentImageJobs(req.user!.id));
+});
+
 r.get('/gallery', (req: AuthedRequest, res) => {
-  const rows = db.prepare('SELECT * FROM generated_images WHERE user_id=? ORDER BY created_at DESC LIMIT 200').all(req.user!.id) as any[];
+  const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+  const rows = db.prepare('SELECT * FROM generated_images WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT 200 OFFSET ?').all(req.user!.id, offset) as any[];
   res.json(rows.map(g => ({
     id: g.id, prompt: g.prompt, url: `/api/images/file/${g.filename}`, thumbUrl: `/api/images/thumb/${g.filename}?w=640`,
     createdAt: g.created_at, width: g.width, height: g.height, workflow: g.workflow,
@@ -72,10 +84,17 @@ r.post('/generate', async (req: AuthedRequest, res, next) => {
     const cleanCfg = Math.min(30, Math.max(0, Number(cfgScale) || 7));
     const cleanBatch = Math.min(4, Math.max(1, Math.floor(Number(batch) || 1)));
     audit(req.user!.id, req.user!.username, 'ai_image_generated', cleanPrompt.slice(0, 200));
-    const images = await sd.txt2img({ prompt: cleanPrompt, negativePrompt: String(negativePrompt || '').slice(0, 4000),
-      width: cleanWidth, height: cleanHeight, steps: cleanSteps, cfgScale: cleanCfg, batch: cleanBatch });
-    const saved = await saveGeneratedImages(req.user!, cleanPrompt, images, cleanWidth, cleanHeight, 'txt2img');
-    notify(req.user!.id, 'AI image ready', `Generated ${saved.length} image(s)`, 'success', '/ai-images');
+    // Tracked so a long render shows up in the Action Centre like assistant-queued ones do.
+    const job = trackInteractiveImageJob(req.user!.id, cleanPrompt, {
+      count: cleanBatch, ...(/^[\w-]{8,64}$/.test(String(req.body?.key || '')) ? { key: String(req.body.key) } : {}) });
+    let saved: Awaited<ReturnType<typeof saveGeneratedImages>>;
+    try {
+      const images = await sd.txt2img({ prompt: cleanPrompt, negativePrompt: String(negativePrompt || '').slice(0, 4000),
+        width: cleanWidth, height: cleanHeight, steps: cleanSteps, cfgScale: cleanCfg, batch: cleanBatch, onStart: job.started });
+      saved = await saveGeneratedImages(req.user!, cleanPrompt, images, cleanWidth, cleanHeight, 'txt2img');
+    } catch (error) { job.fail(error, !res.destroyed); throw readable(error); }
+    job.done(saved.map(item => item.url));
+    notify(req.user!.id, 'AI image ready', `Generated ${saved.length} image(s)`, 'success', '/ai-images', { category: 'jobs' });
     res.json({ images: saved });
   } catch (e) { next(e); }
 });
@@ -92,9 +111,14 @@ r.post('/edit', async (req: AuthedRequest, res, next) => {
     const cleanWidth = Math.round(Math.min(2048, Math.max(256, Number(width) || 768)) / 64) * 64;
     const cleanHeight = Math.round(Math.min(2048, Math.max(256, Number(height) || 768)) / 64) * 64;
     audit(req.user!.id, req.user!.username, 'ai_edit_applied', cleanPrompt.slice(0, 200));
-    const images = await sd.img2img(initImage, { prompt: cleanPrompt, maskB64: maskImage,
-      denoising: Math.min(1, Math.max(0, Number(denoising) || 0.65)), width: cleanWidth, height: cleanHeight });
-    const saved = await saveGeneratedImages(req.user!, cleanPrompt, images, cleanWidth, cleanHeight, maskImage ? 'inpaint' : 'img2img');
+    const job = trackInteractiveImageJob(req.user!.id, cleanPrompt);
+    let saved: Awaited<ReturnType<typeof saveGeneratedImages>>;
+    try {
+      const images = await sd.img2img(initImage, { prompt: cleanPrompt, maskB64: maskImage,
+        denoising: Math.min(1, Math.max(0, Number(denoising) || 0.65)), width: cleanWidth, height: cleanHeight, onStart: job.started });
+      saved = await saveGeneratedImages(req.user!, cleanPrompt, images, cleanWidth, cleanHeight, maskImage ? 'inpaint' : 'img2img');
+    } catch (error) { job.fail(error, !res.destroyed); throw readable(error); }
+    job.done(saved.map(item => item.url));
     res.json({ images: saved });
   } catch (e) { next(e); }
 });

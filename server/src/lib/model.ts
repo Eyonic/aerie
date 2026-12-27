@@ -28,6 +28,8 @@ export interface User {
   avatarUrl: string | null;         // uploaded profile picture, or null (use colour+initials)
   storageQuotaBytes: number | null; // null = unlimited
   aiMode: AiMode;
+  aiModeMax?: AiMode | null;        // admin ceiling; null = no ceiling set
+  twoFactorEnabled?: boolean;
   features?: UserFeatures;
   disabledAt: string | null;
   createdAt: string;
@@ -62,6 +64,9 @@ export interface FileEntry {
 }
 
 export interface FileListing {
+  total?: number;
+  offset?: number;
+  limit?: number;
   path: string;
   parent: string | null;
   breadcrumbs: { name: string; path: string }[];
@@ -95,9 +100,12 @@ export interface MediaItem {
   seriesName?: string;
   seasonNumber?: number;
   episodeNumber?: number;
+  episodeNumberEnd?: number;
+  seasonId?: string;
   albumArtist?: string;
   album?: string;
   albumId?: string;
+  artistId?: string;      // AlbumArtists[0].Id — album/song → artist click-through
   replayGain?: {
     trackDb?: number;
     albumDb?: number;
@@ -125,6 +133,8 @@ export interface NativePhoto {
   lat: number | null;
   lon: number | null;
   favorite: boolean;
+  /** File mtime (ms) from the index: changes when the photo is replaced, so clients can version thumbnail URLs. */
+  mtime?: number;
 }
 
 export interface PhotoAlbum {
@@ -132,6 +142,8 @@ export interface PhotoAlbum {
   name: string;
   description: string;
   coverPath: string | null;
+  /** Changes when the cover file is replaced (thumbnail cache busting). */
+  coverVersion?: string | null;
   itemCount: number;
   createdAt: string;
   updatedAt: string;
@@ -151,9 +163,32 @@ export interface Book {
   currentTimeSec?: number;
   numChapters?: number;
   mediaType: 'book' | 'podcast';
+  /** When the book was added to the library (ms). */
+  addedAt?: number;
 }
 
 export interface Chapter { id: number; title: string; start: number; end: number; }
+
+/** One downloaded podcast episode. It has its own audio file and its own place. */
+export interface PodcastEpisode {
+  id: string;
+  title: string;
+  ino: string;
+  mimeType: string;
+  durationSec?: number;
+  /** When the episode came out (ms). */
+  publishedAt?: number;
+  progressPct?: number;
+  currentTimeSec?: number;
+}
+
+/** A show in the list, with the episode its play button starts. */
+export interface PodcastShow extends Book {
+  episodeCount: number;
+  episode?: PodcastEpisode;
+  /** That episode is the newest one of the show. */
+  episodeIsNewest?: boolean;
+}
 
 // ---------- Documents & Spreadsheets ----------
 export interface DocMeta {
@@ -280,6 +315,8 @@ export interface BackupStatus {
 
 export interface BackupConfiguration {
   retention: number;
+  running?: boolean;
+  lastFailure?: { at: string; error: string } | null;
   nightly: {
     enabled: boolean;
     localTime: string;
@@ -344,7 +381,7 @@ export interface DashboardData {
   health: SystemHealth;
   services: ServiceStatus[];
   devices: Device[];
-  phoneBackup: { lastBackup: string | null; pending: number; status: string };
+  phoneBackup: { lastBackup: string | null; pending: number | null; status: string };
   notifications: Notification[];
 }
 
@@ -362,6 +399,7 @@ export interface SearchResult {
 }
 
 export interface SearchResponse {
+  unavailable?: string[];
   query: string;
   groups: { kind: string; label: string; results: SearchResult[] }[];
   contentIndex?: {

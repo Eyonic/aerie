@@ -4,7 +4,6 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import mime from 'mime-types';
 import { db } from '../lib/db.js';
 import type { FileEntry, FileKind } from '../lib/model.js';
 import * as storage from './storage.js';
@@ -259,7 +258,7 @@ async function scanFilesystem(user: FileCatalogUser, scanId: string): Promise<nu
         name_length: Array.from(nameFolded).length,
         extension,
         kind: storage.kindOf(name, isFolder),
-        mime: (mime.lookup(name) || (isFolder ? 'inode/directory' : 'application/octet-stream')) as string,
+        mime: storage.mimeOf(name, isFolder),
         size: isFolder ? 0 : Number(stat.size),
         mtime_ms: finiteTime(stat.mtimeMs),
         birthtime_ms: finiteTime(stat.birthtimeMs),
@@ -290,9 +289,12 @@ async function runRefresh(user: FileCatalogUser): Promise<FileCatalogRefreshResu
     db.transaction(() => {
       const deletion = db.prepare('DELETE FROM file_catalog WHERE user_id=? AND scan_id<>?').run(user.id, scanId);
       removed = Number(deletion.changes || 0);
+      // A write that landed while this scan ran may be missing from it: keep
+      // the catalog marked stale so the next reader triggers another pass.
       db.prepare(`UPDATE file_catalog_state SET
-        last_completed_ms=?,status='ready',last_error=NULL,file_count=?
-        WHERE user_id=?`).run(completedAt, scanned, user.id);
+        last_completed_ms=?,status='ready',last_error=NULL,file_count=?,
+        invalidated_at_ms=CASE WHEN invalidated_at_ms>=? THEN ? ELSE invalidated_at_ms END
+        WHERE user_id=?`).run(completedAt, scanned, startedAt, completedAt + 1, user.id);
     })();
     return {
       userId: user.id,
@@ -342,6 +344,74 @@ export async function ensureFileCatalog(
   if (!completedAt || options.waitForRefresh === true) return refresh;
   void refresh.catch(() => { /* prior complete catalog remains usable */ });
   return resultFromState(user.id, state, true);
+}
+
+/**
+ * Incrementally record one just-written file so stale-while-revalidate readers
+ * (Documents list, recent files) show it before the background rescan lands.
+ * Best effort: the next full scan reconciles everything anyway.
+ */
+export async function upsertFileCatalogFile(user: FileCatalogUser, virtual: string): Promise<void> {
+  try {
+    if (!Number.isSafeInteger(user.id) || user.id <= 0 || !stateFor(user.id)?.last_completed_ms) return;
+    const vpath = path.posix.normalize('/' + String(virtual || '').replace(/^\/+/, ''));
+    const name = path.posix.basename(vpath);
+    if (!name || vpath.split('/').some(part => part.startsWith('.'))) return;
+    const absolute = await storage.resolveAsync(user.username, vpath);
+    const stat = await fsp.lstat(absolute);
+    if (!stat.isFile()) return;
+    const nameFolded = folded(name);
+    // Reuse the latest scan id so a scan that completes concurrently keeps it.
+    const scan = db.prepare('SELECT scan_id FROM file_catalog WHERE user_id=? LIMIT 1').get(user.id) as any;
+    writeBatch(user.id, [{
+      path: vpath,
+      parent: path.posix.dirname(vpath),
+      name,
+      name_folded: nameFolded,
+      name_length: Array.from(nameFolded).length,
+      extension: path.extname(name).slice(1).toLocaleLowerCase('en-US'),
+      kind: storage.kindOf(name, false),
+      mime: storage.mimeOf(name, false),
+      size: Number(stat.size),
+      mtime_ms: finiteTime(stat.mtimeMs),
+      birthtime_ms: finiteTime(stat.birthtimeMs),
+      is_folder: 0,
+      scan_id: String(scan?.scan_id || crypto.randomUUID()),
+    }]);
+  } catch { /* the background refresh will pick it up */ }
+}
+
+// Everything inside a folder sorts between "folder/" and "folder0" ("0" follows
+// "/"). A range uses the path index; substr() would read the whole catalog for
+// every item of a large selection.
+const inside = (folder: string): [string, string] => [folder + '/', folder + '0'];
+const MOVE_LIMIT = 5000;
+
+/** Drop a deleted path (and what was in it) so Recent does not offer dead files. */
+export function removeFileCatalogPath(userId: number, virtual: string): void {
+  try { db.transaction(() => {
+    db.prepare('DELETE FROM file_catalog WHERE user_id=? AND path=?').run(userId, virtual);
+    db.prepare('DELETE FROM file_catalog WHERE user_id=? AND path>=? AND path<?').run(userId, ...inside(virtual));
+  })(); } catch { /* the background refresh will pick it up */ }
+}
+
+/** Follow a move or rename; the next full scan adds the moved folder itself.
+ * A very large folder waits for that scan, which works in small batches. */
+export function moveFileCatalogPath(userId: number, from: string, to: string): void {
+  try { db.transaction(() => {
+    const { count } = db.prepare(`SELECT COUNT(*) count FROM (SELECT 1 FROM file_catalog
+      WHERE user_id=? AND path>=? AND path<? LIMIT ?)`).get(userId, ...inside(from), MOVE_LIMIT + 1) as { count: number };
+    if (count > MOVE_LIMIT) return;
+    removeFileCatalogPath(userId, to);
+    db.prepare('DELETE FROM file_catalog WHERE user_id=? AND path=?').run(userId, from);
+    db.prepare(`UPDATE file_catalog SET path=?||substr(path,length(?)+1), parent=?||substr(parent,length(?)+1)
+      WHERE user_id=? AND path>=? AND path<?`).run(to, from, to, from, userId, ...inside(from));
+  })(); } catch { /* the background refresh will pick it up */ }
+}
+
+/** Last time a write marked this user's catalog stale (0 when never). */
+export function fileCatalogInvalidatedAt(userId: number): number {
+  return Number(stateFor(userId)?.invalidated_at_ms || 0);
 }
 
 /** Mark prior results stale without discarding them. */
@@ -519,6 +589,19 @@ export function searchFileCatalog(
       ORDER BY c.name_folded,c.path LIMIT ?`)
       .all(userId, first, first + '\u{10ffff}', ...filterParams, MAX_FUZZY_CANDIDATES) as CatalogRow[];
     addCandidates(candidates, prefixRows);
+  }
+
+  // Scripts written without spaces (CJK, Thai) have no word starts for the
+  // prefix indexes above, so "テスト" never reached "日本語テスト.txt". A bounded
+  // substring scan supplies those candidates.
+  if (/[^\u0000-\u024f]/.test(normalized) && candidates.size < MAX_FUZZY_CANDIDATES) {
+    const pattern = `%${normalized.replace(/[\\%_]/g, match => `\\${match}`)}%`;
+    const substringRows = db.prepare(`SELECT c.path,c.parent,c.name,c.extension,c.kind,c.mime,c.size,
+      c.mtime_ms,c.birthtime_ms,c.is_folder FROM file_catalog c
+      WHERE c.user_id=? AND c.name_folded LIKE ? ESCAPE '\\'${filterSql}
+      ORDER BY c.name_folded,c.path LIMIT ?`)
+      .all(userId, pattern, ...filterParams, MAX_FUZZY_CANDIDATES - candidates.size) as CatalogRow[];
+    addCandidates(candidates, substringRows);
   }
 
   // A misspelling in the first character cannot use the prefix index. A

@@ -61,6 +61,7 @@ export const Icon = {
   Desktop: Ic(<><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></>),
   Phone: Ic(<><rect x="6" y="2" width="12" height="20" rx="2.5" /><path d="M10.5 18h3" /></>),
   Clock: Ic(<><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>),
+  Steps: Ic(<><path d="M4 21V4M4 4h11l-2 4 2 4H4" /><path d="M9 21c3-1 4-4 7-4s3 2 5 2" /></>),
   Cloud: Ic(<><path d="M7 18a5 5 0 0 1-1-9.9A6 6 0 0 1 18 8a4.5 4.5 0 0 1-1 9z" /></>),
   // Aerie brand mark — a sword planted in a mountain range.
   Logo: Ic(<><path d="M2 20 L8.5 9 L12 14 L15.5 8 L22 20 Z" /><path d="M12 2.5 V17.5" /><path d="M9.4 14 H14.6" /><circle cx="12" cy="19" r="1.1" /></>),
@@ -69,12 +70,14 @@ export const Icon = {
   Wifi: Ic(<><path d="M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01" /></>),
   Cpu: Ic(<><rect x="6" y="6" width="12" height="12" rx="2" /><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2" /></>),
   Copy: Ic(<><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>),
+  Smile: Ic(<><circle cx="12" cy="12" r="9" /><path d="M8 14a4 4 0 0 0 8 0M8 9h.01M16 9h.01" /></>),
   Eye: Ic(<><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></>),
   Link: Ic(<><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1" /></>),
   Refresh: Ic(<><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" /></>),
   Filter: Ic(<><path d="M3 5h18l-7 8v6l-4-2v-4z" /></>),
   Heart: ({ size = 20, filled, ...p }: P & { filled?: boolean }) => (<svg width={size} height={size} viewBox="0 0 24 24" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" {...p}><path d="M12 21C5.5 16.5 3 13 3 9a4.5 4.5 0 0 1 9-1 4.5 4.5 0 0 1 9 1c0 4-2.5 7.5-9 12z" /></svg>),
   Send: Ic(<><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z" /></>),
+  Maximize: Ic(<><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3" /></>),
   Crop: Ic(<><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" /></>),
 };
 

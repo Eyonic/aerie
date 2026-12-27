@@ -3,11 +3,23 @@ import { login, authMiddleware, csrfProtection, findUserById, verifyAccountToken
 import { audit, db } from '../lib/db.js';
 import { acceptInvite, inspectInvite } from '../services/user-invites.js';
 import { config } from '../config.js';
+import { closeStreams } from '../services/events.js';
 
 const r = Router();
 const loginAttempts = new Map<string, { failures: number; blockedUntil: number; lastAt: number }>();
 const ipLoginAttempts = new Map<string, { failures: number; blockedUntil: number; lastAt: number }>();
 const MAX_ATTEMPT_KEYS = 10_000;
+// Failures are only recorded after bcrypt (~250 ms), so a parallel burst would
+// all pass the block check first. In-flight attempts count as provisional
+// failures: a key never has more guesses running than it has failures left.
+const inFlightLogins = new Map<string, number>();
+function inFlightRoom(attempts: typeof loginAttempts, key: string, flightKey: string, threshold: number): boolean {
+  return (inFlightLogins.get(flightKey) || 0) < Math.max(1, threshold - (attempts.get(key)?.failures || 0));
+}
+function trackInFlight(flightKey: string, delta: 1 | -1) {
+  const count = (inFlightLogins.get(flightKey) || 0) + delta;
+  if (count > 0) inFlightLogins.set(flightKey, count); else inFlightLogins.delete(flightKey);
+}
 
 function clientIp(req: any): string { return String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 100); }
 function attemptKey(req: any, username: unknown): string {
@@ -112,9 +124,18 @@ r.post('/login', sameOriginPublicWrite, requireJsonPublicWrite, async (req, res,
     res.setHeader('Retry-After', String(Math.ceil(wait / 1000)));
     return res.status(429).json({ error: 'login_rate_limited', retryAfterSeconds: Math.ceil(wait / 1000) });
   }
-  const result = await login(String(username || ''), String(password || ''), ip, code ? String(code) : undefined, {
-    name: String(deviceName || 'Web browser'), type: String(deviceType || 'web'), userAgent: req.get('user-agent') || '',
-  });
+  const flightKeys = [`account:${key}`, `ip:${ip}`];
+  if (!inFlightRoom(loginAttempts, key, flightKeys[0], 5) || !inFlightRoom(ipLoginAttempts, ip, flightKeys[1], 25)) {
+    res.setHeader('Retry-After', '1');
+    return res.status(429).json({ error: 'login_rate_limited', retryAfterSeconds: 1 });
+  }
+  for (const flightKey of flightKeys) trackInFlight(flightKey, 1);
+  let result: Awaited<ReturnType<typeof login>>;
+  try {
+    result = await login(String(username || ''), String(password || ''), ip, code ? String(code) : undefined, {
+      name: String(deviceName || 'Web browser'), type: String(deviceType || 'web'), userAgent: req.get('user-agent') || '',
+    });
+  } finally { for (const flightKey of flightKeys) trackInFlight(flightKey, -1); }
   if (!result) { recordLoginFailure(key, ip); return res.status(401).json({ error: 'invalid_credentials' }); }
   if ('needs2fa' in result) return res.status(200).json({ needs2fa: true });
   recordLoginSuccess(key, ip);
@@ -149,8 +170,13 @@ r.post('/cookie', (req, res) => {
 });
 
 r.post('/logout', authMiddleware, csrfProtection, (req: AuthedRequest, res) => {
-  if (req.sessionId) db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE id=?").run(req.sessionId);
+  if (req.sessionId) {
+    db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE id=?").run(req.sessionId);
+    closeStreams(req.user!.id, undefined, req.sessionId);
+  }
   res.clearCookie('cb_token', cookieOptions(req));
+  // Pictures the browser kept must not show up for the next person on this device.
+  res.setHeader('Clear-Site-Data', '"cache"');
   res.json({ ok: true });
 });
 

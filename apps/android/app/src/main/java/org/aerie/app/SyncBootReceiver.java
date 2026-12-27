@@ -11,6 +11,7 @@ public class SyncBootReceiver extends BroadcastReceiver {
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction()))) {
             SyncEngine.schedule(context);
             UpdateManager.schedule(context);
+            PushManager.schedule(context);
         }
     }
 }

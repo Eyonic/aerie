@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
-import { cx, formatRelative, formatDate, debounce } from '../lib/utils';
+import { cx, formatRelative, debounce, parseUtcTs } from '../lib/utils';
 import { toast, useAuth } from '../lib/store';
 import { PageLoader, EmptyState, PageHeader, Modal, Menu, Spinner, Badge, ConfirmModal } from '../components/ui';
 import { voice, type Recorder } from '../lib/voice';
@@ -16,6 +17,9 @@ import {
   removeOfflineEditable, resolveOfflineEditableChoice, syncOfflineEditable, type OfflineEditableCopy,
 } from '../lib/offline-editables';
 import { officeErrorMessage } from '../lib/office-errors';
+import { sanitizeHtml } from '../lib/sanitize-html';
+import { TONE } from '../lib/tones';
+import { onBackLayerEntry } from '../lib/back-close';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -57,168 +61,210 @@ function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown|txt)$/i.test(path);
 }
 
+function isPlainTextPath(path: string): boolean {
+  return /\.txt$/i.test(path);
+}
+
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function inlineToHtml(s: string, links = true): string {
+  // Code and addresses are set aside, so a * or ~~ inside them stays as written.
+  const kept: string[] = [];
+  const keep = (html: string) => `\uE000${kept.push(html) - 1}\uE001`;
+  let out = escapeHtml(s).replace(/"/g, '&quot;').replace(/`([^`]+)`/g, (_m, code) => keep(`<code>${code}</code>`));
+  if (links) out = out
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt, src) => keep(`<img alt="${alt}" src="${src}">`))
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, text, href) => `${keep(`<a href="${href}">`)}${text}</a>`);
+  out = out
+    .replace(/\*\*(?=\s*[^*\s])([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*(?=\s*[^*\s])([^*]+)\*/g, '$1<em>$2</em>')
+    .replace(/~~(?=\s*[^~\s])([^~]+)~~/g, '<s>$1</s>')
+    .replace(/&lt;u&gt;([\s\S]+?)&lt;\/u&gt;/g, '<u>$1</u>');
+  const restore = (html: string): string => html.replace(/\uE000(\d+)\uE001/g, (m, n) => (kept[n] === undefined ? m : restore(kept[n])));
+  return restore(out);
+}
+
+const LIST_LINE = /^(\s*)(?:([-*+])|(\d+)\.)\s+(?:\[([ xX])\]\s+)?(.*)$/;
+const RULE_LINE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/;
+
 // ---- markdown -> html (used when opening .md files or applying AI text) ----
-function markdownToHtml(md: string): string {
+export function markdownToHtml(md: string): string {
   const src = (md || '').replace(/\r\n/g, '\n');
   // already-html content stored in an .md? pass through lightly.
   if (/^\s*<(?:p|div|h[1-6]|ul|ol|table|blockquote|pre|img|hr|br)\b/i.test(src)) return src;
   const lines = src.split('\n');
   const out: string[] = [];
-  let list: 'ul' | 'ol' | 'ul-task' | null = null;
-  const closeList = () => { if (list) { out.push(list === 'ol' ? '</ol>' : '</ul>'); list = null; } };
-  const inline = (s: string) =>
-    escapeHtml(s)
-      .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" src="$2">')
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-      .replace(/~~([^~]+)~~/g, '<s>$1</s>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/&lt;u&gt;([\s\S]+?)&lt;\/u&gt;/g, '<u>$1</u>');
   let i = 0;
+  const indentOf = (line: string) => line.match(/^\s*/)![0].replace(/\t/g, '    ').length;
+  const startsBlock = (at: number) => /^\s*(```|>|#{1,6}\s)/.test(lines[at]) || RULE_LINE.test(lines[at])
+    || LIST_LINE.test(lines[at]) || (TABLE_LINE.test(lines[at]) && TABLE_RULE.test(lines[at + 1] || ''));
+  // One list level; deeper lines become a list inside the item above them.
+  const readList = (): string => {
+    const first = lines[i].match(LIST_LINE)!;
+    const indent = indentOf(lines[i]);
+    const kind = (m: RegExpMatchArray) => (m[3] ? 'ol' : m[4] !== undefined ? 'task' : 'ul');
+    const type = kind(first);
+    let html = type === 'ol' ? (first[3] === '1' ? '<ol>' : `<ol start="${Number(first[3])}">`) : type === 'task' ? '<ul class="cbx-tasklist">' : '<ul>';
+    while (i < lines.length) {
+      const m = lines[i].match(LIST_LINE);
+      if (!m || indentOf(lines[i]) < indent || (indentOf(lines[i]) < indent + 2 && kind(m) !== type)) break;
+      i++;
+      html += type === 'task' ? `<li data-checked="${/x/i.test(m[4] || '')}">` : '<li>';
+      let text = m[5];
+      while (i < lines.length && lines[i].trim() && indentOf(lines[i]) >= indent + 2 && !startsBlock(i)) text += ` ${lines[i++].trim()}`;
+      html += inlineToHtml(text);
+      while (i < lines.length && LIST_LINE.test(lines[i]) && indentOf(lines[i]) >= indent + 2) html += readList();
+      html += '</li>';
+    }
+    return html + (type === 'ol' ? '</ol>' : '</ul>');
+  };
   while (i < lines.length) {
     const line = lines[i];
+    let m: RegExpMatchArray | null;
     if (/^```/.test(line.trim())) {
-      closeList(); i++;
+      i++;
       const buf: string[] = [];
       while (i < lines.length && !/^```/.test(lines[i].trim())) { buf.push(lines[i]); i++; }
-      i++;
       out.push('<pre><code>' + escapeHtml(buf.join('\n')) + '</code></pre>');
+    } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
+      out.push(`<h${m[1].length}>${inlineToHtml(m[2])}</h${m[1].length}>`);
+    } else if (RULE_LINE.test(line)) {
+      out.push('<hr>');
+    } else if (LIST_LINE.test(line)) {
+      out.push(readList());
       continue;
-    }
-    let m: RegExpMatchArray | null;
-    if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
-      closeList(); const lvl = Math.min(6, m[1].length);
-      out.push(`<h${lvl}>${inline(m[2])}</h${lvl}>`);
-    } else if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(line)) {
-      if (list !== 'ul-task') { closeList(); out.push('<ul class="cbx-tasklist">'); list = 'ul-task'; }
-      const checked = /\[[xX]\]/.test(line);
-      const txt = line.replace(/^\s*[-*+]\s+\[[ xX]\]\s+/, '');
-      out.push(`<li data-checked="${checked}">${inline(txt)}</li>`);
-    } else if ((m = line.match(/^\s*[-*+]\s+(.*)$/))) {
-      if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; }
-      out.push(`<li>${inline(m[1])}</li>`);
-    } else if ((m = line.match(/^\s*\d+\.\s+(.*)$/))) {
-      if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; }
-      out.push(`<li>${inline(m[1])}</li>`);
-    } else if ((m = line.match(/^>\s?(.*)$/))) {
-      closeList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`);
-    } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
-      closeList(); out.push('<hr>');
-    } else if (line.trim() === '') {
-      closeList();
-    } else {
-      closeList(); out.push(`<p>${inline(line)}</p>`);
+    } else if (/^>/.test(line)) {
+      const buf: string[] = [];
+      while (i < lines.length && /^>/.test(lines[i])) { buf.push(inlineToHtml(lines[i].replace(/^>\s?/, '').trimEnd())); i++; }
+      out.push(`<blockquote>${buf.join('<br>')}</blockquote>`);
+      continue;
+    } else if (TABLE_LINE.test(line) && TABLE_RULE.test(lines[i + 1] || '')) {
+      let html = '<table class="cbx-table"><tbody>';
+      for (let row = 0; i < lines.length && TABLE_LINE.test(lines[i]); i++, row++) {
+        if (row === 1) continue;
+        const cells = lines[i].trim().slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
+        html += '<tr>' + cells.map(cell => `<td>${inlineToHtml(cell) || '<br>'}</td>`).join('') + '</tr>';
+      }
+      out.push(html + '</tbody></table>');
+      continue;
+    } else if (line.trim() !== '') {
+      // Lines that follow each other stay together, without a blank line between them.
+      const buf = [line.trim()];
+      while (i + 1 < lines.length && lines[i + 1].trim() && !startsBlock(i + 1)) buf.push(lines[++i].trim());
+      out.push(`<p>${buf.map(part => inlineToHtml(part)).join('<br>')}</p>`);
     }
     i++;
   }
-  closeList();
   return out.join('\n');
 }
 
-// ---- html -> markdown (used when saving .md files) ----
-function htmlToMarkdown(html: string): string {
+const BLOCK_TAGS = /^(P|DIV|SECTION|ARTICLE|H[1-6]|UL|OL|LI|TABLE|TR|TD|TH|BLOCKQUOTE|PRE)$/;
+
+// ---- html -> markdown (used when saving .md files). `plain` is for .txt: every
+// line stays one line and spaces stay as typed. ----
+export function htmlToMarkdown(html: string, plain = false): string {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
-  const inlineMd = (node: Node): string => {
+  const nodesToMd = (nodes: Node[]): string => {
     let out = '';
-    node.childNodes.forEach((n) => {
-      if (n.nodeType === 3) { out += (n.textContent || '').replace(/\s+/g, ' '); return; }
+    nodes.forEach((n) => {
+      if (n.nodeType === 3) { out += plain ? (n.textContent || '').replace(/\u00a0/g, ' ') : (n.textContent || '').replace(/\s+/g, ' '); return; }
       if (n.nodeType !== 1) return;
-      const el = n as HTMLElement; const t = el.tagName; const inner = inlineMd(el);
-      if (t === 'STRONG' || t === 'B') out += `**${inner}**`;
-      else if (t === 'EM' || t === 'I') out += `*${inner}*`;
+      const el = n as HTMLElement; const t = el.tagName; const inner = nodesToMd(Array.from(el.childNodes));
+      const mark = (m: string) => (inner.trim() ? `${m}${inner}${m}` : inner);
+      if (t === 'STRONG' || t === 'B') out += mark('**');
+      else if (t === 'EM' || t === 'I') out += mark('*');
       else if (t === 'U') out += `<u>${inner}</u>`;
-      else if (t === 'S' || t === 'STRIKE' || t === 'DEL') out += `~~${inner}~~`;
+      else if (t === 'S' || t === 'STRIKE' || t === 'DEL') out += mark('~~');
       else if (t === 'CODE') out += '`' + (el.textContent || '') + '`';
       else if (t === 'A') out += `[${inner}](${el.getAttribute('href') || ''})`;
       else if (t === 'IMG') out += `![${el.getAttribute('alt') || ''}](${el.getAttribute('src') || ''})`;
-      else if (t === 'BR') out += '  \n';
-      else out += inner;
+      else if (t === 'BR') out += plain ? '\n' : '  \n';
+      // Two paragraphs in one list item or cell must not run together.
+      else out += (BLOCK_TAGS.test(t) && out && !/\s$/.test(out) ? ' ' : '') + inner;
     });
     return out;
   };
+  const inlineMd = (node: Node) => nodesToMd(Array.from(node.childNodes));
+  const oneLine = (text: string) => text.replace(/\s*\n\s*/g, ' ').trim();
   const acc: string[] = [];
-  const tableToMd = (table: HTMLElement) => {
-    const rows = Array.from(table.querySelectorAll('tr'));
-    if (!rows.length) return;
-    rows.forEach((tr, ri) => {
-      const cells = Array.from(tr.children).map((td) => inlineMd(td).trim().replace(/\|/g, '\\|'));
-      acc.push('| ' + cells.join(' | ') + ' |');
-      if (ri === 0) acc.push('| ' + cells.map(() => '---').join(' | ') + ' |');
+  const gap = () => { if (!plain) acc.push(''); };
+  const paragraph = (text: string) => { acc.push(plain ? text.replace(/\n$/, '') : text.trim()); gap(); };
+  const listToMd = (list: HTMLElement, indent: string) => {
+    const task = list.classList.contains('cbx-tasklist');
+    let number = Number(list.getAttribute('start')) || 1;
+    Array.from(list.childNodes).forEach((item) => {
+      const el = item as HTMLElement;
+      if (el.nodeType === 3) { if (el.textContent?.trim()) acc.push(`${indent}- ${oneLine(el.textContent)}`); return; }
+      if (el.tagName === 'UL' || el.tagName === 'OL') { listToMd(el, indent + '    '); return; }
+      const nested = Array.from(el.childNodes).filter(n => /^(UL|OL)$/.test((n as HTMLElement).tagName || '')) as HTMLElement[];
+      const text = oneLine(nodesToMd(Array.from(el.childNodes).filter(n => !nested.includes(n as HTMLElement))));
+      const bullet = list.tagName === 'OL' ? `${number++}.` : task ? `- [${el.getAttribute('data-checked') === 'true' ? 'x' : ' '}]` : '-';
+      acc.push(`${indent}${bullet} ${text}`);
+      nested.forEach(child => listToMd(child, indent + '    '));
     });
-    acc.push('');
   };
   const block = (n: Node) => {
-    if (n.nodeType === 3) { const t = (n.textContent || '').trim(); if (t) acc.push(t, ''); return; }
+    if (n.nodeType === 3) { const t = n.textContent || ''; if (t.trim()) paragraph(plain ? t : t.trim()); return; }
     if (n.nodeType !== 1) return;
     const el = n as HTMLElement; const t = el.tagName;
-    if (/^H[1-6]$/.test(t)) acc.push('#'.repeat(+t[1]) + ' ' + inlineMd(el).trim(), '');
-    else if (t === 'BLOCKQUOTE') acc.push('> ' + inlineMd(el).trim(), '');
-    else if (t === 'PRE') acc.push('```', el.textContent || '', '```', '');
-    else if (t === 'HR') acc.push('---', '');
-    else if (t === 'UL') {
-      const task = el.classList.contains('cbx-tasklist');
-      Array.from(el.children).forEach((li) => {
-        if (li.tagName !== 'LI') return;
-        if (task) { const c = li.getAttribute('data-checked') === 'true'; acc.push(`- [${c ? 'x' : ' '}] ` + inlineMd(li).trim()); }
-        else acc.push('- ' + inlineMd(li).trim());
+    if (/^H[1-6]$/.test(t)) { acc.push('#'.repeat(+t[1]) + ' ' + oneLine(inlineMd(el))); gap(); }
+    else if (t === 'BLOCKQUOTE') { acc.push(inlineMd(el).trim().split('\n').map(line => `> ${line}`).join('\n')); gap(); }
+    else if (t === 'PRE') {
+      el.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      acc.push('```', (el.textContent || '').replace(/\n$/, ''), '```'); gap();
+    } else if (t === 'HR') { acc.push('---'); gap(); }
+    else if (t === 'UL' || t === 'OL') { listToMd(el, ''); gap(); }
+    else if (t === 'TABLE') {
+      el.querySelectorAll('tr').forEach((tr, ri) => {
+        const cells = Array.from(tr.children).map((td) => oneLine(inlineMd(td)).replace(/\|/g, '\\|'));
+        acc.push('| ' + cells.join(' | ') + ' |');
+        if (ri === 0) acc.push('| ' + cells.map(() => '---').join(' | ') + ' |');
       });
-      acc.push('');
-    } else if (t === 'OL') {
-      let idx = 1;
-      Array.from(el.children).forEach((li) => { if (li.tagName === 'LI') acc.push(`${idx++}. ` + inlineMd(li).trim()); });
-      acc.push('');
-    } else if (t === 'TABLE') tableToMd(el);
-    else if (t === 'P' || t === 'DIV') { acc.push(inlineMd(el).trim(), ''); }
-    else { const s = inlineMd(el).trim(); if (s) acc.push(s, ''); else Array.from(el.childNodes).forEach(block); }
+      gap();
+    } else if (Array.from(el.children).some(child => BLOCK_TAGS.test(child.tagName))) blocks(el);
+    else paragraph(nodesToMd(t === 'P' || t === 'DIV' ? Array.from(el.childNodes) : [el]));
   };
-  Array.from(tpl.content.childNodes).forEach(block);
+  // Loose text and its bold or linked words form one line together.
+  const blocks = (parent: ParentNode & Node) => {
+    let run: Node[] = [];
+    const flush = () => {
+      const text = nodesToMd(run);
+      if (text.trim()) paragraph(text);
+      run = [];
+    };
+    Array.from(parent.childNodes).forEach((n) => {
+      const el = n as HTMLElement;
+      if (n.nodeType === 3 || (n.nodeType === 1 && el.tagName !== 'HR' && !BLOCK_TAGS.test(el.tagName) && !el.querySelector('p,div,ul,ol,table,h1,h2,h3,h4,h5,h6,blockquote,pre'))) run.push(n);
+      else { flush(); block(n); }
+    });
+    flush();
+  };
+  blocks(tpl.content);
+  if (plain) return acc.join('\n');
   return acc.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
-// ---- sanitize (defense for stored html + pasted content) ----
-const ALLOWED_TAGS = new Set(['P', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'STRIKE', 'DEL', 'BLOCKQUOTE', 'PRE', 'CODE', 'UL', 'OL', 'LI', 'A', 'HR', 'IMG', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH', 'SPAN', 'DIV', 'FONT']);
-function sanitizeHtml(html: string): string {
-  const tpl = document.createElement('template');
-  tpl.innerHTML = html || '';
-  const walk = (node: Node) => {
-    Array.from(node.childNodes).forEach((c) => {
-      if (c.nodeType === 8) { (c as ChildNode).remove(); return; }
-      if (c.nodeType !== 1) return;
-      const el = c as HTMLElement; const tag = el.tagName;
-      if (['SCRIPT', 'STYLE', 'META', 'LINK', 'IFRAME', 'OBJECT', 'EMBED', 'SVG'].includes(tag)) { el.remove(); return; }
-      Array.from(el.attributes).forEach((attr) => {
-        const name = attr.name.toLowerCase();
-        const keep = ['href', 'src', 'alt', 'colspan', 'rowspan', 'data-checked', 'class', 'align', 'color', 'style'].includes(name);
-        if (!keep) { el.removeAttribute(attr.name); return; }
-        if (name === 'href' || name === 'src') {
-          const v = attr.value.trim().toLowerCase();
-          if (v.startsWith('javascript:') || v.startsWith('data:text') || v.startsWith('vbscript:')) el.removeAttribute(attr.name);
-        } else if (name === 'class') {
-          const kept = (el.getAttribute('class') || '').split(/\s+/).filter((k) => k.startsWith('cbx-')).join(' ');
-          if (kept) el.setAttribute('class', kept); else el.removeAttribute('class');
-        } else if (name === 'style') {
-          if (/expression|javascript:|url\s*\(\s*['"]?\s*javascript/i.test(attr.value)) el.removeAttribute('style');
-        }
-      });
-      if (!ALLOWED_TAGS.has(tag)) {
-        while (el.firstChild) node.insertBefore(el.firstChild, el);
-        el.remove();
-        return;
-      }
-      walk(el);
-    });
-  };
-  walk(tpl.content);
-  return tpl.innerHTML;
+export function plainTextToHtml(text: string): string {
+  return text.replace(/\r\n/g, '\n').split('\n').map((line) => {
+    const html = `<p>${inlineToHtml(line, false) || '<br>'}</p>`;
+    // Show marks as bold or code only when saving gives back the same line.
+    return !/[*~`<]/.test(line) || htmlToMarkdown(html, true) === line ? html : `<p>${escapeHtml(line)}</p>`;
+  }).join('');
 }
 
-// small inline mic glyph (no icon in the set)
+function toEditorHtml(path: string, raw: string): string {
+  return sanitizeHtml(isPlainTextPath(path) ? plainTextToHtml(raw) : isMarkdownPath(path) ? markdownToHtml(raw) : raw);
+}
+
+function toFileContent(path: string, html: string): string {
+  return isMarkdownPath(path) ? htmlToMarkdown(html, isPlainTextPath(path)) : html;
+}
+
 const MicIcon = ({ size = 17 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">
     <rect x="9" y="2.5" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7" />
@@ -248,6 +294,9 @@ function translatedLanguageName(code: string): string {
   try { return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code; }
   catch { return code; }
 }
+
+// A toolbar button that is switched on.
+const tbOn = 'control-on bg-ink-700 !text-brand-400';
 
 const TEXT_COLORS = ['#ffffff', '#f87171', '#fb923c', '#fbbf24', '#34d399', '#22d3ee', '#818cf8', '#f472b6', '#a855f7', '#94a3b8'];
 const HILITE_COLORS = ['#fde68a', '#fca5a5', '#a7f3d0', '#a5f3fc', '#c4b5fd', '#f9a8d4', '#fecaca', '#fef08a'];
@@ -280,7 +329,19 @@ export default function Documents() {
 
   if (path && BINARY_DOC_RE.test(path)) return <OfficeDocumentImport key={`${accountId}:${path}`} path={path} />;
   if (path) return <Editor key={`${accountId}:${path}`} path={path} />;
+  // An id that doesn't decode to a path is a dead link, not a request for the list.
+  if (params.id) return <BadDocumentLink />;
   return <DocsList />;
+}
+
+function BadDocumentLink() {
+  const nav = useNavigate();
+  return (
+    <div role="alert">
+      <EmptyState icon={<Icon.Warning size={28} />} title="Couldn't open this document" subtitle="The link is invalid or the file no longer exists."
+        action={<button className="btn-primary" onClick={() => nav('/documents', { replace: true })}>Back to documents</button>} />
+    </div>
+  );
 }
 
 function OfficeDocumentImport({ path }: { path: string }) {
@@ -301,8 +362,8 @@ function OfficeDocumentImport({ path }: { path: string }) {
   };
   return (
     <div className="animate-fade-in max-w-2xl">
-      <PageHeader title="Import Office document" subtitle={filename} icon={<Icon.Doc size={22} />} />
-      <div className="card space-y-4">
+      <PageHeader title="Import Office document" subtitle={filename} icon={<NavIcon.Doc size={26} />} />
+      <div className="card p-5 space-y-4">
         <div className="flex items-start gap-3">
           <Icon.Info size={20} className="mt-0.5 shrink-0 text-brand-300" />
           <div>
@@ -513,8 +574,12 @@ function DocsList() {
   async function newDoc() {
     setCreating(true);
     try {
-      const name = `Untitled ${localStamp()}.cbxdoc`;
-      const res = await api.files.create(DOCS_DIR, name, '');
+      const stem = `Untitled ${localStamp()}`;
+      const create = (name: string) => api.files.create(DOCS_DIR, `${name}.cbxdoc`, '');
+      const res = await create(stem).catch((error: any) => {
+        if (error?.status !== 409) throw error;
+        return create(`${stem} (${new Date().getSeconds()}s)`);
+      });
       openDoc(res.path);
     } catch (e: any) {
       toast('Could not create document', 'error', e?.message);
@@ -557,8 +622,8 @@ function DocsList() {
   ) : (
     <div className="flex items-center gap-2">
       <div className="hidden sm:flex items-center rounded-xl bg-ink-800 p-1">
-        <button className={cx('icon-btn !w-8 !h-8', view === 'grid' && 'bg-white/[0.06] text-white')} onClick={() => setView('grid')}><Icon.Grid size={17} /></button>
-        <button className={cx('icon-btn !w-8 !h-8', view === 'list' && 'bg-white/[0.06] text-white')} onClick={() => setView('list')}><Icon.List size={17} /></button>
+        <button className={cx('icon-btn !w-8 !h-8', view === 'grid' && '!bg-white !text-ink-950')} onClick={() => setView('grid')} aria-label="Grid view" title="Grid view" aria-pressed={view === 'grid'}><Icon.Grid size={17} /></button>
+        <button className={cx('icon-btn !w-8 !h-8', view === 'list' && '!bg-white !text-ink-950')} onClick={() => setView('list')} aria-label="List view" title="List view" aria-pressed={view === 'list'}><Icon.List size={17} /></button>
       </div>
       {!!docs?.length && (
         <button className="btn-secondary" onClick={() => setSelecting(true)} title="Select multiple">
@@ -567,10 +632,10 @@ function DocsList() {
       )}
       <input ref={importRef} type="file" accept=".docx,.odt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text"
         className="hidden" onChange={event => void importOffice(event.target.files?.[0])} />
-      <button className="btn-secondary" onClick={() => importRef.current?.click()} disabled={importing || offlineOnly} title={offlineOnly ? 'Reconnect to import a document' : undefined}>
+      <button className="btn-secondary" onClick={() => importRef.current?.click()} disabled={importing || offlineOnly} aria-label="Import" title={offlineOnly ? 'Reconnect to import a document' : 'Import a Word or OpenDocument file'}>
         {importing ? <Spinner size={16} /> : <Icon.Upload size={16} />}<span className="hidden sm:inline">Import</span>
       </button>
-      <button className="btn-primary" onClick={newDoc} disabled={creating || offlineOnly} title={offlineOnly ? 'Reconnect to create a document' : undefined}>
+      <button className="btn-primary" onClick={newDoc} disabled={creating || offlineOnly} aria-label="New document" title={offlineOnly ? 'Reconnect to create a document' : undefined}>
         {creating ? <Spinner size={16} /> : <Icon.Plus size={17} />}
         <span className="hidden sm:inline">New document</span>
       </button>
@@ -579,14 +644,14 @@ function DocsList() {
 
   if (!docs) return (
     <div className="animate-fade-in">
-      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<Icon.Doc size={22} />} actions={actions} />
+      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<NavIcon.Doc size={26} />} actions={actions} />
       <PageLoader />
     </div>
   );
 
   if (!docs.length && listError && !offlineOnly) return (
     <div className="animate-fade-in">
-      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<Icon.Doc size={22} />} />
+      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<NavIcon.Doc size={26} />} />
       <EmptyState icon={<Icon.Warning size={30} />} title="Couldn't load documents" subtitle={listError}
         action={<button className="btn-primary" onClick={() => void load()}><Icon.Refresh size={16} />Retry</button>} />
     </div>
@@ -594,7 +659,7 @@ function DocsList() {
 
   return (
     <div className="animate-fade-in">
-      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<Icon.Doc size={22} />} actions={actions} />
+      <PageHeader title="Documents" subtitle="Write, edit and refine with AI" icon={<NavIcon.Doc size={26} />} actions={actions} />
 
       {offlineOnly && (
         <div role="status" className="mb-4 rounded-xl border border-accent-amber/25 bg-accent-amber/10 px-4 py-3 flex items-center gap-3">
@@ -615,7 +680,7 @@ function DocsList() {
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
           {!selecting && (
             <button onClick={newDoc} disabled={creating || offlineOnly}
-              className="card card-hover aspect-[3/4] flex flex-col items-center justify-center gap-3 text-slate-400 hover:text-white border border-dashed border-white/10">
+              className="card card-hover aspect-[3/4] flex flex-col items-center justify-center gap-3 text-slate-400 hover:text-white border-dashed !border-edge">
               <div className="w-11 h-11 rounded-xl grid place-items-center bg-brand-500/15 text-brand-400">
                 {creating ? <Spinner size={18} /> : <Icon.Plus size={20} />}
               </div>
@@ -629,8 +694,8 @@ function DocsList() {
             <div key={d.id} className="relative group">
               <button onClick={() => selecting ? toggleSelect(d.path) : openDoc(d.path)} aria-pressed={selecting ? isSel : undefined}
                 className={cx('card card-hover aspect-[3/4] w-full flex flex-col overflow-hidden text-left', isSel && 'ring-2 ring-brand-500')}>
-                <div className="flex-1 bg-gradient-to-b from-white/[0.04] to-transparent p-4 relative">
-                  <div className="w-full h-full rounded-lg bg-ink-950/40 p-3 space-y-1.5 overflow-hidden">
+                <div className="flex-1 bg-ink-700 p-4 relative">
+                  <div className="w-full h-full rounded-lg bg-ink-950/70 p-3 space-y-1.5 overflow-hidden">
                     <div className="h-2 rounded bg-white/10 w-4/5" />
                     <div className="h-1.5 rounded bg-white/[0.06] w-full" />
                     <div className="h-1.5 rounded bg-white/[0.06] w-11/12" />
@@ -638,7 +703,7 @@ function DocsList() {
                     <div className="h-1.5 rounded bg-white/[0.06] w-full mt-3" />
                     <div className="h-1.5 rounded bg-white/[0.06] w-4/5" />
                   </div>
-                  <div className="absolute top-3 left-3 w-7 h-7 rounded-lg bg-brand-500/90 grid place-items-center text-white shadow-glow">
+                  <div className="absolute top-3 left-3 w-7 h-7 rounded-lg bg-brand-500 grid place-items-center text-ink-950">
                     <Icon.Doc size={15} />
                   </div>
                   {offline && <span className={cx('absolute bottom-3 left-3 chip !py-0.5 !px-2 text-[10px]', offline.conflict ? '!text-accent-red' : offline.dirty ? '!text-accent-amber' : '!text-accent-green')}>
@@ -646,21 +711,21 @@ function DocsList() {
                   </span>}
                 </div>
                 <div className="px-3.5 py-3 border-t border-white/[0.05]">
-                  <p className="text-sm font-medium text-white truncate group-hover:text-brand-300">{baseName(d.path)}</p>
+                  <p className="text-sm font-medium text-white truncate">{baseName(d.path)}</p>
                   <p className="text-xs muted mt-0.5">{formatRelative(d.updatedAt)}</p>
                 </div>
               </button>
               {selecting ? (
                 <div className="absolute top-2.5 right-2.5 pointer-events-none">
                   <div className={cx('w-6 h-6 rounded-full grid place-items-center border transition-colors',
-                    isSel ? 'bg-brand-500 border-brand-500 text-white' : 'bg-ink-900/70 border-white/30 text-transparent')}>
+                    isSel ? 'bg-brand-500 border-brand-500 text-ink-950' : 'bg-ink-900 border-edge text-transparent')}>
                     <Icon.Check size={14} />
                   </div>
                 </div>
               ) : (
                 <div className="absolute top-2.5 right-2.5">
                   <Menu
-                    trigger={<button className="icon-btn !w-8 !h-8 bg-ink-900/70 backdrop-blur-sm" title="More" aria-label="Document actions"><Icon.More size={16} /></button>}
+                    trigger={<button className="icon-btn !w-8 !h-8 bg-ink-900" title="More" aria-label="Document actions"><Icon.More size={16} /></button>}
                     items={docMenu(d)}
                   />
                 </div>
@@ -681,7 +746,7 @@ function DocsList() {
                   className="flex items-center gap-3 min-w-0 flex-1 text-left">
                   {selecting && (
                     <div className={cx('w-5 h-5 rounded-md grid place-items-center border shrink-0 transition-colors',
-                      isSel ? 'bg-brand-500 border-brand-500 text-white' : 'border-white/30 text-transparent')}>
+                      isSel ? 'bg-brand-500 border-brand-500 text-ink-950' : 'border-edge text-transparent')}>
                       <Icon.Check size={13} />
                     </div>
                   )}
@@ -754,7 +819,7 @@ function Pop({ trigger, title, active, onOpen, align = 'left', panelClass = '', 
       <button type="button" title={title}
         onMouseDown={(e) => { e.preventDefault(); onOpen && onOpen(); }}
         onClick={() => setOpen(o => !o)}
-        className={cx('h-9 min-w-9 px-2 rounded-lg flex items-center justify-center gap-1 text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors', active && 'bg-white/[0.09] text-white')}>
+        className={cx('h-9 min-w-9 px-2 rounded-lg flex items-center justify-center gap-1 text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors', active && tbOn)}>
         {trigger}
       </button>
       {open && (
@@ -771,6 +836,57 @@ function Pop({ trigger, title, active, onOpen, align = 'left', panelClass = '', 
 // EDITOR
 // ===========================================================================
 type SaveState = 'idle' | 'saving' | 'saved' | 'offline' | 'error';
+
+const NESTED_BLOCK_RE = /^(P|DIV|UL|OL|TABLE|BLOCKQUOTE|PRE|HR|H[1-6])$/;
+/** Chrome makes a list inside its paragraph, and HTML inserted there falls apart
+ * (a table loses its rows). Puts such blocks at the cursor beside each other. */
+export function unwrapNestedBlocks(editor: HTMLElement): void {
+  const sel = window.getSelection();
+  if (!sel?.rangeCount) return;
+  const { startContainer, startOffset, endContainer, endOffset } = sel.getRangeAt(0);
+  let outer: HTMLElement | null = null;
+  for (let n: Node | null = startContainer; n && n !== editor; n = n.parentNode) {
+    if (n.nodeName === 'P' && Array.from(n.childNodes).some((c) => NESTED_BLOCK_RE.test(c.nodeName))) outer = n as HTMLElement;
+  }
+  if (!outer || startContainer === outer || endContainer === outer) return;
+  let line: HTMLElement | null = null;
+  for (const child of Array.from(outer.childNodes)) {
+    if (NESTED_BLOCK_RE.test(child.nodeName)) { line = null; outer.before(child); continue; }
+    if (!line) { line = outer.cloneNode(false) as HTMLElement; outer.before(line); }
+    line.appendChild(child);
+  }
+  outer.remove();
+  sel.setBaseAndExtent(startContainer, startOffset, endContainer, endOffset);
+}
+
+/** Chrome joins a new list to the one above or below it. Moves the items that were
+ * ordinary bullets (`before`: item, was it in a checklist) back to lists of their own. */
+export function splitFromJoinedList(ul: HTMLElement, before: Map<Element, boolean>): void {
+  const items = Array.from(ul.children);
+  const first = items.findIndex((li) => !before.has(li));
+  if (first < 0) return;
+  let last = items.length - 1;
+  while (before.has(items[last])) last--;
+  const move = (group: Element[], place: 'before' | 'after') => {
+    if (!group.length || group.some((li) => before.get(li))) return;
+    const list = document.createElement('ul');
+    list.append(...group);
+    ul[place](list);
+  };
+  move(items.slice(0, first), 'before');
+  move(items.slice(last + 1), 'after');
+}
+
+/** Waits until a closed dialog has taken its own history entry back, so that a
+ * `replace` after it changes the page's address and not the dialog's entry. */
+function dialogEntryGone(): Promise<void> {
+  if (!onBackLayerEntry()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { window.removeEventListener('popstate', done); clearTimeout(timer); resolve(); };
+    const timer = setTimeout(done, 400);
+    window.addEventListener('popstate', done);
+  });
+}
 
 function Editor({ path }: { path: string }): React.ReactElement {
   const nav = useNavigate();
@@ -793,8 +909,13 @@ function Editor({ path }: { path: string }): React.ReactElement {
     } catch { return []; }
   }, [editorSearch]);
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
+  const saveFailureShownRef = useRef(false);
+  const retrySaveRef = useRef(false);
+  const unconfirmedRef = useRef<string[]>([]);
   const htmlRef = useRef('');
+  const seededHtmlRef = useRef('');
   const revisionRef = useRef<string | undefined>(undefined);
   const savedRange = useRef<Range | null>(null);
   const seeded = useRef(false);
@@ -812,6 +933,9 @@ function Editor({ path }: { path: string }): React.ReactElement {
 
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
+  const [openFailed, setOpenFailed] = useState<null | { draftKept: boolean; tooLarge: boolean }>(null);
+  const [openAttempt, setOpenAttempt] = useState(0);
+  const [keyboardHeight, setKeyboardHeight] = useState<number | null>(null);
   const [docHtml, setDocHtml] = useState('');
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
@@ -858,6 +982,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [versions, setVersions] = useState<any[] | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [restoreAsk, setRestoreAsk] = useState<any | null>(null);
 
   // modals
   const [linkOpen, setLinkOpen] = useState(false);
@@ -976,22 +1101,23 @@ function Editor({ path }: { path: string }): React.ReactElement {
           if (alive && refreshed) setOfflineCopy(refreshed);
         }
         if (!alive) return;
-        setDocHtml(sanitizeHtml(markdown ? markdownToHtml(raw) : raw));
+        setDocHtml(toEditorHtml(path, raw));
         setNotFound(false);
         setLoading(false);
-      } catch {
+      } catch (error: any) {
         if (!alive) return;
         if (pinned) {
           const raw = candidate?.content ?? pinned.content;
           revisionRef.current = candidate?.revision || pinned.revision;
           pendingRef.current = !!candidate;
-          setDocHtml(sanitizeHtml(markdown ? markdownToHtml(raw) : raw));
+          setDocHtml(toEditorHtml(path, raw));
           setOfflineMode(true);
           setSaveState(candidate ? 'offline' : 'saved');
           setNotFound(false);
           setLoading(false);
         } else {
-          setNotFound(true);
+          if (error?.status === 404) setNotFound(true);
+          else setOpenFailed({ draftKept: !!candidate, tooLarge: error?.status === 413 });
           setLoading(false);
         }
       }
@@ -1005,7 +1131,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
     api.ai.transcribeStatus().then((s) => alive && setMicAvailable(!!s.available)).catch(() => alive && setMicAvailable(false));
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, accountId, markdown, clearRecoveryIfCurrent, storePinnedEdit]);
+  }, [path, accountId, openAttempt, clearRecoveryIfCurrent, storePinnedEdit]);
 
   // one-time editing config
   useEffect(() => {
@@ -1018,6 +1144,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
     if (loading || seeded.current || !editorRef.current) return;
     editorRef.current.innerHTML = docHtml;
     htmlRef.current = docHtml;
+    seededHtmlRef.current = editorRef.current.innerHTML;
     seeded.current = true;
     recount();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1028,8 +1155,10 @@ function Editor({ path }: { path: string }): React.ReactElement {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      recRef.current?.cancel();
+      recRef.current = null;
       if (pendingRef.current) {
-        const payload = markdown ? htmlToMarkdown(htmlRef.current) : htmlRef.current;
+        const payload = toFileContent(path, htmlRef.current);
         if (accountId) void saveRecoveryDraft({ accountId, kind: 'document', path, content: payload, revision: revisionRef.current }).catch(() => {});
         if (pinnedRef.current) void markOfflineEditableDirty({
           accountId, kind: 'document', path, title: baseName(path), content: payload, revision: revisionRef.current,
@@ -1073,11 +1202,13 @@ function Editor({ path }: { path: string }): React.ReactElement {
       do {
         saveRequestedRef.current = false;
         const generation = editGenerationRef.current;
-        const payload = markdown ? htmlToMarkdown(htmlRef.current) : htmlRef.current;
+        const payload = toFileContent(path, htmlRef.current);
         const baseRevision = revisionRef.current;
         try {
           const result = await api.files.saveContent(path, payload, baseRevision);
           revisionRef.current = result.revision;
+          saveFailureShownRef.current = false;
+          unconfirmedRef.current = [];
           setOfflineMode(false);
           if (accountId && pinnedRef.current && baseRevision) {
             const committed = await commitOfflineEditableSync({
@@ -1103,20 +1234,33 @@ function Editor({ path }: { path: string }): React.ReactElement {
             saveRequestedRef.current = true;
           }
         } catch (e: any) {
+          if (e?.message === 'revision_conflict' && unconfirmedRef.current.length) {
+            // An earlier save may have arrived while its answer got lost. Then the
+            // "other" version is our own text, and there is nothing to choose.
+            const current = await api.files.content(path).catch(() => null);
+            if (current && current.revision !== baseRevision && unconfirmedRef.current.includes(current.content ?? '')) {
+              revisionRef.current = current.revision;
+              unconfirmedRef.current = [];
+              saveRequestedRef.current = true;
+              continue;
+            }
+          }
           if (mountedRef.current) setSaveState('error');
           if (e?.message === 'revision_conflict') {
             conflictRef.current = true;
+            // Typing may have continued while this save was under way.
+            const draft = toFileContent(path, htmlRef.current);
             if (accountId && pinnedRef.current) {
               const conflicted = baseRevision
-                ? await markOfflineEditableConflict(accountId, 'document', path, { content: payload, revision: baseRevision }).catch(() => null)
+                ? await markOfflineEditableConflict(accountId, 'document', path, { content: draft, revision: baseRevision }).catch(() => null)
                 : null;
               if (mountedRef.current && conflicted) setOfflineCopy(conflicted);
             }
             const fallback: RecoveryDraft | null = accountId ? {
-              accountId, kind: 'document', path, content: payload,
+              accountId, kind: 'document', path, content: draft,
               revision: revisionRef.current, savedAt: new Date().toISOString(),
             } : null;
-            const stored = await storeRecovery(payload, revisionRef.current);
+            const stored = await storeRecovery(draft, revisionRef.current);
             if (mountedRef.current && (stored || fallback)) {
               setRecoveryStored(!!stored);
               setRecovery(stored || fallback);
@@ -1127,11 +1271,20 @@ function Editor({ path }: { path: string }): React.ReactElement {
                   ? 'Your draft is stored safely. Choose which copy to keep or download it.'
                   : 'Recovery storage is unavailable. Keep this page open and download your draft now.');
             }
-          } else if (mountedRef.current && pinnedRef.current) {
-            setOfflineMode(true);
-            setSaveState('offline');
           } else if (mountedRef.current) {
-            toast('Autosave failed', 'error', e?.message);
+            const temporary = !e?.status || e.status >= 500 || e.status === 429;
+            retrySaveRef.current = temporary;
+            if (temporary && !unconfirmedRef.current.includes(payload)) unconfirmedRef.current = [...unconfirmedRef.current.slice(-9), payload];
+            if (pinnedRef.current) {
+              setOfflineMode(true);
+              setSaveState('offline');
+            } else if (!saveFailureShownRef.current) {
+              saveFailureShownRef.current = true;
+              const stored = await storeRecovery(toFileContent(path, htmlRef.current));
+              toast('Not saved yet', 'error', !temporary ? e?.message
+                : stored ? 'Your text is kept on this device. Aerie keeps trying to save it.'
+                  : 'Keep this page open. Aerie keeps trying to save your text.');
+            }
           }
           break;
         }
@@ -1140,7 +1293,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
       saveInFlightRef.current = false;
       saveWaitersRef.current.splice(0).forEach(resolve => resolve());
     }
-  }, [accountId, markdown, path, clearRecoveryIfCurrent, storeRecovery]);
+  }, [accountId, path, clearRecoveryIfCurrent, storeRecovery]);
 
   const persist = useMemo(() => debounce(() => { void runSave(); }, 1000), [runSave]);
 
@@ -1163,6 +1316,41 @@ function Editor({ path }: { path: string }): React.ReactElement {
     };
   }, [loading, offlineMode, runSave]);
 
+  // A short server or wifi failure fires no "online" event, so keep trying.
+  useEffect(() => {
+    if (saveState !== 'error' && saveState !== 'offline') return;
+    const timer = window.setInterval(() => { if (retrySaveRef.current) void runSave(); }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [saveState, runSave]);
+
+  // Phones may stop a page in the background: save when it is left, not a second later.
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden') void runSave(); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [runSave]);
+
+  // The phone keyboard lies over the page. Fit the editor in the part that stays
+  // visible, so the toolbar and the line being typed can both be seen.
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (loading || !viewport) return;
+    const fit = () => {
+      const root = rootRef.current;
+      const open = !!root && viewport.scale < 1.05 && window.innerHeight - viewport.height > 120
+        && !!editorRef.current?.contains(document.activeElement);
+      setKeyboardHeight(open ? Math.max(200, Math.round(viewport.height - Math.max(0, root!.getBoundingClientRect().top))) : null);
+    };
+    viewport.addEventListener('resize', fit);
+    return () => viewport.removeEventListener('resize', fit);
+  }, [loading]);
+  useEffect(() => {
+    if (keyboardHeight === null) return;
+    const anchor = window.getSelection()?.anchorNode;
+    const element = anchor instanceof HTMLElement ? anchor : anchor?.parentElement;
+    if (element && element !== editorRef.current && editorRef.current?.contains(element)) element.scrollIntoView?.({ block: 'nearest' });
+  }, [keyboardHeight]);
+
   function recount() {
     const el = editorRef.current;
     if (!el) return;
@@ -1179,7 +1367,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
     pendingRef.current = true;
     editGenerationRef.current++;
     if (accountId) {
-      const payload = markdown ? htmlToMarkdown(htmlRef.current) : htmlRef.current;
+      const payload = toFileContent(path, htmlRef.current);
       void storeRecovery(payload);
       if (pinnedRef.current) void storePinnedEdit(payload);
     }
@@ -1299,9 +1487,10 @@ function Editor({ path }: { path: string }): React.ReactElement {
   }
 
   function installDocumentContent(raw: string) {
-    const html = sanitizeHtml(markdown ? markdownToHtml(raw) : raw);
+    const html = toEditorHtml(path, raw);
     if (editorRef.current) editorRef.current.innerHTML = html;
     htmlRef.current = html;
+    seededHtmlRef.current = editorRef.current?.innerHTML ?? html;
     setDocHtml(html);
     pendingRef.current = false;
     editGenerationRef.current++;
@@ -1352,22 +1541,29 @@ function Editor({ path }: { path: string }): React.ReactElement {
     }
   }
 
-  async function saveNow() {
+  async function saveNow(quiet = false) {
     const el = editorRef.current;
+    const changed = !!el && el.innerHTML !== seededHtmlRef.current && el.innerHTML !== htmlRef.current;
     if (el) htmlRef.current = el.innerHTML;
     if (conflictRef.current) {
       toast('Resolve the saved-draft conflict first', 'warning');
       return;
     }
+    if (!pendingRef.current && !saveInFlightRef.current && !changed) {
+      setSaveState('saved');
+      if (!quiet) toast('Document saved', 'success');
+      return;
+    }
+    saveFailureShownRef.current = false;
     pendingRef.current = true;
     editGenerationRef.current++;
     if (accountId) {
-      const payload = markdown ? htmlToMarkdown(htmlRef.current) : htmlRef.current;
+      const payload = toFileContent(path, htmlRef.current);
       await storeRecovery(payload);
     }
     setSaveState('saving');
     await runSave();
-    if (!pendingRef.current && !conflictRef.current) toast('Document saved', 'success');
+    if (!quiet && !pendingRef.current && !conflictRef.current) toast('Document saved', 'success');
   }
 
   async function toggleEditorOffline() {
@@ -1382,12 +1578,12 @@ function Editor({ path }: { path: string }): React.ReactElement {
         toast('Offline copy removed', 'success', 'The server document is unchanged.');
         return;
       }
-      await saveNow();
+      await saveNow(true);
       if (pendingRef.current || conflictRef.current || !revisionRef.current) {
         toast('Save the document before making it available offline', 'warning');
         return;
       }
-      const content = markdown ? htmlToMarkdown(htmlRef.current) : htmlRef.current;
+      const content = toFileContent(path, htmlRef.current);
       const copy = await pinOfflineEditable({
         accountId, kind: 'document', path, title: baseName(path), content,
         revision: revisionRef.current, serverUpdatedAt: new Date().toISOString(),
@@ -1405,7 +1601,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
   }
 
   async function exportAs(format: 'docx' | 'odt') {
-    await saveNow();
+    await saveNow(true);
     if (pendingRef.current || conflictRef.current) {
       toast('Save the document before exporting', 'warning', 'Your current edits were not safely saved yet.');
       return;
@@ -1484,6 +1680,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
   }
   function insertHtmlAtCursor(html: string) {
     restoreSel();
+    if (editorRef.current) unwrapNestedBlocks(editorRef.current);
     try { document.execCommand('insertHTML', false, html); } catch { /* */ }
     onInput();
   }
@@ -1513,7 +1710,15 @@ function Editor({ path }: { path: string }): React.ReactElement {
   function toggleChecklist() {
     editorRef.current?.focus();
     let ul = ancestor('UL');
-    if (!ul) { try { document.execCommand('insertUnorderedList'); } catch { /* */ } ul = ancestor('UL'); }
+    if (!ul) {
+      const before = new Map(Array.from(editorRef.current?.querySelectorAll('li') || [])
+        .map((li) => [li, !!li.parentElement?.classList.contains('cbx-tasklist')] as const));
+      try { document.execCommand('insertUnorderedList'); } catch { /* */ }
+      // In an empty document Chrome leaves the cursor outside the list it made.
+      ul = ancestor('UL')
+        || Array.from(editorRef.current?.querySelectorAll('li') || []).find((li) => !before.has(li))?.closest('ul') || null;
+      if (ul) { splitFromJoinedList(ul, before); ul.classList.remove('cbx-tasklist'); }
+    }
     if (ul) {
       const on = ul.classList.toggle('cbx-tasklist');
       if (on) ul.querySelectorAll(':scope > li').forEach((li) => { if (!li.hasAttribute('data-checked')) li.setAttribute('data-checked', 'false'); });
@@ -1612,11 +1817,18 @@ function Editor({ path }: { path: string }): React.ReactElement {
   async function onPickImageFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (file) e.target.value = '';
-    if (!file) return;
+    if (file) await uploadImage(file);
+  }
+  async function uploadImage(file: File) {
     setUploading(true);
     try {
       const dir = path.split('/').slice(0, -1).join('/') || '/';
-      const res = await api.files.upload(dir, [file]);
+      // Pasted and camera pictures often share one name ("image.png"), and an
+      // upload replaces a file of the same name: another picture in a document.
+      const dot = file.name.lastIndexOf('.');
+      const [stem, ext] = dot > 0 ? [file.name.slice(0, dot), file.name.slice(dot)] : [file.name || 'image', ''];
+      const named = new File([file], `${stem} ${Date.now()}${ext}`, { type: file.type, lastModified: file.lastModified });
+      const res = await api.files.upload(dir, [named]);
       const saved = res.saved?.[0];
       if (!saved) throw new Error('upload returned no path');
       insertImageSrc(api.files.rawUrl(saved));
@@ -1633,6 +1845,12 @@ function Editor({ path }: { path: string }): React.ReactElement {
     const html = e.clipboardData.getData('text/html');
     const text = e.clipboardData.getData('text/plain');
     e.preventDefault();
+    const picture = Array.from(e.clipboardData.files || []).find(file => file.type.startsWith('image/'));
+    if (picture && !html && !text) {
+      saveSel();
+      void uploadImage(picture);
+      return;
+    }
     if (html) {
       const clean = sanitizeHtml(html);
       try { document.execCommand('insertHTML', false, clean); } catch { document.execCommand('insertText', false, text); }
@@ -1747,10 +1965,18 @@ function Editor({ path }: { path: string }): React.ReactElement {
       setVersions(merged);
     } catch { setVersions([]); }
   }
+  // A snapshot is taken when a save REPLACES content, so its timestamp is that save's time — shown with the time of day, several saves share a date.
+  const versionWhen = (v: any): string => {
+    const raw = v.createdAt ?? v.modifiedAt ?? v.timestamp ?? v.date;
+    const d = raw ? new Date(parseUtcTs(String(raw))) : null;
+    return d && !isNaN(d.getTime()) ? d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  };
   async function restoreVersion(v: any) {
     const vid = String(v.id ?? v.versionId ?? v.version ?? v.name);
     setRestoring(vid);
     try {
+      if (pendingRef.current || saveInFlightRef.current) await runSave();
+      if (pendingRef.current || conflictRef.current) throw new Error('Your latest text is not saved yet. Save it first, then restore.');
       const restored = await api.files.restoreVersion(path, vid, revisionRef.current);
       revisionRef.current = restored.revision;
       const r = await api.files.content(path);
@@ -1763,10 +1989,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
         }).catch(() => null);
         if (refreshed) setOfflineCopy(refreshed);
       }
-      const html = markdown ? markdownToHtml(raw) : sanitizeHtml(raw);
-      if (editorRef.current) editorRef.current.innerHTML = html;
-      htmlRef.current = html; pendingRef.current = false;
-      recount();
+      installDocumentContent(raw);
       setSaveState('saved'); setLastSaved(new Date());
       setVersionsOpen(false);
       toast('Version restored', 'success');
@@ -1804,6 +2027,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
       // path server-side) stays reachable after the rename.
       const carried = [path, ...prevPaths].filter((p, i, a) => p !== res.path && a.indexOf(p) === i);
       const prevQ = carried.length ? `&prev=${encodeURIComponent(JSON.stringify(carried))}` : '';
+      await dialogEntryGone();
       nav(`/documents?path=${encodeURIComponent(res.path)}${prevQ}`, { replace: true });
     } catch (e: any) {
       toast('Rename failed', 'error', e?.message);
@@ -1816,6 +2040,9 @@ function Editor({ path }: { path: string }): React.ReactElement {
       toast('This document has unsynced offline changes', 'warning', 'Sync or resolve them before deleting the document.');
       return;
     }
+    // Let the last words reach the server first, so the copy in Trash is complete.
+    if (pendingRef.current || saveInFlightRef.current) await runSave();
+    const unsaved = pendingRef.current;
     try {
       pendingRef.current = false; // don't re-save on unmount
       await api.files.delete([path]);
@@ -1823,12 +2050,30 @@ function Editor({ path }: { path: string }): React.ReactElement {
       toast('Document deleted', offlineRemoved ? 'success' : 'warning', offlineRemoved ? undefined : 'The browser could not remove its offline copy.');
       nav('/documents');
     } catch (e: any) {
+      if (unsaved) { pendingRef.current = true; persist(); }
       toast('Delete failed', 'error', e?.message);
     }
   }
 
   // ---- render guards ----
   if (loading) return <div className="animate-fade-in"><PageLoader /></div>;
+  if (openFailed) return (
+    <div role="alert" className="animate-fade-in">
+      <EmptyState
+        icon={<Icon.Warning size={30} />}
+        title="Couldn't open this document"
+        subtitle={openFailed.tooLarge
+          ? 'This file is too large to edit here. You can still download it from Files.'
+          : openFailed.draftKept
+          ? 'Aerie cannot be reached right now. The changes you made are kept on this device.'
+          : 'Aerie cannot be reached right now. The document itself is not affected.'}
+        action={<div className="flex flex-wrap justify-center gap-2">
+          <button className="btn-primary" onClick={() => { setOpenFailed(null); setLoading(true); setOpenAttempt(n => n + 1); }}><Icon.Refresh size={16} />Try again</button>
+          <button className="btn-secondary" onClick={() => nav('/documents')}><Icon.ChevronLeft size={16} />Back to documents</button>
+        </div>}
+      />
+    </div>
+  );
   if (notFound) return (
     <div className="animate-fade-in">
       <EmptyState
@@ -1846,7 +2091,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
   const saveLabel =
     saveState === 'saving' ? 'Saving…' :
     saveState === 'offline' ? 'Saved on this device · waiting to sync' :
-    saveState === 'error' ? 'Save failed' :
+    saveState === 'error' ? 'Not saved yet' :
     saveState === 'saved' ? (lastSaved ? `Saved ${lastSaved.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Saved ✓') :
     'All changes saved';
 
@@ -1868,7 +2113,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
   const aiBody = (
     <>
       {aiAvailable === false && (
-        <div className="mx-3 mt-3 flex items-center gap-2 text-xs text-amber-300/90 bg-accent-amber/10 rounded-lg px-3 py-2">
+        <div className="mx-3 mt-3 flex items-center gap-2 text-xs text-accent-amber bg-accent-amber/10 rounded-lg px-3 py-2">
           <Icon.Warning size={14} /> Local AI offline
         </div>
       )}
@@ -1891,7 +2136,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
           </div>
         ) : (
           <>
-            <p className="text-[11px] uppercase tracking-wide text-slate-500 font-medium px-1 mb-2">Select text, or run on the whole document</p>
+            <p className="text-xs text-slate-500 font-medium px-1 mb-2">Select text, or run on the whole document</p>
             <div className="space-y-1">
               {visibleAiActions.map((a) => {
                 const actionId = a.targetLanguage ? `${a.key}:${a.targetLanguage}` : a.key;
@@ -1922,11 +2167,11 @@ function Editor({ path }: { path: string }): React.ReactElement {
   const isActive = (k: string) => activeFmt.has(k);
 
   return (
-    <div className="animate-fade-in flex flex-col h-[calc(100dvh-7rem)] -mt-2">
+    <div ref={rootRef} className="animate-fade-in flex flex-col h-[calc(100dvh-7rem)] -mt-2" style={keyboardHeight ? { height: keyboardHeight } : undefined}>
       {/* top bar */}
       <div className="flex items-center gap-2 sm:gap-3 pb-3 border-b border-white/[0.06]">
         <button className="icon-btn shrink-0" onClick={() => nav('/documents')} title="Back"><Icon.ChevronLeft size={18} /></button>
-        <div className="w-8 h-8 rounded-lg bg-brand-500/90 place-items-center text-white shrink-0 hidden sm:grid"><Icon.Doc size={16} /></div>
+        <div className="w-8 h-8 rounded-lg bg-brand-500 place-items-center text-ink-950 shrink-0 hidden sm:grid"><Icon.Doc size={16} /></div>
         <div className="min-w-0 flex-1">
           <h1 className="text-[15px] font-semibold text-white truncate leading-tight">{baseName(path)}</h1>
           <div className="flex items-center gap-1.5 text-xs">
@@ -1954,7 +2199,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
         <Menu
           trigger={<button className="icon-btn shrink-0" title="More"><Icon.More size={17} /></button>}
           items={[
-            { label: 'Save now', icon: <Icon.Download size={15} />, onClick: saveNow },
+            { label: 'Save now', icon: <Icon.Download size={15} />, onClick: () => void saveNow() },
             { label: offlineCopy ? 'Remove offline copy' : 'Make available offline', icon: offlineCopy ? <Icon.Close size={15} /> : <Icon.Download size={15} />, onClick: () => void toggleEditorOffline() },
             { label: 'Export as Word (.docx)', icon: <Icon.Download size={15} />, onClick: () => void exportAs('docx') },
             { label: 'Export as OpenDocument (.odt)', icon: <Icon.Download size={15} />, onClick: () => void exportAs('odt') },
@@ -1967,10 +2212,10 @@ function Editor({ path }: { path: string }): React.ReactElement {
             { label: 'Delete document', icon: <Icon.Trash size={15} />, onClick: () => setDeleteOpen(true), danger: true, divider: true },
           ]}
         />
-        <button className={cx('btn-secondary hidden sm:flex shrink-0', panelOpen && 'ring-1 ring-brand-500/50 text-brand-300')} onClick={() => setPanelOpen((o) => !o)}>
+        <button className={cx('btn-secondary hidden sm:flex shrink-0', panelOpen && 'control-on')} onClick={() => setPanelOpen((o) => !o)}>
           <Icon.Sparkles size={16} /><span className="hidden lg:inline">AI</span>
         </button>
-        <button className="btn-primary shrink-0" onClick={saveNow}><Icon.Check size={16} /><span className="hidden sm:inline">Save</span></button>
+        <button className="btn-primary shrink-0" aria-label="Save" onClick={() => void saveNow()}><Icon.Check size={16} /><span className="hidden sm:inline">Save</span></button>
       </div>
 
       {/* formatting toolbar — horizontally scrollable, no page overflow */}
@@ -1992,7 +2237,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
                   { t: 'BLOCKQUOTE', label: 'Quote', cls: 'text-sm italic' },
                   { t: 'PRE', label: 'Code block', cls: 'text-sm font-mono' },
                 ].map((o) => (
-                  <button key={o.t} className={cx('w-full text-left px-3 py-1.5 rounded-lg hover:bg-white/[0.06] text-slate-200', blockTag === o.t && 'bg-white/[0.06] text-white', o.cls)}
+                  <button key={o.t} className={cx('w-full text-left px-3 py-1.5 rounded-lg hover:bg-white/[0.06] text-slate-200', blockTag === o.t && 'bg-ink-700 !text-brand-400', o.cls)}
                     onClick={() => { setBlock(o.t); close(); }}>{o.label}</button>
                 ))}
               </div>
@@ -2000,13 +2245,13 @@ function Editor({ path }: { path: string }): React.ReactElement {
           </Pop>
           <div className="w-px h-5 bg-white/[0.08] mx-1 shrink-0" />
 
-          <button type="button" className={cx(tbBtn, isActive('bold') && 'bg-white/[0.09] text-white')} title="Bold" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('bold')}><span className="font-bold">B</span></button>
-          <button type="button" className={cx(tbBtn, isActive('italic') && 'bg-white/[0.09] text-white')} title="Italic" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('italic')}><span className="italic" style={{ fontFamily: 'Georgia, serif' }}>I</span></button>
-          <button type="button" className={cx(tbBtn, isActive('underline') && 'bg-white/[0.09] text-white')} title="Underline" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('underline')}><span className="underline">U</span></button>
-          <button type="button" className={cx(tbBtn, isActive('strikeThrough') && 'bg-white/[0.09] text-white')} title="Strikethrough" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('strikeThrough')}><span className="line-through">S</span></button>
+          <button type="button" className={cx(tbBtn, isActive('bold') && tbOn)} title="Bold" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('bold')}><span className="font-bold">B</span></button>
+          <button type="button" className={cx(tbBtn, isActive('italic') && tbOn)} title="Italic" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('italic')}><span className="italic" style={{ fontFamily: 'Georgia, serif' }}>I</span></button>
+          <button type="button" className={cx(tbBtn, isActive('underline') && tbOn)} title="Underline" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('underline')}><span className="underline">U</span></button>
+          <button type="button" className={cx(tbBtn, isActive('strikeThrough') && tbOn)} title="Strikethrough" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('strikeThrough')}><span className="line-through">S</span></button>
 
           {/* text color */}
-          <Pop title="Text color" onOpen={saveSel} trigger={<span className="relative"><span className="font-semibold text-[15px] leading-none">A</span><span className="absolute -bottom-1 left-0 right-0 h-1 rounded" style={{ background: 'linear-gradient(90deg,#f87171,#818cf8)' }} /></span>}>
+          <Pop title="Text color" onOpen={saveSel} trigger={<span className="relative"><span className="font-semibold text-[15px] leading-none">A</span><span className="absolute -bottom-1 left-0 right-0 h-1 rounded" style={{ background: 'currentColor' }} /></span>}>
             {(close) => (
               <div className="grid grid-cols-5 gap-1.5 p-0.5 w-[168px]">
                 {TEXT_COLORS.map((c) => (
@@ -2030,21 +2275,21 @@ function Editor({ path }: { path: string }): React.ReactElement {
           </Pop>
           <div className="w-px h-5 bg-white/[0.08] mx-1 shrink-0" />
 
-          <button type="button" className={cx(tbBtn, isActive('insertUnorderedList') && !isActive('task') && 'bg-white/[0.09] text-white')} title="Bullet list" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('insertUnorderedList')}><Icon.List size={16} /></button>
-          <button type="button" className={cx(tbBtn, isActive('insertOrderedList') && 'bg-white/[0.09] text-white')} title="Numbered list" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('insertOrderedList')}><span className="text-[12px] font-semibold tracking-tight">1.</span></button>
-          <button type="button" className={cx(tbBtn, isActive('task') && 'bg-white/[0.09] text-white')} title="Checklist" onMouseDown={(e) => e.preventDefault()} onClick={toggleChecklist}><Icon.Check size={16} /></button>
-          <button type="button" className={cx(tbBtn, blockTag === 'BLOCKQUOTE' && 'bg-white/[0.09] text-white')} title="Quote" onMouseDown={(e) => e.preventDefault()} onClick={() => setBlock('BLOCKQUOTE')}><span className="text-lg leading-none">”</span></button>
-          <button type="button" className={cx(tbBtn, blockTag === 'PRE' && 'bg-white/[0.09] text-white')} title="Code block" onMouseDown={(e) => e.preventDefault()} onClick={() => setBlock('PRE')}><span className="font-mono text-[13px]">{'{ }'}</span></button>
+          <button type="button" className={cx(tbBtn, isActive('insertUnorderedList') && !isActive('task') && tbOn)} title="Bullet list" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('insertUnorderedList')}><Icon.List size={16} /></button>
+          <button type="button" className={cx(tbBtn, isActive('insertOrderedList') && tbOn)} title="Numbered list" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('insertOrderedList')}><span className="text-[12px] font-semibold tracking-tight">1.</span></button>
+          <button type="button" className={cx(tbBtn, isActive('task') && tbOn)} title="Checklist" onMouseDown={(e) => e.preventDefault()} onClick={toggleChecklist}><Icon.Check size={16} /></button>
+          <button type="button" className={cx(tbBtn, blockTag === 'BLOCKQUOTE' && tbOn)} title="Quote" onMouseDown={(e) => e.preventDefault()} onClick={() => setBlock('BLOCKQUOTE')}><span className="text-lg leading-none">”</span></button>
+          <button type="button" className={cx(tbBtn, blockTag === 'PRE' && tbOn)} title="Code block" onMouseDown={(e) => e.preventDefault()} onClick={() => setBlock('PRE')}><span className="font-mono text-[13px]">{'{ }'}</span></button>
           <div className="w-px h-5 bg-white/[0.08] mx-1 shrink-0" />
 
           {/* alignment */}
           <button type="button" className={cx(tbBtn, !isActive('justifyCenter') && !isActive('justifyRight') && 'text-slate-300')} title="Align left" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('justifyLeft')}>
             <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round"><path d="M4 6h16M4 10h10M4 14h16M4 18h10" /></svg>
           </button>
-          <button type="button" className={cx(tbBtn, isActive('justifyCenter') && 'bg-white/[0.09] text-white')} title="Align center" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('justifyCenter')}>
+          <button type="button" className={cx(tbBtn, isActive('justifyCenter') && tbOn)} title="Align center" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('justifyCenter')}>
             <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round"><path d="M4 6h16M7 10h10M4 14h16M7 18h10" /></svg>
           </button>
-          <button type="button" className={cx(tbBtn, isActive('justifyRight') && 'bg-white/[0.09] text-white')} title="Align right" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('justifyRight')}>
+          <button type="button" className={cx(tbBtn, isActive('justifyRight') && tbOn)} title="Align right" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('justifyRight')}>
             <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round"><path d="M4 6h16M10 10h10M4 14h16M10 18h10" /></svg>
           </button>
           <div className="w-px h-5 bg-white/[0.08] mx-1 shrink-0" />
@@ -2079,7 +2324,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
           {/* voice */}
           <button type="button" title={recording ? 'Tap to stop' : transcribing ? 'Transcribing…' : 'Dictate (voice)'} onClick={toggleMic} disabled={transcribing}
             className={cx('h-9 px-2.5 rounded-lg flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40',
-              recording ? 'bg-accent-red/90 text-white animate-pulse' : 'text-slate-300 hover:bg-white/[0.07] hover:text-white')}>
+              recording ? 'bg-accent-red text-ink-950 animate-pulse' : 'text-slate-300 hover:bg-white/[0.07] hover:text-white')}>
             {transcribing ? <Spinner size={15} /> : <MicIcon size={16} />}
             <span className="text-[13px] font-medium">{recording ? 'Listening… tap to stop' : transcribing ? 'Transcribing…' : 'Talk'}</span>
           </button>
@@ -2092,7 +2337,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
         <div className="flex-1 min-w-0 overflow-y-auto">
           <div className="relative max-w-3xl mx-auto px-1 sm:px-6 pb-28">
             {isEmpty && (
-              <div className="pointer-events-none absolute left-1 sm:left-6 top-6 text-slate-600 text-[17px]" style={{ fontFamily: serif ? 'Georgia, serif' : undefined }}>
+              <div className="pointer-events-none absolute left-1 sm:left-6 top-6 text-slate-500 text-[17px]" style={{ fontFamily: serif ? 'Georgia, serif' : undefined }}>
                 Start writing…
               </div>
             )}
@@ -2107,7 +2352,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
               onKeyDown={onEditorKeyDown}
               onClick={onEditorClick}
               onPaste={onPaste}
-              className={cx('doc-editor outline-none min-h-[70vh] py-6 text-slate-100', serif && 'doc-serif')}
+              className={cx('doc-editor aerie-plain-focus outline-none min-h-[70vh] py-6 text-slate-100', serif && 'doc-serif', isPlainTextPath(path) && 'whitespace-pre-wrap')}
             />
           </div>
         </div>
@@ -2120,7 +2365,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
                 <Icon.Sparkles size={16} className="text-brand-400" />
                 <span className="font-semibold text-white text-sm">AI assistant</span>
               </div>
-              <button className="icon-btn !w-7 !h-7" onClick={() => setPanelOpen(false)}><Icon.Close size={15} /></button>
+              <button className="icon-btn !w-7 !h-7" onClick={() => setPanelOpen(false)} aria-label="Close AI panel"><Icon.Close size={15} /></button>
             </div>
             {aiBody}
           </aside>
@@ -2130,25 +2375,25 @@ function Editor({ path }: { path: string }): React.ReactElement {
       {/* footer */}
       <div className="flex items-center justify-between gap-3 pt-2 mt-1 border-t border-white/[0.06] text-[11px] text-slate-500">
         <span className="tabular-nums">{words.toLocaleString()} words · {chars.toLocaleString()} chars · ~{readMin} min read</span>
-        <span className={cx('sm:hidden', saveState === 'error' && 'text-accent-red', saveState === 'offline' && 'text-accent-amber', saveState === 'saved' && 'text-accent-green')}>{saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? 'Saved ✓' : saveState === 'offline' ? 'On device · waiting to sync' : saveState === 'error' ? 'Save failed' : ''}</span>
+        <span className={cx('sm:hidden', saveState === 'error' && 'text-accent-red', saveState === 'offline' && 'text-accent-amber', saveState === 'saved' && 'text-accent-green')}>{saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? 'Saved ✓' : saveState === 'offline' ? 'On device · waiting to sync' : saveState === 'error' ? 'Not saved yet' : ''}</span>
       </div>
 
       {/* mobile AI FAB */}
-      <button onClick={() => setMobileAi(true)} className="sm:hidden fixed bottom-24 right-5 z-30 w-14 h-14 rounded-full bg-brand-500 text-white grid place-items-center shadow-float active:scale-95 transition-transform">
+      {!keyboardHeight && <button onClick={() => setMobileAi(true)} aria-label="AI assistant" className="sm:hidden fixed bottom-24 right-5 z-30 w-14 h-14 rounded-full bg-brand-500 text-ink-950 grid place-items-center shadow-float active:scale-95 transition-transform">
         <Icon.Sparkles size={22} />
-      </button>
+      </button>}
 
       {/* mobile AI bottom sheet */}
       {mobileAi && (
         <div className="sm:hidden fixed inset-0 z-40 flex flex-col justify-end animate-fade-in" onClick={() => setMobileAi(false)}>
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+          <div className="absolute inset-0 bg-ink-950/80" />
           <div className="relative glass-strong rounded-t-2xl flex flex-col max-h-[85vh] animate-scale-in" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.06] shrink-0">
               <div className="flex items-center gap-2">
                 <Icon.Sparkles size={16} className="text-brand-400" />
                 <span className="font-semibold text-white text-sm">AI assistant</span>
               </div>
-              <button className="icon-btn !w-8 !h-8" onClick={() => setMobileAi(false)}><Icon.Close size={16} /></button>
+              <button className="icon-btn !w-8 !h-8" onClick={() => setMobileAi(false)} aria-label="Close AI assistant"><Icon.Close size={16} /></button>
             </div>
             {aiBody}
           </div>
@@ -2185,17 +2430,24 @@ function Editor({ path }: { path: string }): React.ReactElement {
           <EmptyState icon={<Icon.Clock size={26} />} title="No previous versions" subtitle="Versions appear here as you edit and save over time." />
         ) : (
           <div className="space-y-2 max-h-[55vh] overflow-y-auto -mx-1 px-1">
+            <div className="card !p-3 flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-brand-500/15 grid place-items-center text-brand-300 shrink-0"><Icon.Doc size={16} /></div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm text-white truncate">Current</p>
+                <p className="text-xs muted">What you are editing now</p>
+              </div>
+            </div>
             {versions.map((v, i) => {
               const vid = String(v.id ?? v.versionId ?? v.version ?? v.name ?? i);
-              const when = v.createdAt ?? v.modifiedAt ?? v.timestamp ?? v.date;
+              const when = versionWhen(v);
               return (
                 <div key={vid} className="card !p-3 flex items-center gap-3">
                   <div className="w-9 h-9 rounded-lg bg-white/[0.05] grid place-items-center text-slate-400 shrink-0"><Icon.Clock size={16} /></div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm text-white truncate">{i === 0 ? 'Latest' : `Version ${versions.length - i}`}{v.author ? ` · ${v.author}` : ''}</p>
-                    <p className="text-xs muted">{when ? formatDate(when) : `Snapshot ${vid.slice(0, 8)}`}{v.sizeBytes ? ` · ${v.sizeBytes} bytes` : ''}</p>
+                    <p className="text-sm text-white">{when || `Snapshot ${vid.slice(0, 8)}`}</p>
+                    <p className="text-xs muted">Content before this save{v.author ? ` · ${v.author}` : ''}{v.sizeBytes ? ` · ${v.sizeBytes} bytes` : ''}</p>
                   </div>
-                  <button className="btn-secondary !py-1.5" onClick={() => restoreVersion(v)} disabled={restoring === vid}>
+                  <button className="btn-secondary !py-1.5" onClick={() => setRestoreAsk(v)} disabled={restoring === vid}>
                     {restoring === vid ? <Spinner size={14} /> : <Icon.Refresh size={14} />}Restore
                   </button>
                 </div>
@@ -2204,6 +2456,10 @@ function Editor({ path }: { path: string }): React.ReactElement {
           </div>
         )}
       </Modal>
+
+      <ConfirmModal open={!!restoreAsk} onClose={() => setRestoreAsk(null)} onConfirm={() => { if (restoreAsk) void restoreVersion(restoreAsk); }}
+        title="Restore this version?" confirmLabel="Restore"
+        message={`The document is replaced by its content from before the save of ${(restoreAsk && versionWhen(restoreAsk)) || 'this snapshot'}. The currently saved content stays available in the version history.`} />
 
       {/* link modal */}
       <Modal open={linkOpen} onClose={() => setLinkOpen(false)} title="Insert link" size="sm"
@@ -2225,7 +2481,7 @@ function Editor({ path }: { path: string }): React.ReactElement {
           <button className="btn-secondary w-full justify-center" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
             {uploading ? <Spinner size={16} /> : <Icon.Upload size={16} />}{uploading ? 'Uploading…' : 'Upload from device'}
           </button>
-          <div className="flex items-center gap-2 text-[11px] uppercase tracking-wide text-slate-500">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
             <span className="flex-1 h-px bg-white/[0.08]" />or<span className="flex-1 h-px bg-white/[0.08]" />
           </div>
           <div>
@@ -2249,12 +2505,12 @@ function Editor({ path }: { path: string }): React.ReactElement {
         return (
           <div className="fixed z-[60] w-60 glass-strong rounded-xl shadow-float p-1.5 animate-scale-in" style={{ top, left, maxHeight: maxH, overflowY: 'auto' }}
             onMouseDown={(e) => e.preventDefault()}>
-            <p className="text-[10px] uppercase tracking-wide text-slate-500 font-medium px-2 pt-1 pb-1.5">Insert block</p>
+            <p className="text-xs text-slate-500 font-medium px-2 pt-1 pb-1.5">Insert block</p>
             {items.map((it, i) => (
               <button key={it.key}
                 onMouseEnter={() => setSlash((s) => ({ ...s, index: i }))}
                 onClick={() => runSlash(it.key)}
-                className={cx('w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left transition-colors', i === slash.index ? 'bg-brand-500/20 text-white' : 'text-slate-200 hover:bg-white/[0.06]')}>
+                className={cx('w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left transition-colors', i === slash.index ? 'bg-ink-700 text-white' : 'text-slate-200 hover:bg-white/[0.06]')}>
                 <span className="w-8 h-8 rounded-lg grid place-items-center bg-white/[0.05] text-slate-300 shrink-0">{it.icon}</span>
                 <span className="min-w-0">
                   <span className="block text-sm truncate">{it.label}</span>
@@ -2313,34 +2569,34 @@ function Editor({ path }: { path: string }): React.ReactElement {
 
       {/* scoped editor styles */}
       <style>{`
-        .doc-editor{font-size:17px;line-height:1.85;letter-spacing:.005em;color:#e2e8f0;}
+        .doc-editor{font-size:17px;line-height:1.85;letter-spacing:.005em;color:${TONE.bone};}
         .doc-editor.doc-serif{font-family:Georgia,Cambria,"Times New Roman",serif;}
         .doc-editor:focus{outline:none;}
-        .doc-editor h1{font-size:1.95rem;font-weight:700;color:#fff;margin:1.4rem 0 .7rem;letter-spacing:-.01em;line-height:1.2;}
-        .doc-editor h2{font-size:1.5rem;font-weight:700;color:#fff;margin:1.25rem 0 .55rem;line-height:1.25;}
-        .doc-editor h3{font-size:1.22rem;font-weight:600;color:#fff;margin:1.05rem 0 .45rem;}
-        .doc-editor h4,.doc-editor h5,.doc-editor h6{font-weight:600;color:#f1f5f9;margin:.9rem 0 .35rem;}
+        .doc-editor h1{font-size:1.95rem;font-weight:700;color:${TONE.bone};margin:1.4rem 0 .7rem;letter-spacing:-.01em;line-height:1.2;}
+        .doc-editor h2{font-size:1.5rem;font-weight:700;color:${TONE.bone};margin:1.25rem 0 .55rem;line-height:1.25;}
+        .doc-editor h3{font-size:1.22rem;font-weight:600;color:${TONE.bone};margin:1.05rem 0 .45rem;}
+        .doc-editor h4,.doc-editor h5,.doc-editor h6{font-weight:600;color:${TONE.bone};margin:.9rem 0 .35rem;}
         .doc-editor p{margin:.65rem 0;}
         .doc-editor ul,.doc-editor ol{margin:.6rem 0 .6rem 1.5rem;}
         .doc-editor ul{list-style:disc;} .doc-editor ol{list-style:decimal;}
         .doc-editor li{margin:.25rem 0;}
         .doc-editor ul.cbx-tasklist{list-style:none;margin-left:.2rem;}
         .doc-editor ul.cbx-tasklist>li{position:relative;padding-left:1.9em;list-style:none;}
-        .doc-editor ul.cbx-tasklist>li::before{content:'';position:absolute;left:0;top:.28em;width:1.15em;height:1.15em;border:1.6px solid #64748b;border-radius:.35em;background:transparent;cursor:pointer;box-sizing:border-box;}
-        .doc-editor ul.cbx-tasklist>li[data-checked="true"]::before{background:#6366f1;border-color:#6366f1;}
-        .doc-editor ul.cbx-tasklist>li[data-checked="true"]::after{content:'';position:absolute;left:.36em;top:.4em;width:.32em;height:.6em;border:solid #fff;border-width:0 .16em .16em 0;transform:rotate(45deg);pointer-events:none;}
-        .doc-editor ul.cbx-tasklist>li[data-checked="true"]{color:#64748b;text-decoration:line-through;}
-        .doc-editor blockquote{border-left:3px solid rgba(99,102,241,.6);padding:.2rem 0 .2rem 1rem;margin:.8rem 0;color:#94a3b8;font-style:italic;}
-        .doc-editor pre{background:#0d1117;border:1px solid rgba(255,255,255,.08);border-radius:.6rem;padding:.9rem 1rem;margin:.8rem 0;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;line-height:1.6;white-space:pre-wrap;}
-        .doc-editor code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86em;background:rgba(255,255,255,.07);padding:.12em .4em;border-radius:.35rem;}
+        .doc-editor ul.cbx-tasklist>li::before{content:'';position:absolute;left:0;top:.28em;width:1.15em;height:1.15em;border:1.6px solid ${TONE.edge};border-radius:.35em;background:transparent;cursor:pointer;box-sizing:border-box;}
+        .doc-editor ul.cbx-tasklist>li[data-checked="true"]::before{background:${TONE.clay};border-color:${TONE.clay};}
+        .doc-editor ul.cbx-tasklist>li[data-checked="true"]::after{content:'';position:absolute;left:.36em;top:.4em;width:.32em;height:.6em;border:solid ${TONE.ink};border-width:0 .16em .16em 0;transform:rotate(45deg);pointer-events:none;}
+        .doc-editor ul.cbx-tasklist>li[data-checked="true"]{color:${TONE.quiet};text-decoration:line-through;}
+        .doc-editor blockquote{border-left:3px solid ${TONE.clay};padding:.2rem 0 .2rem 1rem;margin:.8rem 0;color:${TONE.quiet};font-style:italic;}
+        .doc-editor pre{background:${TONE.ink};border:1px solid rgb(243 234 219/.18);border-radius:6px;padding:.9rem 1rem;margin:.8rem 0;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;line-height:1.6;white-space:pre-wrap;}
+        .doc-editor code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86em;background:rgb(243 234 219/.1);padding:.12em .4em;border-radius:4px;}
         .doc-editor pre code{background:none;padding:0;}
-        .doc-editor strong,.doc-editor b{color:#fff;font-weight:700;}
-        .doc-editor a{color:#818cf8;text-decoration:underline;}
-        .doc-editor hr{border:none;border-top:1px solid rgba(255,255,255,.12);margin:1.4rem 0;}
-        .doc-editor img{max-width:100%;height:auto;border-radius:.6rem;margin:.6rem 0;display:block;}
-        .doc-editor table.cbx-table{border-collapse:collapse;width:100%;margin:.9rem 0;font-size:.95em;}
-        .doc-editor table.cbx-table td,.doc-editor table.cbx-table th{border:1px solid rgba(255,255,255,.14);padding:.5rem .65rem;min-width:2.5rem;vertical-align:top;}
-        .doc-editor table.cbx-table tr:first-child td{background:rgba(255,255,255,.04);font-weight:600;color:#fff;}
+        .doc-editor strong,.doc-editor b{color:${TONE.bone};font-weight:700;}
+        .doc-editor a{color:${TONE.lightClay};text-decoration:underline;}
+        .doc-editor hr{border:none;border-top:1px solid rgb(243 234 219/.2);margin:1.4rem 0;}
+        .doc-editor img{max-width:100%;height:auto;border-radius:6px;margin:.6rem 0;display:block;}
+        .doc-editor table{border-collapse:collapse;width:100%;margin:.9rem 0;font-size:.95em;}
+        .doc-editor table td,.doc-editor table th{border:1px solid rgb(243 234 219/.22);padding:.5rem .65rem;min-width:2.5rem;vertical-align:top;}
+        .doc-editor table tr:first-child td{background:rgb(243 234 219/.06);font-weight:600;color:${TONE.bone};}
       `}</style>
     </div>
   );

@@ -9,7 +9,8 @@ import { config } from '../config.js';
 import { db } from '../lib/db.js';
 import { assertFileAllowed } from './policy.js';
 import * as storage from './storage.js';
-import { markFileCatalogStale } from './file-catalog.js';
+import { markFileCatalogStale, moveFileCatalogPath, upsertFileCatalogFile } from './file-catalog.js';
+import { KeyedLock } from '../lib/keyed-lock.js';
 
 const RESERVATION_MS = 2 * 3600_000;
 const MAX_VERSIONS_PER_FILE = 20;
@@ -113,7 +114,7 @@ export async function timeMachineUsageBytes(userId: number): Promise<number> {
   return total;
 }
 
-export async function chargedUsageBytes(user: Pick<User, 'id' | 'username'>): Promise<number> {
+async function walkChargedUsageBytes(user: Pick<User, 'id' | 'username'>): Promise<number> {
   let total = await treeBytes(await storage.userRootAsync(user.username));
 
   // Versions and trash live outside the user root but are still the user's
@@ -139,6 +140,81 @@ export async function chargedUsageBytes(user: Pick<User, 'id' | 'username'>): Pr
   return total;
 }
 
+
+// Per-user charged-usage cache. A full walk of a large account takes seconds,
+// so writes must not repeat it. The cached figure is kept conservative: bytes
+// of every released reservation are added as `delta` (a failed write therefore
+// over-counts until the next walk, never under-counts), and a quota rejection
+// is only ever issued after a fresh walk confirmed it.
+const USAGE_TTL_MS = 2 * 60_000;
+interface UsageCacheEntry { bytes: number; delta: number; computedAt: number }
+const usageCache = new Map<number, UsageCacheEntry>();
+const usageWalks = new Map<number, Promise<number>>();
+const userReservationLock = new KeyedLock();
+
+/** Full walk; always refreshes the cache. Concurrent callers share one walk. */
+export function chargedUsageBytes(user: Pick<User, 'id' | 'username'>): Promise<number> {
+  const running = usageWalks.get(user.id);
+  if (running) return running;
+  const deltaAtStart = usageCache.get(user.id)?.delta || 0;
+  const walk = walkChargedUsageBytes(user).then(bytes => {
+    // Deltas recorded while the walk ran may or may not be included in it;
+    // keeping them may double count, which is the safe direction for quota.
+    const current = usageCache.get(user.id);
+    usageCache.set(user.id, { bytes, delta: Math.max(0, (current?.delta || 0) - deltaAtStart), computedAt: Date.now() });
+    return bytes;
+  }).finally(() => { if (usageWalks.get(user.id) === walk) usageWalks.delete(user.id); });
+  usageWalks.set(user.id, walk);
+  return walk;
+}
+
+function cachedUsage(userId: number): { bytes: number; fresh: boolean; computedAt: number } | null {
+  const entry = usageCache.get(userId);
+  if (!entry) return null;
+  return { bytes: entry.bytes + entry.delta, fresh: Date.now() - entry.computedAt < USAGE_TTL_MS, computedAt: entry.computedAt };
+}
+
+function refreshUsageInBackground(user: Pick<User, 'id' | 'username'>): void {
+  void chargedUsageBytes(user).catch(() => { /* the previous figure stays usable */ });
+}
+
+function noteUsageGrowth(userId: number, bytes: number): void {
+  const entry = usageCache.get(userId);
+  if (entry && bytes > 0) entry.delta += bytes;
+}
+
+/** Drop the cached figure (e.g. after a large delete) so the next reader walks. */
+export function invalidateChargedUsage(userId: number): void {
+  const entry = usageCache.get(userId);
+  if (entry) entry.computedAt = 0;
+}
+
+/**
+ * Usage for display (Files storage card, assistant). Returns the cached figure
+ * immediately and refreshes in the background when it is old or the file
+ * catalog was invalidated since; only a cold cache waits, and at most
+ * `coldWaitMs` before falling back to `fallbackBytes` (e.g. the catalog sum).
+ */
+export async function displayUsageBytes(user: Pick<User, 'id' | 'username'>,
+  options: { invalidatedAtMs?: number; coldWaitMs?: number; fallbackBytes?: number } = {}):
+  Promise<{ bytes: number; stale: boolean }> {
+  const cached = cachedUsage(user.id);
+  if (cached) {
+    const stale = !cached.fresh || Number(options.invalidatedAtMs || 0) > cached.computedAt;
+    if (stale) refreshUsageInBackground(user);
+    return { bytes: cached.bytes, stale };
+  }
+  const walk = chargedUsageBytes(user);
+  walk.catch(() => {});
+  const timeout = Math.max(0, options.coldWaitMs ?? 2000);
+  const result = await Promise.race([walk.then(bytes => ({ bytes, stale: false })),
+    new Promise<null>(resolve => setTimeout(() => resolve(null), timeout).unref?.())]);
+  return result || { bytes: Math.max(0, Number(options.fallbackBytes) || 0), stale: true };
+}
+
+/** Test hook. */
+export function resetChargedUsageCache(): void { usageCache.clear(); }
+
 function purgeExpiredReservations(): void {
   db.prepare("DELETE FROM storage_reservations WHERE datetime(expires_at)<=datetime('now')").run();
 }
@@ -161,15 +237,16 @@ export async function reserveStorageOperation(user: Pick<User, 'id' | 'username'
   quotaBytes: number, physicalBytes = quotaBytes, physicalPath?: string): Promise<StorageReservation> {
   const wanted = Math.max(0, Math.ceil(Number(quotaBytes) || 0));
   const wantedPhysical = Math.max(0, Math.ceil(Number(physicalBytes) || 0));
-  return withReservationLock(async () => {
+  const quota = user.storageQuotaBytes;
+  const reserve = (used: number | null) => withReservationLock(async () => {
     purgeExpiredReservations();
-    const quota = user.storageQuotaBytes;
-    const used = await chargedUsageBytes(user);
-    const reserved = activeReservations(user.id);
-    if (quota != null && used + reserved + wanted > quota) {
-      throw Object.assign(new Error('storage_quota_exceeded'), {
-        status: 507, usedBytes: used, reservedBytes: reserved, requestedBytes: wanted, quotaBytes: quota,
-      });
+    if (quota != null && used != null) {
+      const reserved = activeReservations(user.id);
+      if (used + reserved + wanted > quota) {
+        throw Object.assign(new Error('storage_quota_exceeded'), {
+          status: 507, usedBytes: used, reservedBytes: reserved, requestedBytes: wanted, quotaBytes: quota,
+        });
+      }
     }
     if (wantedPhysical > 0) {
       try {
@@ -190,6 +267,20 @@ export async function reserveStorageOperation(user: Pick<User, 'id' | 'username'
     db.prepare(`INSERT INTO storage_reservations (id,user_id,bytes,physical_bytes,expires_at)
       VALUES (?,?,?,?,?)`).run(id, user.id, wanted, wantedPhysical, new Date(Date.now() + RESERVATION_MS).toISOString());
     return { id, bytes: wanted, physicalBytes: wantedPhysical };
+  });
+  // Unlimited accounts never need the (multi-second) usage walk.
+  if (quota == null) return reserve(null);
+  // Quota accounts: serialize per user (not globally) and walk outside the
+  // global lock. A cached figure may admit a write; a rejection is re-checked
+  // against a fresh walk so a stale cache can never refuse a legal write.
+  return userReservationLock.run(String(user.id), async () => {
+    const cached = cachedUsage(user.id);
+    if (cached) {
+      if (!cached.fresh) refreshUsageInBackground(user);
+      try { return await reserve(cached.bytes); }
+      catch (error: any) { if (error?.message !== 'storage_quota_exceeded') throw error; }
+    }
+    return reserve(await chargedUsageBytes(user));
   });
 }
 
@@ -216,7 +307,11 @@ export function settleStorageReservationPhysical(reservation: StorageReservation
 
 export function releaseStorage(reservation: StorageReservation | string | null | undefined): void {
   const id = typeof reservation === 'string' ? reservation : reservation?.id;
-  if (id) db.prepare('DELETE FROM storage_reservations WHERE id=?').run(id);
+  if (!id) return;
+  const row = db.prepare('SELECT user_id,bytes FROM storage_reservations WHERE id=?').get(id) as any;
+  db.prepare('DELETE FROM storage_reservations WHERE id=?').run(id);
+  // The reserved bytes may now be on disk; fold them into the cached usage.
+  if (row) noteUsageGrowth(Number(row.user_id), Number(row.bytes) || 0);
 }
 
 export function revisionFor(stat: fs.Stats): string {
@@ -281,9 +376,17 @@ export interface CommitOptions {
   releaseReservation?: boolean;
 }
 
+// Two writes to one path must not both see "no file here yet": the second would
+// replace the first without keeping a version of it.
+const destinationLock = new KeyedLock();
+
 export async function commitTempFile(options: CommitOptions): Promise<{ revision: string; versionId: string | null; size: number }> {
+  const virtualPath = normalizedPath(options.virtualPath);
+  return destinationLock.run(`${options.user.id}:${virtualPath}`, () => commitTempFileLocked(options, virtualPath));
+}
+
+async function commitTempFileLocked(options: CommitOptions, virtualPath: string): Promise<{ revision: string; versionId: string | null; size: number }> {
   const { user } = options;
-  const virtualPath = path.posix.normalize('/' + String(options.virtualPath || '').replace(/^\/+/, ''));
   const tempStat = await fsp.stat(options.tempPath);
   if (!tempStat.isFile()) throw Object.assign(new Error('upload_not_file'), { status: 400 });
   assertFileAllowed(path.posix.basename(virtualPath), tempStat.size);
@@ -319,6 +422,7 @@ export async function commitTempFile(options: CommitOptions): Promise<{ revision
       .run(operationId);
     await pruneVersions(user.id, virtualPath);
     markFileCatalogStale(user.id);
+    await upsertFileCatalogFile(user, virtualPath);
     return { revision: revisionFor(stat), versionId, size: stat.size };
   } catch (error: any) {
     if (stage) await fsp.rm(stage, { force: true }).catch(() => {});
@@ -355,16 +459,18 @@ function rollbackPath(destination: string, operationId: string): string {
 }
 
 function rekeyTable(table: 'versions' | 'stars' | 'shares', userId: number, from: string, to: string): void {
-  const rows = db.prepare(`SELECT rowid,path FROM ${table} WHERE user_id=? AND (path=? OR path LIKE ?)`)
-    .all(userId, from, from + '/%') as Array<{ rowid: number; path: string }>;
+  // Exact prefix, not LIKE: "_" and "%" are ordinary characters in a file name,
+  // and LIKE ignores case, so it also caught look-alike folders.
+  const rows = db.prepare(`SELECT rowid,path FROM ${table} WHERE user_id=? AND (path=? OR substr(path,1,length(?))=?)`)
+    .all(userId, from, from + '/', from + '/') as Array<{ rowid: number; path: string }>;
   const update = db.prepare(`UPDATE OR REPLACE ${table} SET path=? WHERE rowid=? AND user_id=?`);
   for (const row of rows) update.run(to + row.path.slice(from.length), row.rowid, userId);
 }
 
 function rekeyAccountShares(userId: number, from: string, to: string): void {
   const rows = db.prepare(`SELECT rowid,root_path FROM account_shares
-    WHERE owner_user_id=? AND revoked_at IS NULL AND (root_path=? OR root_path LIKE ?)`)
-    .all(userId, from, from + '/%') as Array<{ rowid: number; root_path: string }>;
+    WHERE owner_user_id=? AND revoked_at IS NULL AND (root_path=? OR substr(root_path,1,length(?))=?)`)
+    .all(userId, from, from + '/', from + '/') as Array<{ rowid: number; root_path: string }>;
   const update = db.prepare(`UPDATE account_shares
     SET root_path=?,updated_at=datetime('now') WHERE rowid=? AND owner_user_id=?`);
   for (const row of rows) update.run(to + row.root_path.slice(from.length), row.rowid, userId);
@@ -442,6 +548,10 @@ export async function copyPathAtomic(options: {
 export async function movePathAtomic(options: {
   user: User; from: string; to: string; overwrite?: boolean; versionNote?: string;
 }): Promise<void> {
+  return destinationLock.run(`${options.user.id}:${normalizedPath(options.to)}`, () => movePathLocked(options));
+}
+
+async function movePathLocked(options: Parameters<typeof movePathAtomic>[0]): Promise<void> {
   const from = normalizedPath(options.from), to = normalizedPath(options.to);
   if (from === '/' || to === '/' || to === from || to.startsWith(from + '/')) {
     throw Object.assign(new Error('invalid_move_destination'), { status: 400 });
@@ -474,6 +584,8 @@ export async function movePathAtomic(options: {
     await fsp.rm(rollback, { recursive: true, force: true });
     db.prepare("UPDATE storage_operations SET status='completed',stage_path=NULL,updated_at=datetime('now') WHERE id=?").run(operationId);
     markFileCatalogStale(options.user.id);
+    moveFileCatalogPath(options.user.id, from, to);
+    if (sourceStat.isFile()) await upsertFileCatalogFile(options.user, to);
   } catch (error: any) {
     if (sourceMoved && !(await exists(source)) && await exists(destination)) {
       await fsp.rename(destination, source).catch(() => {});
@@ -486,18 +598,42 @@ export async function movePathAtomic(options: {
   }
 }
 
-export async function restoreTrashAtomic(user: User, trashId: string): Promise<void> {
+/** The original path, or "name (restored).ext" beside it when the place is taken. */
+async function freeRestorePath(user: User, original: string, isFolder: boolean): Promise<{ virtual: string; real: string }> {
+  const { dir, base, ...file } = path.posix.parse(original);
+  const name = isFolder ? base : file.name, ext = isFolder ? '' : file.ext;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const suffix = attempt === 0 ? '' : attempt === 1 ? ' (restored)' : ` (restored ${attempt})`;
+    const stem = Array.from(name);
+    while (suffix && stem.length > 1 && Buffer.byteLength(stem.join('') + suffix + ext) > 255) stem.pop();
+    const virtual = path.posix.join(dir, stem.join('') + suffix + ext);
+    const real = await storage.resolveAsync(user.username, virtual);
+    if (!(await exists(real))) return { virtual, real };
+  }
+  throw Object.assign(new Error('restore_destination_exists'), { status: 409 });
+}
+
+/** `samePlaceOnly`: when the original path is taken, leave the item in Trash and
+ * fail with restore_destination_exists instead of restoring it under a new name. */
+export async function restoreTrashAtomic(user: User, trashId: string,
+  options: { samePlaceOnly?: boolean } = {}): Promise<{ path: string }> {
+  return destinationLock.run(`${user.id}:restore`, () => restoreTrashLocked(user, trashId, !!options.samePlaceOnly));
+}
+
+async function restoreTrashLocked(user: User, trashId: string, samePlaceOnly: boolean): Promise<{ path: string }> {
   const item = db.prepare('SELECT * FROM trash WHERE id=? AND user_id=?').get(trashId, user.id) as any;
   if (!item) throw Object.assign(new Error('not_found'), { status: 404 });
-  const destination = await storage.resolveAsync(user.username, item.original_path);
-  if (await exists(destination)) throw Object.assign(new Error('restore_destination_exists'), { status: 409 });
   if (!(await exists(String(item.trashed_path)))) throw Object.assign(new Error('trash_content_missing'), { status: 410 });
+  if (samePlaceOnly && await exists(await storage.resolveAsync(user.username, String(item.original_path)))) {
+    throw Object.assign(new Error('restore_destination_exists'), { status: 409 });
+  }
+  const { virtual, real: destination } = await freeRestorePath(user, String(item.original_path), !!item.is_folder);
   const operationId = crypto.randomUUID();
   let moved = false;
   try {
     await fsp.mkdir(path.dirname(destination), { recursive: true });
     db.prepare(`INSERT INTO storage_operations (id,user_id,kind,path,stage_path,status)
-      VALUES (?,?,?,?,?,'staged')`).run(operationId, user.id, 'restore', item.original_path, item.trashed_path);
+      VALUES (?,?,?,?,?,'staged')`).run(operationId, user.id, 'restore', virtual, item.trashed_path);
     await storage.safeMove(item.trashed_path, destination);
     moved = true;
     db.transaction(() => {
@@ -505,6 +641,8 @@ export async function restoreTrashAtomic(user: User, trashId: string): Promise<v
       db.prepare("UPDATE storage_operations SET status='completed',stage_path=NULL,updated_at=datetime('now') WHERE id=?").run(operationId);
     })();
     markFileCatalogStale(user.id);
+    await upsertFileCatalogFile(user, virtual);
+    return { path: virtual };
   } catch (error: any) {
     if (moved && await exists(destination) && !(await exists(String(item.trashed_path)))) {
       await storage.safeMove(destination, item.trashed_path).catch(() => {});
@@ -531,8 +669,8 @@ export async function reconcileInterruptedStorageOperations(): Promise<void> {
         const user = db.prepare('SELECT username FROM users WHERE id=?').get(row.user_id) as any;
         const destination = user ? await storage.resolveAsync(user.username, row.path) : '';
         if (destination && !(await exists(String(row.stage_path))) && await exists(destination)) {
-          const trash = db.prepare('SELECT id FROM trash WHERE user_id=? AND original_path=? AND trashed_path=?')
-            .get(row.user_id, row.path, row.stage_path) as any;
+          const trash = db.prepare('SELECT id FROM trash WHERE user_id=? AND trashed_path=?')
+            .get(row.user_id, row.stage_path) as any;
           if (trash) db.prepare('DELETE FROM trash WHERE id=? AND user_id=?').run(trash.id, row.user_id);
         }
       } else if (row.kind === 'copy') {

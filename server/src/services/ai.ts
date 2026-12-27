@@ -7,7 +7,13 @@ import type { AiProvider } from './policy.js';
 import { OutboundHttpError, outboundJson, outboundVoid, validateOutboundUrl } from './outbound-http.js';
 
 const ds = () => config.deepseek;
-export interface AiRequestOptions { temperature?: number; provider?: AiProvider; signal?: AbortSignal; }
+export interface AiRequestOptions {
+  temperature?: number; provider?: AiProvider; signal?: AbortSignal;
+  // Opt-in controls for short structured tasks; ordinary chat keeps its defaults.
+  json?: boolean; thinking?: boolean; maxTokens?: number;
+  /** Use DeepSeek's quicker model (recommendations): ~3x faster than the main one. */
+  fast?: boolean;
+}
 const useDeepseek = (opts?: AiRequestOptions) => opts?.provider === 'external' && !!config.deepseek.apiKey;
 const ollamaBase = () => config.ollama.url.replace(/\/$/, '');
 
@@ -104,14 +110,22 @@ export async function chat(messages: AiChatMessage[], opts: AiRequestOptions = {
   if (useDeepseek(opts)) {
     const data = await aiJson('deepseek', `${ds().url}/chat/completions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ds().apiKey}` },
-      body: JSON.stringify({ model: ds().model, messages, temperature: opts.temperature ?? 0.4, stream: false }),
+      body: JSON.stringify({ model: opts.fast && ds().fastModel ? ds().fastModel : ds().model, messages, temperature: opts.temperature ?? 0.4, stream: false,
+        ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
+        ...(opts.thinking !== undefined ? { thinking: { type: opts.thinking ? 'enabled' : 'disabled' } } : {}),
+        ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+      }),
     }, opts.signal);
     return data.choices?.[0]?.message?.content || '';
   }
   const model = await ollamaPickModel();
   const data = await aiJson('ollama', `${ollamaBase()}/api/chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages, stream: false, options: { temperature: opts.temperature ?? 0.4 } }),
+    body: JSON.stringify({ model, messages, stream: false,
+      ...(opts.json ? { format: 'json' } : {}),
+      ...(opts.thinking !== undefined ? { think: opts.thinking } : {}),
+      options: { temperature: opts.temperature ?? 0.4, ...(opts.maxTokens ? { num_predict: opts.maxTokens } : {}) },
+    }),
   }, opts.signal);
   return data.message?.content || '';
 }

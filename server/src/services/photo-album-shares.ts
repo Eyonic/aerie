@@ -6,6 +6,7 @@ import { db } from '../lib/db.js';
 import { rowToUser } from '../lib/auth.js';
 import type { User } from '../lib/model.js';
 import * as photolib from './photolib.js';
+import { coverVersion } from './photo-albums.js';
 
 const MAX_ACTIVE_SHARES_PER_OWNER = 5000;
 
@@ -116,6 +117,7 @@ export function listSharedAlbums(recipientUserId: number) {
     if (features.photos === false) return [];
     return [{
       ...albumShape({ ...row, cover_path: row.effective_cover }),
+      coverVersion: coverVersion(Number(row.owner_id), row.effective_cover),
       itemCount: Number(row.item_count || 0),
       shareId: String(row.share_id),
       sharedAt: String(row.shared_at),
@@ -219,6 +221,7 @@ export function sharedAlbumItems(access: PhotoAlbumShareAccess) {
     camera: row.camera ?? null,
     lat: row.lat ?? null,
     lon: row.lon ?? null,
+    mtime: Number(row.mtime || 0),
     // Favourites are personal owner metadata, not part of a shared album.
     favorite: false,
   }));

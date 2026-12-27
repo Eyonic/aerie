@@ -8,6 +8,7 @@ import test from 'node:test';
 import Database from 'better-sqlite3';
 
 import { parsePrivateCanary } from '../src/runtime-mode.js';
+import { AERIE_MIGRATIONS } from '../src/lib/migrations.js';
 
 const execute = promisify(execFile);
 
@@ -49,7 +50,7 @@ test('private canary runs canonical DB startup without renaming legacy user file
     const after = new Database(path.join(dataDir, 'cloudbox.db'), { readonly: true });
     try {
       assert.equal((after.prepare("SELECT storage_id FROM users WHERE username='legacy-user'").get() as any).storage_id, null);
-      assert.equal(after.pragma('user_version', { simple: true }), 8);
+      assert.equal(after.pragma('user_version', { simple: true }), AERIE_MIGRATIONS.length);
     } finally { after.close(); }
     assert.equal(await fsp.readFile(path.join(legacyRoot, 'keep.txt'), 'utf8'), 'preserve me');
   } finally {

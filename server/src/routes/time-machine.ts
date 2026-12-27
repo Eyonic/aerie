@@ -70,9 +70,19 @@ router.get('/snapshots/:id/diff', async (req: AuthedRequest, res, next) => {
   try {
     const current = user(req);
     const against = typeof req.query.against === 'string' && req.query.against ? req.query.against : 'current';
-    res.json(await diffSnapshot(current.id, current.username, param(req.params.id), against, req.query.path,
-      integer(req.query.offset, 0, 1_000_000), integer(req.query.limit, 500, 1000)));
-  } catch (error) { next(error); }
+    // The client going away releases its interest in a live-tree scan; the
+    // scan stops once nobody (incl. a polling client) is waiting for it.
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) controller.abort(); });
+    // ?wait=<seconds> makes a long "compare with current" answer 202 with
+    // progress instead of holding the request; the client polls again.
+    const waitSeconds = typeof req.query.wait === 'string' ? integer(req.query.wait, 8, 60) : null;
+    const result = await diffSnapshot(current.id, current.username, param(req.params.id), against, req.query.path,
+      integer(req.query.offset, 0, 1_000_000), integer(req.query.limit, 500, 1000),
+      { signal: controller.signal, waitMs: waitSeconds == null ? undefined : waitSeconds * 1000 });
+    if (res.headersSent || controller.signal.aborted) return;
+    res.status(result.status === 'running' ? 202 : 200).json(result);
+  } catch (error: any) { if (error?.message === 'time_machine_scan_aborted' && res.destroyed) return; next(error); }
 });
 
 router.post('/snapshots/:id/restore', async (req: AuthedRequest, res, next) => {
@@ -86,7 +96,7 @@ router.post('/snapshots/:id/restore', async (req: AuthedRequest, res, next) => {
     assertTimeMachineUserActive(current.id);
     audit(current.id, current.username, 'time_machine_restore', `${snapshotId}:${sourcePath} -> ${restored.destinationPath}`, req.ip);
     assertTimeMachineUserActive(current.id);
-    notify(current.id, 'Time Machine restore complete', restored.destinationPath, 'success', '/files');
+    notify(current.id, 'Time Machine restore complete', restored.destinationPath, 'success', '/files', { category: 'jobs' });
     res.json(restored);
   } catch (error) { next(error); }
 });

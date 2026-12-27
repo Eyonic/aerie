@@ -4,7 +4,7 @@ const { normalizeOrigin, normalizeServerUrl } = require('../server-url');
 
 test('server URLs are canonicalized without losing an intentional proxy path', () => {
   assert.equal(normalizeServerUrl('https://AERIE.example:8443/cloud///'), 'https://aerie.example:8443/cloud');
-  assert.equal(normalizeServerUrl('http://192.168.1.11:8200/'), 'http://192.168.1.11:8200');
+  assert.equal(normalizeServerUrl('http://192.168.0.10:8200/'), 'http://192.168.0.10:8200');
   assert.equal(normalizeOrigin('https://aerie.example/cloud?view=files#recent'), 'https://aerie.example');
 });
 

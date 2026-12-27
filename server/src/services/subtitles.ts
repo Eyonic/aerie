@@ -1,3 +1,4 @@
+import { transcribeSegment } from './subtitle-segments.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -11,15 +12,22 @@ import { rowToUser } from '../lib/auth.js';
 import * as writes from './storage-write.js';
 import { assertFileAllowed } from './policy.js';
 import { isUsableTranscript } from '../lib/transcript.js';
-import { mediaBytes } from './media-proxy.js';
+import { SUBTITLE_FETCH, mediaBytes } from './media-proxy.js';
 import { assertContentFeature, assertJellyfinItemFeature, type JellyfinContentFeature } from './content-access.js';
 import {
   assertTranslationProviderAllowed, languageName, type TranslationProvider,
 } from './translation-preferences.js';
 
 export type SubtitleSource = { type: 'jf'; mediaSourceId: string; index: number } | { type: 'custom'; id: string };
+/** Client-supplied job source: reject junk before it becomes a queued job row or a Jellyfin URL. */
+export function isSubtitleSource(itemId: unknown, source: any): source is SubtitleSource {
+  if (!source || typeof source !== 'object') return false;
+  if (source.type === 'custom') return (typeof source.id === 'string' || typeof source.id === 'number') && /^[A-Za-z0-9_-]{1,64}$/.test(String(source.id));
+  const index = typeof source.index === 'number' ? source.index : /^\d{1,6}$/.test(String(source.index)) ? Number(source.index) : NaN;
+  return source.type === 'jf' && jf.validSubtitleSource(itemId, source.mediaSourceId, index);
+}
 type Cue = { start: number; end: number; text: string };
-type JobTask = { id: string; userId: number; run: (jobId: string) => Promise<string> };
+type JobTask = { id: string; userId: number; itemId: string; run: (jobId: string) => Promise<string> };
 type JobPayload =
   | { kind: 'generate'; itemId: string }
   | { kind: 'translate'; itemId: string; source: SubtitleSource; targetLang: string; provider?: TranslationProvider }
@@ -32,9 +40,9 @@ const uid = (p: string) => `${p}_${Date.now().toString(36)}${crypto.randomBytes(
 const full = (filename: string) => path.join(config.subtitlesDir, path.basename(filename));
 const now = () => new Date().toISOString();
 const fmt = (s: number) => {
-  s = Math.max(0, s);
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
-  const ms = Math.round((s - Math.floor(s)) * 1000);
+  // Round once, in whole milliseconds: 5.9996 s is 00:00:06.000, never 00:00:05.1000 (browsers drop such a line).
+  const total = Math.max(0, Math.round(s * 1000));
+  const h = Math.floor(total / 3_600_000), m = Math.floor(total / 60_000) % 60, sec = Math.floor(total / 1000) % 60, ms = total % 1000;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 };
 
@@ -81,6 +89,21 @@ async function insertSubtitle(itemId: string, lang: string, label: string, origi
   } finally { writes.releaseStorage(reservation); }
 }
 
+const JOB_FAILURES: Record<string, string> = {
+  subtitle_translation_failed: 'The translator gave no usable answer. Try again: the lines that were already translated are kept.',
+  translation_provider_changed: 'Your translation engine changed in Settings. Start again with the new one.',
+  external_translation_provider_unavailable: 'The cloud translator is switched off or not allowed for you.',
+  local_translation_provider_unavailable: 'The local translator is not set up.',
+  ai_disabled: 'AI tools are switched off for your account.',
+  job_cancelled: 'This job was stopped.',
+};
+
+/** Failure codes are for the program; the family reads this in notifications and Activity. */
+export function jobFailureText(error: unknown): string {
+  const message = String((error as any)?.message || '');
+  return JOB_FAILURES[message] || message || 'Something went wrong with these subtitles. Please try again.';
+}
+
 function enqueue(userId: number, prompt: string, payload: JobPayload, run: (jobId: string) => Promise<string>) {
   const pending = db.prepare("SELECT COUNT(*) count FROM jobs WHERE user_id=? AND type='subtitles' AND status IN ('queued','running')")
     .get(userId) as any;
@@ -88,10 +111,17 @@ function enqueue(userId: number, prompt: string, payload: JobPayload, run: (jobI
   const id = uid('job');
   db.prepare('INSERT INTO jobs (id,user_id,type,status,prompt,payload,progress) VALUES (?,?,?,?,?,?,0)')
     .run(id, userId, 'subtitles', 'queued', prompt, JSON.stringify(payload));
-  queue.push({ id, userId, run });
+  queue.push({ id, userId, itemId: payload.itemId, run });
   drain();
   return id;
 }
+
+/** The same address as the job itself has in Activity. */
+const videoLink = (itemId: string) => `/movies?item=${encodeURIComponent(itemId)}`;
+const videoName = async (itemId: string) => {
+  const item = await jf.itemDetail(itemId).catch(() => null);
+  return [item?.seriesName, item?.name].filter(Boolean).join(': ') || 'Your video';
+};
 
 async function drain() {
   if (active) return;
@@ -106,12 +136,14 @@ async function drain() {
     const completed = db.prepare(`UPDATE jobs SET status='done', progress=1, result_urls=?, finished_at=datetime('now')
       WHERE id=? AND status='running' AND EXISTS
         (SELECT 1 FROM users WHERE id=jobs.user_id AND disabled_at IS NULL)`).run(JSON.stringify([sid]), task.id);
-    if (completed.changes) notify(task.userId, 'Subtitles ready', 'AI subtitle job finished.', 'success');
+    if (completed.changes) db.prepare('DELETE FROM subtitle_segments WHERE job_id=?').run(task.id);
+    if (completed.changes) notify(task.userId, 'Subtitles ready',
+      `${await videoName(task.itemId)}. Choose them under Subtitles in the player.`, 'success', videoLink(task.itemId), { category: 'jobs' });
   } catch (e: any) {
-    const msg = String(e?.message || 'subtitle job failed');
+    const msg = jobFailureText(e);
     const failed = db.prepare("UPDATE jobs SET status='error', error=?, finished_at=datetime('now') WHERE id=? AND status='running'")
       .run(msg, task.id);
-    if (failed.changes) notify(task.userId, 'Subtitle job failed', msg, 'error');
+    if (failed.changes) notify(task.userId, 'Subtitles failed', `${await videoName(task.itemId)}. ${msg}`, 'error', videoLink(task.itemId), { category: 'jobs' });
   } finally {
     active = false;
     drain();
@@ -153,13 +185,16 @@ export async function resolveMediaPath(itemId: string): Promise<string> {
   return jf.directVideoStreamUrl(itemId);
 }
 
+// Nobody reads ffmpeg's messages. On a pipe, a damaged film fills it with warnings and ffmpeg then waits forever.
+const QUIET = { stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'] };
+
 function ffmpegPcm(src: string) {
-  return spawn('ffmpeg', ['-nostdin', '-v', 'error', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', '-']);
+  return spawn('ffmpeg', ['-nostdin', '-v', 'error', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', '-'], QUIET);
 }
 
 async function durationSec(itemId: string, src: string) {
   const probed = await new Promise<number>(resolve => {
-    const p = spawn('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', src]);
+    const p = spawn('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', src], QUIET);
     let out = '';
     p.stdout.on('data', d => out += d);
     p.on('close', () => resolve(Number(out.trim()) || 0));
@@ -183,13 +218,14 @@ function canonicalDetectedLanguage(value: unknown): string | undefined {
 }
 
 function splitText(text: string) {
-  const sentences = text.replace(/\s+/g, ' ').trim().match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text.trim()];
+  // Japanese and Chinese end a sentence without a space; "3.5" is not the end of one.
+  const sentences = text.replace(/\s+/g, ' ').trim().split(/(?<=[.!?\u2026])\s+|(?<=[\u3002\uFF01\uFF1F])/u);
   const pieces: string[] = [];
   for (const s of sentences.map(x => x.trim()).filter(Boolean)) {
     if (s.length <= 84) pieces.push(s);
     else {
       let cur = '';
-      for (const w of s.split(/\s+/)) {
+      for (const w of s.split(/\s+/).flatMap(word => word.length > 84 ? word.match(/.{1,40}/gu) || [word] : [word])) {
         if ((cur + ' ' + w).trim().length > 84 && cur) { pieces.push(cur); cur = w; }
         else cur = (cur + ' ' + w).trim();
       }
@@ -211,59 +247,80 @@ function wrap(text: string) {
   return lines.slice(0, 2).join('\n');
 }
 
-function cuesForSegment(start: number, end: number, text: string): Cue[] {
+/** First and last frame (20 ms each) with sound clearly above the quiet of this piece, so a line appears when it is spoken. */
+export function voicedRange(levels: number[]): { from: number; to: number } {
+  const loud = Math.max(0.006, [...levels].sort((a, b) => a - b)[Math.floor(levels.length * 0.95)] * 0.15 || 0);
+  const first = levels.findIndex(level => level > loud);
+  if (first < 0) return { from: 0, to: levels.length };
+  let last = levels.length - 1;
+  while (levels[last] <= loud) last--;
+  const from = Math.max(0, first - 10), to = Math.min(levels.length, last + 26); // 0.2 s before, 0.5 s after
+  return to - from >= 50 ? { from, to } : { from, to: Math.min(levels.length, from + 50) };
+}
+
+export function cuesForSegment(start: number, end: number, text: string): Cue[] {
   const parts = splitText(text);
-  const total = parts.reduce((n, p) => n + p.length, 0) || 1;
+  const total = parts.reduce((n, p) => n + p.length, 0) || 1, span = end - start;
+  const wanted = parts.map(p => Math.max(1, span * (p.length / total)));
+  // Many short sentences in a few seconds: everybody gets a little less, so that none falls off the end.
+  const fit = Math.min(1, span / wanted.reduce((n, seconds) => n + seconds, 0));
   let t = start;
   return parts.map((p, i) => {
-    const remaining = end - t;
-    const dur = i === parts.length - 1 ? remaining : Math.max(1, Math.min(7, (end - start) * (p.length / total)));
-    const cue = { start: t, end: Math.min(end, t + dur), text: wrap(p) };
-    t = cue.end;
+    const share = wanted[i] * fit;
+    const cue = { start: t, end: Math.min(end, t + Math.min(7, share)), text: wrap(p) };
+    t += share; // a slow speaker: the next line waits for its own turn, also when this one is already gone
     return cue;
   }).filter(c => c.end > c.start + 0.05);
 }
 
-function toVtt(cues: Cue[]) {
-  return 'WEBVTT\n\n' + cues.map((c, i) => `${i + 1}\n${fmt(c.start)} --> ${fmt(c.end)}\n${c.text.trim()}\n`).join('\n');
+/** An empty line ends a cue in VTT, and an arrow starts one: neither may come from the text itself. */
+const cueBody = (text: string) => text.replace(/\r/g, '').replace(/-->/g, '\u2192').split('\n').map(line => line.trim()).filter(Boolean).join('\n');
+
+export function toVtt(cues: Cue[]) {
+  return 'WEBVTT\n\n' + cues.map((c, i) => `${i + 1}\n${fmt(c.start)} --> ${fmt(c.end)}\n${cueBody(c.text)}\n`).join('\n');
 }
 
 async function generate(jobId: string, itemId: string, userId: number) {
   const feature = await authorizeSubtitleItem(userId, itemId);
   const src = await resolveMediaPath(itemId);
   progress(jobId, 0.01, feature);
+  if (!await whisper.available()) throw new Error('The speech recogniser is offline. Please try again later.');
   const dur = await durationSec(itemId, src);
   progress(jobId, 0.02, feature);
   const proc = ffmpegPcm(src);
+  const exited = new Promise<number | null>(resolve => { proc.once('close', resolve); proc.once('error', () => resolve(-1)); });
   const cues: Cue[] = [];
   const detectedLanguages = new Map<string, number>();
+  let failedSegments = 0, failedInARow = 0;
   let carry = Buffer.alloc(0), frames: { b: Buffer; r: number; t: number }[] = [], frameNo = 0;
   const cut = async (take: number) => {
     const seg = frames.splice(0, take);
     const avg = seg.reduce((n, f) => n + f.r, 0) / Math.max(1, seg.length);
     const start = seg[0]?.t || 0, end = (seg.at(-1)?.t || start) + 0.02;
     if (avg < 0.004) return;
-    // One flaky Whisper roundtrip must not kill a 2h job: retry once, then skip the segment.
-    let text = '';
-    let detectedLanguage: string | undefined;
-    for (let attempt = 0; attempt < 2 && !text; attempt++) {
-      try {
-        const transcript = await whisper.transcribeWithMetadata(Buffer.concat(seg.map(f => f.b)));
-        text = transcript.text.trim();
-        if (transcript.language) {
-          detectedLanguage = canonicalDetectedLanguage(transcript.language);
-        }
-      }
-      catch { if (attempt) return; }
+    const audio = Buffer.concat(seg.map(f => f.b));
+    const key = `${start}:${end}:${crypto.createHash('sha256').update(audio).digest('hex')}`;
+    const transcript = await transcribeSegment(jobId, key, audio,
+      () => progress(jobId, dur ? 0.02 + (end / dur) * 0.96 : 0.02, feature));
+    if (!transcript) {
+      failedSegments++;
+      // Every attempt can take a minute. Do not hold up everybody's subtitles for hours when the recogniser is gone.
+      if (++failedInARow >= 5) throw new Error('The speech recogniser stopped answering. Try again later: finished parts are kept.');
+      return;
     }
+    failedInARow = 0;
+    const text = transcript.text;
+    const detectedLanguage = canonicalDetectedLanguage(transcript.language);
     if (isUsableTranscript(text)) {
-      cues.push(...cuesForSegment(start, end, text));
+      const spoken = voicedRange(seg.map(f => f.r));
+      cues.push(...cuesForSegment(start + spoken.from * 0.02, start + spoken.to * 0.02, text));
       if (detectedLanguage) {
         detectedLanguages.set(detectedLanguage, (detectedLanguages.get(detectedLanguage) || 0) + Math.max(0.02, end - start));
       }
     }
     if (dur) progress(jobId, 0.02 + (end / dur) * 0.96, feature);
   };
+  try {
   for await (const chunk of proc.stdout) {
     carry = Buffer.concat([carry, chunk as Buffer]);
     while (carry.length >= 640) {
@@ -281,8 +338,11 @@ async function generate(jobId: string, itemId: string, userId: number) {
     }
   }
   if (frames.length >= 50) await cut(frames.length);
-  if (proc.exitCode && proc.exitCode !== 0) throw new Error('ffmpeg failed');
-  if (!cues.length) throw new Error('no speech detected in the audio');
+  if (await exited !== 0) throw new Error('The sound of this video could not be read.');
+  } finally { if (proc.exitCode === null) proc.kill(); }
+  if (proc.exitCode && proc.exitCode !== 0) throw new Error('The sound of this video could not be read.');
+  if (failedSegments) throw new Error(`Subtitles incomplete: ${failedSegments} audio segment(s) could not be transcribed. Retry to repair the missing passages; completed transcription is saved.`);
+  if (!cues.length) throw new Error('No speech was found in this video.');
   progress(jobId, 0.99, feature);
   const detectedLanguage = [...detectedLanguages.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 'und';
   const label = detectedLanguage === 'und' ? 'Auto-detected (AI)' : `${languageName(detectedLanguage)} (AI)`;
@@ -301,7 +361,7 @@ function parseTime(t: string) {
 }
 
 export function parseSubs(text: string): Cue[] {
-  const blocks = text.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n{2,}/);
+  const blocks = text.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n[ \t]*\n\s*/);
   const cues: Cue[] = [];
   for (const block of blocks) {
     const lines = block.split('\n').map(l => l.trimEnd()).filter(l => l.trim() && l.trim() !== 'WEBVTT');
@@ -320,17 +380,16 @@ export function parseSubs(text: string): Cue[] {
 async function sourceBytes(itemId: string, source: SubtitleSource, userId: number): Promise<{ bytes: Buffer; lang: string; label: string }> {
   if (source.type === 'custom') {
     const row = db.prepare('SELECT * FROM subtitles WHERE id=? AND item_id=? AND created_by=?').get(source.id, itemId, userId) as any;
-    if (!row) throw new Error('subtitle not found');
+    if (!row) throw Object.assign(new Error('This subtitle no longer exists.'), { status: 404 });
     const filename = full(row.filename);
     const stat = await fs.promises.stat(filename);
     if (stat.size > 16 * 1024 * 1024) throw new Error('source subtitle too large');
     return { bytes: await fs.promises.readFile(filename), lang: row.lang, label: row.label };
   }
-  const streams = await jf.mediaStreams(itemId);
+  const streams = await jf.mediaStreams(itemId, source.mediaSourceId);
   const st = streams.subtitles.find((s: any) => Number(s.index) === Number(source.index));
-  const up = await mediaBytes(jf.directSubtitleUrl(itemId, source.mediaSourceId, Number(source.index)), jf.jellyfinBase(),
-    { timeoutMs: 20_000, maxBytes: 16 * 1024 * 1024, requireOk: false });
-  if (up.status < 200 || up.status >= 300) throw new Error('source subtitle unavailable');
+  const up = await mediaBytes(jf.directSubtitleUrl(itemId, source.mediaSourceId, Number(source.index)), jf.jellyfinBase(), SUBTITLE_FETCH);
+  if (up.status < 200 || up.status >= 300) throw Object.assign(new Error('The media server could not hand over this subtitle. Please try again.'), { status: 409 });
   return { bytes: up.body, lang: st?.lang || 'und', label: st?.name || st?.lang || `Subtitle ${source.index}` };
 }
 
@@ -340,18 +399,45 @@ function extractJson(text: string) {
   return JSON.parse(s.slice(a, b + 1));
 }
 
-async function translateBatch(batch: { i: number; text: string }[], lang: string, provider: TranslationProvider) {
+type Line = { i: number; text: string };
+
+/** The translated lines in the order of the batch, or null when a line is missing, doubled or empty. */
+export function readTranslation(answer: string, batch: Line[]): string[] | null {
+  let rows: any;
+  try { rows = extractJson(answer); } catch { return null; }
+  if (!Array.isArray(rows) || rows.length !== batch.length || rows.some(row => typeof row?.text !== 'string')) return null;
+  const numbered = rows.every(row => row.i !== undefined);
+  const byNumber = new Map(rows.map((row, position) => [numbered ? Number(row.i) : batch[position].i, row.text as string]));
+  // A line without words, such as a music note, may come back empty: then it stays as it was.
+  const lines = batch.map(line => byNumber.get(line.i)?.replace(/\\n/g, '\n').trim()
+    || (byNumber.has(line.i) && !/[\p{L}\p{N}]/u.test(line.text) ? line.text : null));
+  return lines.every(line => line !== null) ? lines as string[] : null;
+}
+
+async function translateBatch(batch: Line[], lang: string, provider: TranslationProvider, authorize: () => void): Promise<string[]> {
   const sys = `You are a professional subtitle translator. Translate every subtitle into ${languageName(lang)} (${lang}). Keep meaning, natural colloquial phrasing, line breaks (\\n), and names. Return ONLY the same JSON shape.`;
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const out = await instruct(sys, JSON.stringify(batch), 0.2, { provider });
-      const arr = extractJson(out);
-      if (Array.isArray(arr) && arr.length === batch.length) return arr.map((x: any, i: number) => String(x?.text ?? batch[i].text));
-      lastError = new Error('translation_response_invalid');
-    } catch (error) { lastError = error; }
-  }
-  throw Object.assign(new Error('subtitle_translation_failed'), { cause: lastError });
+  let requests = 0, errorsInARow = 0, kept = 0, lastError: unknown;
+  // Small models often join two lines in a long list. Then ask again in halves, instead of giving up on the whole film.
+  const ask = async (part: Line[]): Promise<string[]> => {
+    for (let attempt = 0; attempt < (part.length > 1 ? 1 : 2) && errorsInARow < 2 && requests < 24; attempt++) {
+      authorize();
+      requests++;
+      try {
+        const lines = readTranslation(await instruct(sys, JSON.stringify(part), 0.2, { provider }), part);
+        errorsInARow = 0;
+        if (lines) return lines;
+        lastError = new Error('translation_response_invalid');
+      } catch (error) { errorsInARow++; lastError = error; }
+    }
+    // One stubborn line stays in its own language; it may not cost the whole film.
+    if (part.length === 1 && errorsInARow === 0 && requests < 24 && kept < 2 && batch.length > 2) { kept++; return [part[0].text]; }
+    if (part.length < 2 || errorsInARow >= 2 || requests >= 24) {
+      throw Object.assign(new Error('subtitle_translation_failed'), { cause: lastError });
+    }
+    const half = Math.ceil(part.length / 2);
+    return [...await ask(part.slice(0, half)), ...await ask(part.slice(half))];
+  };
+  return ask(batch);
 }
 
 async function translate(jobId: string, itemId: string, source: SubtitleSource, targetLang: string, userId: number,
@@ -361,11 +447,21 @@ async function translate(jobId: string, itemId: string, source: SubtitleSource, 
   const src = await sourceBytes(itemId, source, userId);
   progress(jobId, 0.02, feature);
   const cues = parseSubs(decodeSubtitle(src.bytes));
-  const total = Math.max(1, Math.ceil(cues.length / 40));
+  if (!cues.length) throw new Error('This subtitle has no readable text.');
+  const total = Math.ceil(cues.length / 40);
   for (let b = 0; b < total; b++) {
     const slice = cues.slice(b * 40, b * 40 + 40).map((c, i) => ({ i, text: c.text }));
     assertTranslationProviderAllowed(userId, provider);
-    const translated = await translateBatch(slice, targetLang, provider);
+    // A retry, or a restart of the server, continues after the parts that were already translated.
+    const key = `translate:${crypto.createHash('sha256').update(JSON.stringify([targetLang, provider, b, slice])).digest('hex')}`;
+    const saved = db.prepare('SELECT transcript FROM subtitle_segments WHERE job_id=? AND segment_key=?').get(jobId, key) as any;
+    const translated: string[] = saved ? JSON.parse(saved.transcript)
+      : await translateBatch(slice, targetLang, provider, () => {
+        assertTranslationProviderAllowed(userId, provider);
+        progress(jobId, 0.05 + (b / total) * 0.93, feature); // stops here too when the job was cancelled
+      });
+    if (!saved) db.prepare('INSERT OR REPLACE INTO subtitle_segments(job_id,segment_key,transcript,language) VALUES (?,?,?,?)')
+      .run(jobId, key, JSON.stringify(translated), targetLang);
     translated.forEach((t, i) => { cues[b * 40 + i].text = t; });
     progress(jobId, 0.05 + ((b + 1) / total) * 0.93, feature);
   }
@@ -381,7 +477,7 @@ export function translateSubtitles(itemId: string, source: SubtitleSource, targe
 
 function audioChannels(src: string): Promise<number> {
   return new Promise(resolve => {
-    const p = spawn('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'default=nw=1:nk=1', src]);
+    const p = spawn('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'default=nw=1:nk=1', src], QUIET);
     let out = '';
     p.stdout.on('data', d => out += d);
     p.on('close', () => resolve(Number(out.trim()) || 2));
@@ -400,7 +496,8 @@ async function audioEnvelope(itemId: string, jobId: string, feature: JellyfinCon
   const src = await resolveMediaPath(itemId), dur = await durationSec(itemId, src);
   const ch = await audioChannels(src);
   const af = ch >= 3 ? ['-af', 'pan=mono|c0=FC'] : [];
-  const proc = spawn('ffmpeg', ['-nostdin', '-v', 'error', '-i', src, ...af, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', '-']);
+  const proc = spawn('ffmpeg', ['-nostdin', '-v', 'error', '-i', src, ...af, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', '-'], QUIET);
+  proc.once('error', () => { /* no sound arrives; reported below */ });
   let carry = Buffer.alloc(0), frame = Buffer.alloc(0), idx = 0;
   const energy: number[] = [];
   for await (const chunk of proc.stdout) {
@@ -410,6 +507,7 @@ async function audioEnvelope(itemId: string, jobId: string, feature: JellyfinCon
       if (frame.length >= 3200) { energy.push(rms(frame)); frame = Buffer.alloc(0); idx++; if (dur && idx % 50 === 0) progress(jobId, 0.05 + ((idx / 10) / dur) * 0.65, feature); }
     }
   }
+  if (!energy.length) throw new Error('The sound of this video could not be read.');
   const n = energy.length, half = 50; // 100-frame (10 s) rolling window
   const sorted = [...energy].sort((a, b) => a - b), base = Math.max(0.003, sorted[Math.floor(n * 0.3)] || 0);
   const bits = new Array(n).fill(0);
@@ -473,7 +571,7 @@ async function sync(jobId: string, itemId: string, source: SubtitleSource, userI
   const src = await sourceBytes(itemId, source, userId);
   progress(jobId, 0.02, feature);
   const cues = parseSubs(decodeSubtitle(src.bytes));
-  if (!cues.length) throw new Error('subtitle has no readable cues');
+  if (!cues.length) throw new Error('This subtitle has no readable text.');
   progress(jobId, 0.05, feature);
   const a = await audioEnvelope(itemId, jobId, feature);
   progress(jobId, 0.72, feature);
@@ -494,7 +592,7 @@ async function sync(jobId: string, itemId: string, source: SubtitleSource, userI
   // Energy↔subtitle correlation tops out around 0.1 even on a perfect match, so
   // gate on the peak's prominence over the landscape, not an absolute r.
   if (best.score < 0.05 || best.score - best.median < 0.05) {
-    throw new Error('could not confidently match this subtitle to the audio');
+    throw new Error('This subtitle could not be matched to the sound. It may belong to another version of the video.');
   }
   const { aP, s } = envFor(best.ratio);
   const mid = Math.floor(a.length / 2);
@@ -508,15 +606,16 @@ async function sync(jobId: string, itemId: string, source: SubtitleSource, userI
     const slope = (y2 - y1) / Math.max(1, x2 - x1);
     shifted.forEach(c => {
       const st = c.start * best.ratio, en = c.end * best.ratio;
-      c.start = Math.max(0, st + y1 + slope * (st - x1));
-      c.end = Math.max(c.start + 0.1, en + y1 + slope * (en - x1));
+      c.start = st + y1 + slope * (st - x1);
+      c.end = en + y1 + slope * (en - x1);
     });
   } else {
     const off = best.off / 10;
-    shifted.forEach(c => { c.start = Math.max(0, c.start * best.ratio + off); c.end = Math.max(c.start + 0.1, c.end * best.ratio + off); });
+    shifted.forEach(c => { c.start = c.start * best.ratio + off; c.end = c.end * best.ratio + off; });
   }
   progress(jobId, 0.99, feature);
-  return (await insertSubtitle(itemId, src.lang, `${src.label} (synced)`, 'synced', userId, toVtt(shifted), feature)).id;
+  return (await insertSubtitle(itemId, src.lang, `${src.label.replace(/ \(synced\)$/, '')} (synced)`, 'synced', userId,
+    toVtt(shifted.filter(c => c.end > 0.1)), feature)).id;
 }
 
 export function syncSubtitles(itemId: string, source: SubtitleSource, userId: number) {
@@ -544,17 +643,33 @@ export function decodeSubtitle(bytes: Buffer) {
   return repairDoubleUtf8(best);
 }
 
+// The characters Windows-1252 has at 0x80-0x9F, where Latin-1 has none.
+const CP1252 = new Map([...'\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178']
+  .map((char, index) => [char, [0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8e, 0x91, 0x92, 0x93, 0x94,
+    0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f][index]] as const));
+const DOUBLE_UTF8 = new RegExp(`[\\u00C2-\\u00F4][\\u0080-\\u00BF${[...CP1252.keys()].join('')}]{1,3}`, 'gu');
+
+/** UTF-8 that was once read as Windows-1252. Only the broken pieces change; good text around them stays. */
 function repairDoubleUtf8(s: string) {
-  if (!/[\u00C3\u00C2\u00E2\u20AC]/.test(s)) return s;
-  const fixed = Buffer.from(s, 'latin1').toString('utf8');
+  if (!mojibakeCount(s)) return s;
+  const fixed = s.replace(DOUBLE_UTF8, piece => {
+    const bytes = Buffer.from([...piece].map(char => CP1252.get(char) ?? char.charCodeAt(0)));
+    const size = bytes[0] >= 0xf0 ? 4 : bytes[0] >= 0xe0 ? 3 : 2;
+    if (bytes.length < size) return piece;
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)) + piece.slice(size); }
+    catch { return piece; }
+  });
   return mojibakeCount(fixed) < mojibakeCount(s) ? fixed : s;
 }
 
 function htmlEntities(s: string) {
   const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
   return s.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (_m, e) => {
-    if (e[0] === '#') return String.fromCodePoint(parseInt(e.slice(e[1]?.toLowerCase() === 'x' ? 2 : 1), e[1]?.toLowerCase() === 'x' ? 16 : 10));
-    return named[e.toLowerCase()] ?? '';
+    if (e[0] === '#') {
+      const code = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    }
+    return named[e.toLowerCase()] ?? _m;
   });
 }
 
@@ -564,19 +679,27 @@ function cleanText(t: string) {
     .split('\n').map(l => l.replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n').trim();
 }
 
-export async function cleanSubtitles(itemId: string, source: SubtitleSource, userId: number) {
-  const feature = await authorizeSubtitleItem(userId, itemId);
-  const src = await sourceBytes(itemId, source, userId);
-  const raw = parseSubs(decodeSubtitle(src.bytes)).map(c => ({ ...c, text: cleanText(c.text) })).filter(c => c.text);
+export function tidyCues(source: Cue[]): Cue[] {
   const cues: Cue[] = [];
-  for (const c of raw) {
+  for (const c of source.map(c => ({ ...c, text: cleanText(c.text) })).filter(c => c.text).sort((a, b) => a.start - b.start)) {
     const prev = cues.at(-1);
-    if (prev && prev.text === c.text) prev.end = Math.max(prev.end, c.end);
+    // The same line again right away is a double; much later it is simply said again.
+    if (prev && prev.text === c.text && c.start - prev.end < 0.3) prev.end = Math.max(prev.end, c.end);
+    // Two people at the same moment: show both lines.
+    else if (prev && c.start - prev.start < 0.1) { if (!`\n${prev.text}\n`.includes(`\n${c.text}\n`)) prev.text += `\n${c.text}`; prev.end = Math.max(prev.end, c.end); }
     else cues.push(c);
   }
   for (let i = 0; i < cues.length - 1; i++) if (cues[i].end > cues[i + 1].start) cues[i].end = cues[i + 1].start;
+  return cues;
+}
+
+export async function cleanSubtitles(itemId: string, source: SubtitleSource, userId: number) {
+  const feature = await authorizeSubtitleItem(userId, itemId);
+  const src = await sourceBytes(itemId, source, userId);
+  const cues = tidyCues(parseSubs(decodeSubtitle(src.bytes)));
+  if (!cues.length) throw Object.assign(new Error('This subtitle has no readable text.'), { status: 422 });
   assertSubtitleFeatureStillEnabled(userId, feature);
-  return insertSubtitle(itemId, src.lang, `${src.label} (cleaned)`, 'cleaned', userId, toVtt(cues.filter(c => c.end > c.start)), feature);
+  return insertSubtitle(itemId, src.lang, `${src.label.replace(/ \(cleaned\)$/, '')} (cleaned)`, 'cleaned', userId, toVtt(cues), feature);
 }
 
 // Re-queue durable work left behind by a deploy. The operation restarts from
@@ -597,7 +720,7 @@ export function recoverSubtitleJobs() {
       if (p.kind === 'sync' && p.itemId && p.source) run = id => sync(id, p.itemId, p.source, row.userId);
       if (!run) throw new Error('invalid payload');
       db.prepare("UPDATE jobs SET status='queued',progress=0,error=NULL,finished_at=NULL WHERE id=?").run(row.id);
-      queue.push({ id: row.id, userId: row.userId, run });
+      queue.push({ id: row.id, userId: row.userId, itemId: p.itemId, run });
     } catch {
       db.prepare(`UPDATE jobs SET status='error',error=?,finished_at=datetime('now') WHERE id=?`)
         .run('Interrupted by a server restart. This older job cannot be resumed.', row.id);
@@ -607,3 +730,20 @@ export function recoverSubtitleJobs() {
 }
 
 setTimeout(recoverSubtitleJobs, 0).unref();
+
+export async function retrySubtitleJob(id: string, userId: number) {
+  const row = db.prepare("SELECT payload FROM jobs WHERE id=? AND user_id=? AND type='subtitles' AND status='error'").get(id, userId) as any;
+  if (!row) throw Object.assign(new Error('job_not_retryable'), { status: 409 });
+  const p = JSON.parse(row.payload || '{}') as JobPayload;
+  if (!p.itemId) throw Object.assign(new Error('This older job has no saved parameters. Open the title to start again.'), { status: 409 });
+  await authorizeSubtitleItem(userId, p.itemId);
+  const run = p.kind === 'generate' ? (jobId: string) => generate(jobId, p.itemId, userId)
+    : p.kind === 'translate' && p.source && p.targetLang ? (jobId: string) => translate(jobId, p.itemId, p.source, p.targetLang, userId, p.provider || 'local')
+    : p.kind === 'sync' && p.source ? (jobId: string) => sync(jobId, p.itemId, p.source, userId) : null;
+  if (!run) throw Object.assign(new Error('job_not_retryable'), { status: 409 });
+  const pending = db.prepare("SELECT count(*) n FROM jobs WHERE user_id=? AND type='subtitles' AND status IN ('queued','running')").get(userId) as any;
+  if (pending.n >= 5) throw Object.assign(new Error('too_many_active_subtitle_jobs'), { status: 429 });
+  const updated = db.prepare("UPDATE jobs SET status='queued',error=NULL,finished_at=NULL,acknowledged_at=NULL WHERE id=? AND user_id=? AND status='error'").run(id, userId);
+  if (!updated.changes) throw Object.assign(new Error('job_not_retryable'), { status: 409 });
+  queue.push({ id, userId, itemId: p.itemId, run }); void drain();
+}

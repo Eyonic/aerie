@@ -92,7 +92,8 @@ async function existingIds(): Promise<Map<string, boolean>> {
 // lookups per load would be far too slow — so library status is matched by
 // normalized name and the MBID is resolved lazily at request time. Cached 6h.
 let trendCache: { at: number; items: Omit<MusicResult, 'status'>[] } | null = null;
-const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+// Any script counts: with a-z only, every Japanese or Cyrillic name would compare equal (empty).
+const normName = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 export async function trendingArtists(): Promise<MusicResult[]> {
   let base = trendCache && Date.now() - trendCache.at < 6 * 3600_000 ? trendCache.items : null;
@@ -129,14 +130,39 @@ export async function trendingArtists(): Promise<MusicResult[]> {
 // Live library detail per MBID, for the music "My requests" rail. Deliberately
 // throws on a Lidarr outage: an empty map would make every request read as
 // "Removed", while a 500 lets the frontend keep its last-known statuses.
-export async function artistStatuses(): Promise<Map<string, { name: string; posterUrl?: string; status: 'requested' | 'downloading' | 'available'; percent: number }>> {
-  const list = await ld('/artist');
-  return new Map((list || []).map((a: any) => {
-    const files = a.statistics?.trackFileCount || 0;
-    const percent = Math.round(a.statistics?.percentOfTracks ?? (files > 0 ? 100 : 0));
-    const status = files > 0 ? (percent >= 100 ? 'available' : 'downloading') : 'requested';
-    return [a.foreignArtistId, { name: a.artistName, posterUrl: pickImage(a.images), status, percent }];
-  }));
+export type ArtistRequestState = 'requested' | 'downloading' | 'available';
+export type ArtistStatus = { name: string; posterUrl?: string; status: ArtistRequestState; percent: number; partial?: boolean };
+
+/**
+ * Honest request state from Lidarr's artist statistics + queue. `percentOfTracks`
+ * counts every monitored release (incl. unreleased/never-seeded ones), so it
+ * rarely reaches 100 %: an artist with downloaded tracks and nothing in the
+ * download queue is "available" (possibly partial), not "Downloading 63 %".
+ */
+export function artistState(statistics: { trackFileCount?: number; percentOfTracks?: number } | undefined,
+  queued: boolean): Pick<ArtistStatus, 'status' | 'percent' | 'partial'> {
+  const files = Number(statistics?.trackFileCount) || 0;
+  const raw = Number(statistics?.percentOfTracks);
+  const percent = Math.max(0, Math.min(100, Math.round(Number.isFinite(raw) ? raw : (files > 0 ? 100 : 0))));
+  if (queued) return { status: 'downloading', percent, ...(files > 0 && percent < 100 ? { partial: true } : {}) };
+  if (files > 0) return { status: 'available', percent, ...(percent < 100 ? { partial: true } : {}) };
+  return { status: 'requested', percent: 0 };
+}
+
+/** Lidarr artist ids with something in the download queue (empty on failure). */
+async function queuedArtistIds(): Promise<Set<number>> {
+  try {
+    const queue = await ld('/queue?page=1&pageSize=500&includeUnknownArtistItems=false');
+    const records: any[] = Array.isArray(queue?.records) ? queue.records : Array.isArray(queue) ? queue : [];
+    return new Set(records.map(r => Number(r?.artistId)).filter(id => Number.isSafeInteger(id) && id > 0));
+  } catch { return new Set(); }
+}
+
+export async function artistStatuses(): Promise<Map<string, ArtistStatus>> {
+  const [list, queued] = await Promise.all([ld('/artist'), queuedArtistIds()]);
+  return new Map((list || []).map((a: any) => [a.foreignArtistId, {
+    name: a.artistName, posterUrl: pickImage(a.images), ...artistState(a.statistics, queued.has(Number(a.id))),
+  }]));
 }
 
 export async function listArtistNames(): Promise<string[]> {
@@ -158,14 +184,14 @@ export async function requestArtist(foreignArtistId: string): Promise<{ ok: bool
 }
 
 // "Request" from the trending rail: no MBID on chart entries, so add Lidarr's top
-// lookup match for the name.
-export async function requestArtistByName(name: string): Promise<{ ok: boolean; name?: string; already?: boolean; foreignArtistId?: string }> {
+// lookup match for the name. `exact` (automatic picks) never settles for a lookalike.
+export async function requestArtistByName(name: string, opts: { exact?: boolean } = {}): Promise<{ ok: boolean; name?: string; already?: boolean; foreignArtistId?: string }> {
   if (!name.trim()) throw new Error('artist not found');
   const found = await ld(`/artist/lookup?term=${encodeURIComponent(name)}`);
   // The lookup is fuzzy — prefer an exact (normalized) name match over the top
   // hit so short chart names can't silently add the wrong artist's discography.
   const n = normName(name);
-  const artist = (found || []).find((a: any) => normName(a.artistName || '') === n) || (found || [])[0];
+  const artist = (found || []).find((a: any) => normName(a.artistName || '') === n) || (opts.exact ? undefined : (found || [])[0]);
   if (!artist) throw new Error('artist not found');
   if ((await existingIds()).has(artist.foreignArtistId)) return { ok: true, already: true, name: artist.artistName, foreignArtistId: artist.foreignArtistId };
   return addArtist(artist);

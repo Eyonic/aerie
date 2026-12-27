@@ -34,6 +34,10 @@ sqlite.exec(`
     user_id INTEGER NOT NULL, base TEXT NOT NULL, compacted_through INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id,base)
   );
+  CREATE TABLE trash (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, original_path TEXT NOT NULL, trashed_path TEXT NOT NULL,
+    name TEXT NOT NULL, is_folder INTEGER NOT NULL DEFAULT 0, deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 const testDb = {
   exec: (sql: string) => sqlite.exec(sql),
@@ -176,4 +180,66 @@ test('hard compaction cap remains bounded and forces lagging clients through a m
   const tail = fabric.changesAfter(userId, base, compacted.compactedThrough, 20);
   assert.equal(tail.fullManifestRequired, false);
   assert.deepEqual(tail.items.map(item => item.cursor), cursors.slice(4));
+});
+
+test('an unreadable folder never turns into deletes on the devices', async () => {
+  const root = path.join(sandbox, 'files', 'bob', 'Sync', 'Work');
+  const locked = path.join(root, 'locked');
+  await fsp.mkdir(locked, { recursive: true });
+  await fsp.writeFile(path.join(locked, 'kept.txt'), 'still here');
+  await fsp.writeFile(path.join(root, 'open.txt'), 'open');
+  await fabric.reconcileBase(42, 'Sync/Work', root);
+  const before = fabric.manifest(42, 'Sync/Work');
+  assert.equal(before.entries.length, 2);
+
+  const readdir = fsp.readdir.bind(fsp) as any;
+  const broken = mock.method(fsp, 'readdir', (async (dir: string, options: any) => {
+    if (dir === locked) throw Object.assign(new Error('read failed'), { code: 'EIO' });
+    return readdir(dir, options);
+  }) as any);
+  try {
+    await fsp.writeFile(path.join(root, 'new.txt'), 'new');
+    await fabric.reconcileBase(42, 'Sync/Work', root);
+  } finally { broken.mock.restore(); }
+  assert.deepEqual(fabric.changesAfter(42, 'Sync/Work', before.cursor, 20).items.map(item => [item.kind, item.rel]),
+    [['upsert', 'new.txt']], 'new files still sync, nothing is deleted');
+
+  await fsp.rm(locked, { recursive: true });
+  await fabric.reconcileBase(42, 'Sync/Work', root);
+  assert.deepEqual(fabric.manifest(42, 'Sync/Work').entries.map(entry => entry.rel), ['new.txt', 'open.txt'], 'a real delete still counts');
+});
+
+test('a lost disk stops the sync instead of deleting everything', async () => {
+  const home = path.join(sandbox, 'files', 'carol');
+  const root = path.join(home, 'Sync', 'Work');
+  await fsp.mkdir(root, { recursive: true });
+  await fsp.writeFile(path.join(root, 'a.txt'), 'a');
+  await fabric.reconcileBase(43, 'Sync/Work', root);
+
+  await fsp.rename(home, `${home}-away`);
+  await fsp.mkdir(home);
+  await assert.rejects(fabric.reconcileBase(43, 'Sync/Work', root), { message: 'sync_storage_unavailable', status: 503 });
+  await fsp.rmdir(home);
+  await assert.rejects(fabric.reconcileBase(43, 'Sync/Work', root), { status: 503 });
+  assert.equal(fabric.manifest(43, 'Sync/Work').entries.length, 1);
+
+  await fsp.rename(`${home}-away`, home);
+  await fsp.rm(root, { recursive: true });
+  await fabric.reconcileBase(43, 'Sync/Work', root);
+  assert.equal(fabric.manifest(43, 'Sync/Work').entries.length, 0, 'a folder removed in Files is still removed');
+});
+
+test('trashing the only folder somebody has is a real delete, an old trash entry is not', async () => {
+  const home = path.join(sandbox, 'files', 'dave');
+  const root = path.join(home, 'Sync', 'Work');
+  await fsp.mkdir(root, { recursive: true });
+  await fsp.writeFile(path.join(root, 'a.txt'), 'a');
+  await fabric.reconcileBase(44, 'Sync/Work', root);
+  await fsp.rm(path.join(home, 'Sync'), { recursive: true });
+  const trash = testDb.prepare("INSERT INTO trash (id,user_id,original_path,trashed_path,name,is_folder,deleted_at) VALUES (?,44,'/Sync','/x','Sync',1,datetime('now',?))");
+  trash.run('t_old', '-1 day');
+  await assert.rejects(fabric.reconcileBase(44, 'Sync/Work', root), { status: 503 });
+  trash.run('t_new', '+0 seconds');
+  await fabric.reconcileBase(44, 'Sync/Work', root);
+  assert.equal(fabric.manifest(44, 'Sync/Work').entries.length, 0);
 });

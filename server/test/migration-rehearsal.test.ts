@@ -6,10 +6,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import Database from 'better-sqlite3';
+import { AERIE_MIGRATIONS } from '../src/lib/migrations.js';
 
 const execute = promisify(execFile);
 
-test('migration rehearsal runs canonical v8 schema and directory bootstrap without the HTTP server', async () => {
+test('migration rehearsal runs canonical v10 schema and directory bootstrap without the HTTP server', async () => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aerie-rehearsal-'));
   const sourceDir = path.join(root, 'source');
   const stageDir = path.join(root, 'stage');
@@ -32,7 +33,7 @@ test('migration rehearsal runs canonical v8 schema and directory bootstrap witho
       timeout: 30_000,
     });
     const output = result.stdout.trim().split('\n').at(-1) || '{}';
-    assert.deepEqual(JSON.parse(output), { ok: true, userVersion: 8, bootstrapDirectories: 12 });
+    assert.deepEqual(JSON.parse(output), { ok: true, userVersion: AERIE_MIGRATIONS.length, bootstrapDirectories: 12 });
     assert.doesNotMatch(result.stdout + result.stderr, /listening|scheduler started/i);
 
     for (const directory of [
@@ -44,10 +45,14 @@ test('migration rehearsal runs canonical v8 schema and directory bootstrap witho
     }
     const migrated = new Database(path.join(stageDir, 'cloudbox.db'), { readonly: true });
     try {
-      assert.equal(migrated.pragma('user_version', { simple: true }), 8);
-      for (const table of ['trusted_devices', 'device_presence', 'time_machine_snapshots', 'stereo_renditions']) {
+      assert.equal(migrated.pragma('user_version', { simple: true }), AERIE_MIGRATIONS.length);
+      for (const table of ['trusted_devices', 'device_presence', 'time_machine_snapshots', 'stereo_renditions', 'media_favorites', 'step_days', 'step_tokens',
+        'step_profiles', 'step_events', 'step_quests', 'step_achievements', 'step_items', 'step_chests', 'step_gifts', 'step_moments',
+        'step_moment_views', 'step_moment_reactions', 'step_chat', 'step_chat_reactions', 'step_nudges', 'step_ai_quests']) {
         assert.ok(migrated.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table), table);
       }
+      const userColumns = (migrated.prepare('PRAGMA table_info(users)').all() as any[]).map(column => column.name);
+      for (const column of ['ai_mode_max', 'totp_last_step']) assert.ok(userColumns.includes(column), column);
     } finally { migrated.close(); }
   } finally {
     await fsp.rm(root, { recursive: true, force: true });

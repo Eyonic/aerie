@@ -1,13 +1,19 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { enqueueUploads } from '../lib/upload-queue';
+import { useBackToClose } from '../lib/back-close';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
-import { cx, formatBytes, formatRelative, formatDate, copyText } from '../lib/utils';
-import { useAuth, usePlayer, toast, useToasts } from '../lib/store';
+import { cx, formatBytes, formatRelative, formatDate, copyText, plural } from '../lib/utils';
+import { useAuth, usePlayerControls, toast, useToasts } from '../lib/store';
 import { Spinner, PageLoader, EmptyState, PageHeader, Modal, Menu, ProgressBar, Badge, ConfirmModal } from '../components/ui';
 import { SharedSpaces } from '../components/SharedSpaces';
-import type { AccountSharePermission, FileEntry, FileListing, StorageUsage, FileKind, Share } from '../lib/model';
+import type { AccountSharePermission, CraftApp, FileEntry, FileListing, StorageUsage, FileKind, Share } from '../lib/model';
+import { TONE } from '../lib/tones';
+import { appsFor, craftApps, studioUrl } from '../lib/craft';
 
+import { currentLocale } from '../lib/i18n';
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -31,24 +37,23 @@ function kindIcon(kind: FileKind, size = 20) {
     case 'spreadsheet': case 'csv': return <Icon.Sheet size={size} />;
     case 'document': case 'markdown': case 'text': case 'pdf': return <Icon.Doc size={size} />;
     case 'code': return <Icon.Doc size={size} />;
-    case 'archive': return <Icon.Files size={size} />;
-    default: return <Icon.Files size={size} />;
+    case 'archive': return <Icon.Doc size={size} />;
+    default: return <Icon.Doc size={size} />;
   }
 }
 
 // Tint used for the icon tile per kind, keeps the grid colourful but cohesive.
 function kindColor(kind: FileKind): string {
   switch (kind) {
-    case 'folder': return '#6366f1';
-    case 'image': return '#ec4899';
-    case 'video': return '#f43f5e';
-    case 'audio': return '#a855f7';
-    case 'spreadsheet': case 'csv': return '#10b981';
-    case 'document': case 'markdown': case 'text': return '#22d3ee';
-    case 'pdf': return '#ef4444';
-    case 'code': return '#f59e0b';
-    case 'archive': return '#94a3b8';
-    default: return '#64748b';
+    case 'folder': return TONE.clay;
+    case 'image': return TONE.ochre;
+    case 'video': return TONE.steel;
+    case 'audio': return TONE.bone;
+    case 'spreadsheet': case 'csv': return TONE.done;
+    case 'document': case 'markdown': case 'text': return TONE.sea;
+    case 'pdf': return TONE.rose;
+    case 'code': return TONE.sea;
+    default: return TONE.quiet;
   }
 }
 
@@ -59,7 +64,23 @@ function isThumbable(e: FileEntry) {
   return e.kind === 'image' || e.kind === 'video';
 }
 
+// In the Android app a download is handed to the phone's own browser, which has
+// no Aerie session, so a plain /api/files/raw link answers 401 there and nothing
+// is saved. The app asks for a short-lived ticket link instead; browsers keep
+// the direct link, which their own session cookie authorises.
+async function nativeDownload(path: string) {
+  try {
+    const link = await api.files.downloadLink(path);
+    window.location.assign(new URL(link.url, window.location.origin).toString());
+    const mb = link.sizeBytes > 0 ? `${Math.max(1, Math.round(link.sizeBytes / 1048576))} MB` : '';
+    toast('Download started', 'success', [link.filename, mb, 'see your downloads'].filter(Boolean).join(' · '));
+  } catch (e: any) {
+    toast('Download failed', 'error', e?.message);
+  }
+}
+
 function triggerDownload(path: string) {
+  if ((window as any).CloudBoxNative) { void nativeDownload(path); return; }
   const a = document.createElement('a');
   a.href = api.files.rawUrl(path, true);
   a.download = '';
@@ -68,19 +89,46 @@ function triggerDownload(path: string) {
   a.remove();
 }
 
+const FILE_ERRORS: Record<string, string> = {
+  already_exists: 'There is already something with this name in that folder.',
+  restore_destination_exists: 'There is already something with this name in the original folder. Rename or move that one first.',
+  invalid_name: 'This name cannot be used. Leave out / and \\ and other special signs.',
+  invalid_move_destination: 'A folder cannot be moved into itself.',
+  invalid_copy_destination: 'A folder cannot be copied into itself.',
+  not_found: 'It is no longer there. It may have been moved or deleted.',
+  destination_not_folder: 'That folder no longer exists.',
+  trash_content_missing: 'The contents are no longer in Trash.',
+  storage_quota_exceeded: 'Your storage is full. Delete something first.',
+  storage_device_full: 'The storage is full.',
+};
+function fileError(error: any): string {
+  if (error instanceof TypeError) return 'No connection. Check your internet and try again.';
+  return FILE_ERRORS[error?.message] || error?.message || 'Please try again.';
+}
+
 // Long-press → enter/toggle selection on touch devices. Suppresses the tap that
 // follows so a long-press never also opens the item.
-function useLongPress(onLong: () => void, ms = 420) {
+function useLongPress(onLong: () => void, onRightClick: () => void, ms = 420) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fired = useRef(false);
+  const touching = useRef(false);
   const clear = () => { if (timer.current) { clearTimeout(timer.current); timer.current = null; } };
+  const fire = () => { clear(); fired.current = true; onLong(); try { (navigator as any).vibrate?.(15); } catch {} };
+  const end = () => { touching.current = false; clear(); };
   return {
     fired,
+    // Android also sends a context menu event for the same long press: it must
+    // not switch the selection back off.
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      if (!touching.current && (e.nativeEvent as PointerEvent).pointerType !== 'touch') onRightClick();
+      else if (!fired.current) fire();
+    },
     handlers: {
-      onTouchStart: () => { fired.current = false; clear(); timer.current = setTimeout(() => { fired.current = true; onLong(); try { (navigator as any).vibrate?.(15); } catch {} }, ms); },
+      onTouchStart: () => { touching.current = true; fired.current = false; clear(); timer.current = setTimeout(fire, ms); },
       onTouchMove: clear,
-      onTouchEnd: clear,
-      onTouchCancel: clear,
+      onTouchEnd: end,
+      onTouchCancel: end,
     },
   };
 }
@@ -89,35 +137,50 @@ function useLongPress(onLong: () => void, ms = 420) {
 // Folder picker (used for Move / Copy)
 // ---------------------------------------------------------------------------
 
-function FolderPicker({ open, title, onClose, onPick, actionLabel }:
-  { open: boolean; title: string; onClose: () => void; onPick: (dir: string) => void; actionLabel: string }) {
+/** "/a/b/c.txt" → "/a/b"; the root for anything at top level or unknown. */
+export function parentFolder(entryPath?: string): string {
+  const parts = (entryPath || '').split('/').filter(Boolean);
+  return parts.length > 1 ? '/' + parts.slice(0, -1).join('/') : '/';
+}
+
+function FolderPicker({ open, title, onClose, onPick, actionLabel, initialPath = '/', moving = [] }:
+  { open: boolean; title: string; onClose: () => void; onPick: (dir: string) => void; actionLabel: string;
+    /** Where browsing starts: the folder the user is in, not Home. */
+    initialPath?: string;
+    /** Items being moved: they cannot go into themselves or to where they already are. */
+    moving?: string[] }) {
   const [path, setPath] = useState('/');
   const [listing, setListing] = useState<FileListing | null>(null);
   const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     setLoading(true);
+    setFailed(false);
     api.files.list(path, 'name', 'asc')
-      .then(setListing)
-      .catch(() => setListing(null))
-      .finally(() => setLoading(false));
+      .then(next => { if (active) setListing(next); })
+      .catch(() => { if (active) { setListing(null); setFailed(true); } })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, [path, open]);
 
-  useEffect(() => { if (open) setPath('/'); }, [open]);
+  useEffect(() => { if (open) setPath(initialPath || '/'); }, [open]);
 
-  const folders = (listing?.entries || []).filter(e => e.isFolder);
+  const folders = (listing?.entries || []).filter(e => e.isFolder && !moving.includes(e.path));
+  const alreadyHere = moving.length > 0 && moving.every(p => parentFolder(p) === path);
 
   return (
     <Modal open={open} onClose={onClose} title={title} size="md"
       footer={<>
         <button className="btn-secondary" onClick={onClose}>Cancel</button>
-        <button className="btn-primary" onClick={() => onPick(path)}>{actionLabel} here</button>
+        <button className="btn-primary" disabled={loading || failed || alreadyHere} onClick={() => onPick(path)}>{actionLabel} here</button>
       </>}>
       <div className="flex items-center gap-1 flex-wrap text-sm mb-3">
         {(listing?.breadcrumbs || [{ name: 'Home', path: '/' }]).map((b, i) => (
           <React.Fragment key={b.path}>
-            {i > 0 && <Icon.ChevronRight size={13} className="text-slate-600" />}
+            {i > 0 && <Icon.ChevronRight size={13} className="text-slate-500" />}
             <button className={cx('px-1.5 py-0.5 rounded hover:bg-white/[0.06]', b.path === path ? 'text-white font-medium' : 'text-slate-400')}
               onClick={() => setPath(b.path)}>{i === 0 ? 'Home' : b.name}</button>
           </React.Fragment>
@@ -126,6 +189,8 @@ function FolderPicker({ open, title, onClose, onPick, actionLabel }:
       <div className="rounded-xl border border-white/[0.06] bg-ink-900/60 max-h-72 overflow-y-auto min-h-[8rem]">
         {loading ? (
           <div className="grid place-items-center py-10 text-brand-400"><Spinner /></div>
+        ) : failed ? (
+          <div className="grid place-items-center py-10 text-center text-sm muted">This folder could not be loaded.</div>
         ) : folders.length === 0 ? (
           <div className="grid place-items-center py-10 text-center text-sm muted">No subfolders here</div>
         ) : folders.map(f => (
@@ -133,11 +198,11 @@ function FolderPicker({ open, title, onClose, onPick, actionLabel }:
             className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left hover:bg-white/[0.05] transition-colors border-b border-white/[0.03] last:border-0">
             <Icon.Folder size={17} className="text-brand-400 shrink-0" />
             <span className="text-sm text-slate-200 truncate flex-1">{f.name}</span>
-            <Icon.ChevronRight size={15} className="text-slate-600" />
+            <Icon.ChevronRight size={15} className="text-slate-500" />
           </button>
         ))}
       </div>
-      <p className="text-xs muted mt-3">Destination: <span className="text-slate-300 font-mono">{path}</span></p>
+      <p className="text-xs muted mt-3">Destination: <span className="text-slate-300 font-mono">{path}</span>{alreadyHere && ' · it is already here, choose another folder'}</p>
     </Modal>
   );
 }
@@ -148,10 +213,11 @@ function FolderPicker({ open, title, onClose, onPick, actionLabel }:
 
 function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => void }) {
   const nav = useNavigate();
-  const player = usePlayer();
+  const player = usePlayerControls();
   const [text, setText] = useState<string | null>(null);
-  const [loadingText, setLoadingText] = useState(false);
   const wantsText = TEXT_KINDS.includes(entry.kind);
+  const [loadingText, setLoadingText] = useState(wantsText);
+  const [imageState, setImageState] = useState<'full' | 'thumb' | 'failed'>('full');
 
   useEffect(() => {
     if (!wantsText) return;
@@ -165,9 +231,11 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
   const raw = api.files.rawUrl(entry.path);
 
   const body = (() => {
-    if (entry.kind === 'image' || IMG_EXT.test(entry.name)) {
+    if (imageState !== 'failed' && (entry.kind === 'image' || IMG_EXT.test(entry.name))) {
       return <div className="grid place-items-center bg-ink-950 rounded-xl overflow-hidden">
-        <img src={raw} className="max-h-[65vh] w-auto object-contain" alt={entry.name} />
+        {/* Phone photos such as HEIC do not open in every browser; their thumbnail does. */}
+        <img src={imageState === 'full' ? raw : api.files.thumbUrl(entry.path)} className="max-h-[65vh] w-auto object-contain" alt={entry.name}
+          onError={() => setImageState(state => state === 'full' ? 'thumb' : 'failed')} />
       </div>;
     }
     if (entry.kind === 'video') {
@@ -175,7 +243,7 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
     }
     if (entry.kind === 'audio') {
       return <div className="py-10 px-6 grid place-items-center bg-ink-900/60 rounded-xl">
-        <div className="w-20 h-20 rounded-2xl bg-accent-purple/15 grid place-items-center text-accent-purple mb-5"><Icon.Music size={34} /></div>
+        <div className="w-20 h-20 rounded-2xl bg-ink-700 grid place-items-center text-brand-500 mb-5"><Icon.Music size={34} /></div>
         <p className="text-sm text-slate-300 text-center mb-4">Play this file in Aerie’s persistent player so it keeps playing while you browse.</p>
         <button className="btn-primary" onClick={() => {
           player.playTrack({ id: entry.id, title: entry.name, subtitle: entry.parent, streamUrl: raw, kind: 'music' });
@@ -184,7 +252,7 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
       </div>;
     }
     if (entry.kind === 'pdf') {
-      return <iframe src={raw} title={entry.name} className="w-full h-[65vh] rounded-xl bg-white" />;
+      return <iframe src={raw} title={entry.name} className="w-full h-[65vh] rounded-xl bg-paper" />;
     }
     if (wantsText) {
       if (loadingText) return <div className="grid place-items-center py-16 text-brand-400"><Spinner /></div>;
@@ -201,6 +269,15 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
     );
   })();
 
+  const [craft, setCraft] = useState<CraftApp[]>([]);
+  useEffect(() => { let on = true; craftApps().then(a => { if (on) setCraft(a); }); return () => { on = false; }; }, []);
+  const craftMatches = appsFor(craft, entry.name);
+  const craftButtons = craftMatches.slice(0, 2).map(a => (
+    <button key={a.id} className="btn-secondary" onClick={() => nav(studioUrl(a.id, entry.path))} title={`Open in ${a.name}`}>
+      <Icon.Edit size={15} /> <span className="hidden sm:inline">{a.name}</span>
+    </button>
+  ));
+
   const openActions: React.ReactNode = (() => {
     if (entry.kind === 'document' || entry.kind === 'markdown' || entry.kind === 'text') {
       return <button className="btn-secondary" onClick={() => nav(`/documents?path=${encodeURIComponent(entry.path)}`)}><Icon.Edit size={15} /> <span className="hidden sm:inline">Open in editor</span></button>;
@@ -210,17 +287,19 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
     }
     if (entry.kind === 'image') {
       return <>
-        <button className="btn-secondary" onClick={() => nav(`/image-editor?path=${encodeURIComponent(entry.path)}`)}><Icon.Crop size={15} /> <span className="hidden sm:inline">Image Editor</span></button>
+        {craftButtons}
+        <button className="btn-secondary" onClick={() => nav(`/image-editor?path=${encodeURIComponent(entry.path)}`)}><Icon.Crop size={15} /> <span className="hidden sm:inline">AI Retouch</span></button>
         <button className="btn-secondary" onClick={() => nav('/ai-images')}><Icon.Sparkles size={15} /> <span className="hidden sm:inline">AI Studio</span></button>
       </>;
     }
     if (entry.kind === 'audio') {
-      return <button className="btn-secondary" onClick={() => {
+      return <><button className="btn-secondary" onClick={() => {
         player.playTrack({ id: entry.id, title: entry.name, subtitle: entry.parent, streamUrl: raw, kind: 'music' });
         onClose();
-      }}><Icon.Play size={15} /> <span className="hidden sm:inline">Play in player</span></button>;
+      }}><Icon.Play size={15} /> <span className="hidden sm:inline">Play in player</span></button>{craftButtons}</>;
     }
-    return null;
+    // Video, PDF, SVG, PSD …: whichever Craft app opens it.
+    return craftButtons.length ? <>{craftButtons}</> : null;
   })();
 
   return (
@@ -233,7 +312,7 @@ function PreviewModal({ entry, onClose }: { entry: FileEntry; onClose: () => voi
       <div className="flex items-center gap-3 mb-4 text-xs">
         <Badge color="slate">{entry.kind}</Badge>
         <span className="muted">{formatBytes(entry.size)}</span>
-        <span className="text-slate-600">·</span>
+        <span className="text-slate-500">·</span>
         <span className="muted">Modified {formatRelative(entry.modifiedAt)}</span>
       </div>
       {body}
@@ -263,8 +342,11 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
   const [allowDownload, setAllowDownload] = useState(true);
   const [usePassword, setUsePassword] = useState(false);
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [expiryDays, setExpiryDays] = useState(0);
   const [creating, setCreating] = useState(false);
+  // The server's own minimum. Without it an empty field would make an open link.
+  const passwordMissing = usePassword && password.trim().length < 8;
   const [share, setShare] = useState<Share | null>(null);
 
   // Always show the full absolute public URL now that /s/:id share pages work,
@@ -297,19 +379,20 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
   };
 
   const create = async () => {
+    if (passwordMissing) return;
     setCreating(true);
     try {
       const expiresAt = expiryDays ? new Date(Date.now() + expiryDays * 86400000).toISOString() : null;
       const s = await api.shares.create({
         path: entry.path, name: entry.name, type: 'link', permission: 'view', allowDownload,
-        password: usePassword && password.trim() ? password.trim() : undefined,
+        password: usePassword ? password.trim() : undefined,
         expiresAt,
       });
       setShare(s);
       onChanged();
       toast('Share link created', 'success');
     } catch {
-      toast('Could not create share link', 'error', 'The sharing backend may not be configured.');
+      toast('Could not create share link', 'error', 'Please try again. If it keeps failing, public links may be switched off on this server.');
     } finally {
       setCreating(false);
     }
@@ -333,12 +416,12 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
         : share
           ? <button className="btn-primary" onClick={onClose}>Done</button>
           : <><button className="btn-secondary" onClick={onClose}>Cancel</button>
-              <button className="btn-primary" onClick={create} disabled={creating}>{creating ? <Spinner size={16} /> : <Icon.Link size={15} />} Create link</button></>}>
+              <button className="btn-primary" onClick={create} disabled={creating || passwordMissing}>{creating ? <Spinner size={16} /> : <Icon.Link size={15} />} Create link</button></>}>
       <div className="flex rounded-xl bg-ink-950 p-1 mb-4" role="tablist" aria-label="Sharing method">
         <button role="tab" aria-selected={mode === 'household'} onClick={() => setMode('household')}
-          className={cx('flex-1 rounded-lg px-3 py-2 text-sm transition-colors', mode === 'household' ? 'bg-brand-500/20 text-brand-200' : 'text-slate-400 hover:text-white')}>Household member</button>
+          className={cx('flex-1 rounded-lg px-3 py-2 text-sm transition-colors', mode === 'household' ? 'bg-white font-semibold text-ink-950' : 'text-slate-400 hover:text-white')}>Household member</button>
         <button role="tab" aria-selected={mode === 'link'} onClick={() => setMode('link')}
-          className={cx('flex-1 rounded-lg px-3 py-2 text-sm transition-colors', mode === 'link' ? 'bg-brand-500/20 text-brand-200' : 'text-slate-400 hover:text-white')}>Public link</button>
+          className={cx('flex-1 rounded-lg px-3 py-2 text-sm transition-colors', mode === 'link' ? 'bg-white font-semibold text-ink-950' : 'text-slate-400 hover:text-white')}>Public link</button>
       </div>
 
       {mode === 'household' ? accountSharedWith ? (
@@ -350,13 +433,13 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
         <div className="space-y-4">
           {people.length ? <>
             <div><label className="section-title block mb-2" htmlFor="share-recipient">Person</label>
-              <select id="share-recipient" className="form-select" value={recipientId || ''} onChange={event => setRecipientId(Number(event.target.value))}>
+              <select id="share-recipient" className="input" value={recipientId || ''} onChange={event => setRecipientId(Number(event.target.value))}>
                 {people.map(person => <option key={person.id} value={person.id}>{person.displayName} (@{person.username})</option>)}
               </select></div>
             <div><span className="section-title block mb-2">Access</span><div className="grid grid-cols-2 gap-2">
-              <button onClick={() => setPermission('viewer')} aria-pressed={permission === 'viewer'} className={cx('rounded-xl border p-3 text-left', permission === 'viewer' ? 'border-brand-500/50 bg-brand-500/10' : 'border-white/[0.07] bg-ink-900/60')}>
+              <button onClick={() => setPermission('viewer')} aria-pressed={permission === 'viewer'} className={cx('rounded-xl border p-3 text-left', permission === 'viewer' ? 'border-brand-500 bg-ink-700' : 'border-edge bg-ink-900')}>
                 <span className="text-sm text-white block">Viewer</span><span className="text-xs muted">Open and download</span></button>
-              <button onClick={() => setPermission('editor')} aria-pressed={permission === 'editor'} className={cx('rounded-xl border p-3 text-left', permission === 'editor' ? 'border-brand-500/50 bg-brand-500/10' : 'border-white/[0.07] bg-ink-900/60')}>
+              <button onClick={() => setPermission('editor')} aria-pressed={permission === 'editor'} className={cx('rounded-xl border p-3 text-left', permission === 'editor' ? 'border-brand-500 bg-ink-700' : 'border-edge bg-ink-900')}>
                 <span className="text-sm text-white block">Editor</span><span className="text-xs muted">Add and change items</span></button>
             </div></div>
             <div className="rounded-xl border border-white/[0.06] bg-ink-900/60 px-3 py-2.5 text-xs text-slate-300">
@@ -383,7 +466,7 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
       ) : (
         <div className="space-y-4">
           <div className="rounded-xl border border-white/[0.06] bg-ink-900/60 px-3 py-2.5 text-sm text-slate-300">
-            Public links remain anonymous and read-only. Use Household member for private viewer or editor access.
+            With a public link people can look, not change anything. To let a family member make changes, use Household member.
           </div>
 
           <div>
@@ -391,7 +474,7 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
             <div className="flex gap-2 flex-wrap">
               {EXPIRY_OPTS.map(o => (
                 <button key={o.days} onClick={() => setExpiryDays(o.days)}
-                  className={cx('chip', expiryDays === o.days && '!bg-brand-500/20 !text-brand-200 !border-brand-500/40')}>{o.label}</button>
+                  className={cx('chip', expiryDays === o.days && 'chip-on')}>{o.label}</button>
               ))}
             </div>
           </div>
@@ -408,13 +491,16 @@ function ShareModal({ entry, onClose, onChanged }: { entry: FileEntry; onClose: 
                 className="w-4 h-4 rounded accent-brand-500" />
               <span className="text-sm text-slate-300">Password protect</span>
             </label>
-            {usePassword && (
+            {usePassword && (<>
               <div className="mt-2.5 relative animate-fade-in">
                 <Icon.Shield size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-                <input type="text" value={password} onChange={e => setPassword(e.target.value)} autoFocus
-                  placeholder="Set a password" className="input w-full !pl-9" />
+                <input type={showPassword ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)} autoFocus
+                  autoComplete="new-password" maxLength={256} aria-describedby="share-password-hint" aria-label="Share password" placeholder="Set a password" className="input w-full !pl-9 !pr-10" />
+                <button type="button" className="absolute right-1.5 top-1/2 -translate-y-1/2 icon-btn !w-8 !h-8" onClick={() => setShowPassword(v => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword}><Icon.Eye size={15} /></button>
               </div>
-            )}
+              <p id="share-password-hint" className="text-xs muted mt-1.5">Use at least 8 characters.</p>
+            </>)}
           </div>
         </div>
       )}
@@ -492,26 +578,6 @@ function VersionsModal({ entry, onClose, onRestored }: { entry: FileEntry; onClo
 // Main page
 // ---------------------------------------------------------------------------
 
-interface UploadItem {
-  id: string;
-  name: string;
-  size: number;
-  pct: number;
-  status: 'queued' | 'uploading' | 'done' | 'error' | 'cancelled';
-  file: File;
-  relativePath: string;
-  targetPath: string;
-  controller: AbortController;
-  error?: string;
-}
-
-function uploadErrorMessage(error: unknown): string {
-  if (error instanceof DOMException && error.name === 'AbortError') return 'Cancelled — you can retry this upload.';
-  const raw = error instanceof Error ? error.message : String(error || 'Upload failed');
-  if (/network|failed to fetch|upload_failed/i.test(raw)) return 'Connection lost. Retry to continue the upload.';
-  return raw.length > 140 ? `${raw.slice(0, 137)}…` : raw;
-}
-
 // Recursively walk dropped DataTransferItem entries (files + folders) into a
 // flat list of files with their relative paths, so folder drops keep structure.
 function collectDropEntries(roots: any[]): Promise<{ files: File[]; rel: string[] }> {
@@ -542,17 +608,26 @@ const uid = () => `u${Date.now().toString(36)}_${_uidSeq++}`;
 
 export default function Files() {
   const nav = useNavigate();
-  const player = usePlayer();
+  const player = usePlayerControls();
   const [params, setParams] = useSearchParams();
   const tab = (params.get('tab') as Tab) || 'files';
   const path = params.get('path') || '/';
+  const page = Math.max(0, Number(params.get('page')) || 0);
+  const setPage = (value: number) => setParams(old => { const p = new URLSearchParams(old); p.set('page', String(value)); return p; });
 
   const [listing, setListing] = useState<FileListing | null>(null);
+  const [craft, setCraft] = useState<CraftApp[]>([]);
+  useEffect(() => { let on = true; craftApps().then(a => { if (on) setCraft(a); }); return () => { on = false; }; }, []);
   const [flatEntries, setFlatEntries] = useState<FileEntry[]>([]); // recent / starred
   const [shares, setShares] = useState<Share[]>([]);
   const [shareGeneration, setShareGeneration] = useState(0);
   const [trash, setTrash] = useState<any[]>([]);
   const [usage, setUsage] = useState<StorageUsage | null>(null);
+  const [usageFailed, setUsageFailed] = useState(false);
+  const loadUsage = () => {
+    setUsageFailed(false);
+    api.files.usage().then(setUsage).catch(() => setUsageFailed(true));
+  };
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
@@ -563,8 +638,6 @@ export default function Files() {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [dragOver, setDragOver] = useState(false);
-  const [uploads, setUploads] = useState<UploadItem[]>([]);
-  const [uploadPanelOpen, setUploadPanelOpen] = useState(true);
 
   // modals
   const [newFolder, setNewFolder] = useState(false);
@@ -572,6 +645,15 @@ export default function Files() {
   const [rename, setRename] = useState<FileEntry | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [preview, setPreview] = useState<FileEntry | null>(null);
+  useEffect(() => {
+    const item = params.get('item'); if (!item) return;
+    let active = true;
+    api.files.entry(item).then(entry => { if (active) setPreview(entry); })
+      .catch(() => { if (active) toast('Could not open that file', 'error'); })
+      // Leaving ?item= behind reopens the file on the next page and makes the same search hit do nothing.
+      .finally(() => { if (active) setParams(old => { const p = new URLSearchParams(old); p.delete('item'); return p; }, { replace: true }); });
+    return () => { active = false; };
+  }, [params]);
   const [shareEntry, setShareEntry] = useState<FileEntry | null>(null);
   const [versionsEntry, setVersionsEntry] = useState<FileEntry | null>(null);
   const [confirmDel, setConfirmDel] = useState<{ paths: string[]; label: string } | null>(null);
@@ -582,48 +664,13 @@ export default function Files() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const loadSequenceRef = useRef(0);
-  const uploadsRef = useRef<UploadItem[]>([]);
-
-  // The backend also pushes a per-file "upload" notification over SSE, which the
-  // global bell surfaces as its own toast — duplicating our single client-side
-  // upload summary. While an upload is in flight (and briefly after) we swallow
-  // those server upload toasts on the Files page, keeping only our own summary.
-  const uploadSuppress = useRef<{ active: boolean; myId: string | null }>({ active: false, myId: null });
-  useEffect(() => {
-    const unsub = useToasts.subscribe((s) => {
-      if (!uploadSuppress.current.active) return;
-      const stray = s.toasts.filter(t => t.id !== uploadSuppress.current.myId && /upload/i.test(t.title));
-      if (stray.length) {
-        const dismiss = useToasts.getState().dismiss;
-        stray.forEach(t => dismiss(t.id));
-      }
-    });
-    return unsub;
-  }, []);
 
   useEffect(() => { localStorage.setItem('cb_files_view', view); }, [view]);
 
-  useEffect(() => { uploadsRef.current = uploads; }, [uploads]);
-
-  // Successful rows can clear themselves, but failures remain until the user
-  // retries or explicitly clears them. A transient toast is not a recovery UI.
-  useEffect(() => {
-    if (uploads.length === 0) return;
-    if (uploads.some(u => u.status === 'uploading' || u.status === 'queued')) return;
-    if (!uploads.some(u => u.status === 'done')) return;
-    const t = setTimeout(() => setUploads(prev => prev.filter(u => u.status !== 'done')), 5000);
-    return () => clearTimeout(t);
-  }, [uploads]);
-  useEffect(() => {
-    if (!uploads.some(u => u.status === 'uploading' || u.status === 'queued')) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [uploads]);
   useEffect(() => { setSelected(new Set()); setQuery(''); }, [tab, path]);
 
   // ---- data loading --------------------------------------------------------
-  const requestKey = `${tab}:${tab === 'files' ? `${path}:${sort}:${dir}` : ''}`;
+  const requestKey = `${tab}:${tab === 'files' ? `${path}:${sort}:${dir}:${page}:${query}` : ''}`;
   const activeRequestKeyRef = useRef(requestKey);
   activeRequestKeyRef.current = requestKey;
   const load = useCallback(async () => {
@@ -636,7 +683,7 @@ export default function Files() {
     setLoadError(null);
     try {
       if (tab === 'files') {
-        const next = await api.files.list(path, sort, dir);
+        const next = await api.files.list(path, sort, dir, { offset: page * 100, limit: 100, query });
         if (!isCurrent()) return;
         setListing(next);
       } else if (tab === 'recent') {
@@ -659,15 +706,18 @@ export default function Files() {
       if (isCurrent()) setLoadedKey(requestKey);
     } catch (error: any) {
       if (!isCurrent()) return;
-      setLoadError(error?.message || 'The storage backend may be offline.');
-      toast('Could not load files', 'error', 'The storage backend may be offline.');
+      setLoadError(fileError(error));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [tab, path, sort, dir, requestKey]);
+  }, [tab, path, sort, dir, page, query, requestKey]);
 
-  useEffect(() => { void load(); }, [load]);
-  useEffect(() => { api.files.usage().then(setUsage).catch(() => setUsage(null)); }, []);
+  // Undo runs seconds later, perhaps in another folder: it refreshes what is on screen then.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => { const timer = setTimeout(() => void load(), query ? 200 : 0); return () => clearTimeout(timer); }, [load]);
+  useEffect(() => { setSelected(new Set()); }, [page, query, sort, dir]);
+  useEffect(loadUsage, []);
 
   // ---- navigation ----------------------------------------------------------
   const go = (nextTab: Tab, nextPath?: string) => {
@@ -682,7 +732,7 @@ export default function Files() {
   const hasCurrentData = loadedKey === requestKey;
   const entries = useMemo(() => {
     let e = rawEntries;
-    if (query.trim()) {
+    if (query.trim() && tab !== 'files') {
       const q = query.toLowerCase();
       e = e.filter(x => x.name.toLowerCase().includes(q));
     }
@@ -704,6 +754,7 @@ export default function Files() {
   const allSelected = entries.length > 0 && selected.size >= entries.length;
   const toggleSelectAll = () => setSelected(allSelected ? new Set() : new Set(entries.map(e => e.path)));
 
+  useBackToClose(selected.size > 0, clearSelection);
   // Esc clears an active selection.
   useEffect(() => {
     if (selected.size === 0) return;
@@ -713,91 +764,19 @@ export default function Files() {
   }, [selected.size]);
 
   // ---- actions -------------------------------------------------------------
-  const runUploadItem = async (item: UploadItem): Promise<boolean> => {
-    if (item.controller.signal.aborted) {
-      setUploads(prev => prev.map(u => u.id === item.id
-        ? { ...u, status: 'cancelled', error: 'Cancelled — you can retry this upload.' }
-        : u));
-      return false;
-    }
-    setUploads(prev => prev.map(u => u.id === item.id ? { ...u, status: 'uploading', error: undefined } : u));
-    try {
-      await api.files.upload(item.targetPath, [item.file], [item.relativePath],
-        pct => setUploads(prev => prev.map(u => u.id === item.id ? { ...u, pct } : u)),
-        item.controller.signal);
-      setUploads(prev => prev.map(u => u.id === item.id ? { ...u, pct: 100, status: 'done', error: undefined } : u));
-      return true;
-    } catch (error) {
-      const cancelled = item.controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError');
-      setUploads(prev => prev.map(u => u.id === item.id ? {
-        ...u,
-        status: cancelled ? 'cancelled' : 'error',
-        error: uploadErrorMessage(error),
-      } : u));
-      return false;
-    }
-  };
-
   const doUpload = async (files: File[], relativePaths?: string[]) => {
     if (!files.length) return;
-    const targetPath = path;
-    if (tab !== 'files') { go('files', path); }
-    const items: UploadItem[] = files.map((file, i) => {
-      const relativePath = relativePaths?.[i] || (file as any).webkitRelativePath || file.name;
-      return {
-        id: uid(), name: relativePath, size: file.size, pct: 0, status: 'queued',
-        file, relativePath, targetPath, controller: new AbortController(),
-      };
-    });
-    setUploads(prev => [...prev, ...items]);
-    setUploadPanelOpen(true);
-    uploadSuppress.current = { active: true, myId: null };
-    let ok = 0, failed = 0;
-    // Upload one at a time so each file reports its own progress and huge files
-    // don't stall the whole batch behind a single request.
-    for (const item of items) {
-      if (await runUploadItem(item)) ok++;
-      else failed++;
-    }
-    // Fire our single summary toast, capturing its id so the suppressor above
-    // never dismisses our own — only the redundant server upload notifications.
-    const before = new Set(useToasts.getState().toasts.map(t => t.id));
-    uploadSuppress.current.active = false;
-    if (failed === 0) toast('Upload complete', 'success', `${ok} item${ok > 1 ? 's' : ''} added.`);
-    else if (ok === 0) toast('Upload failed', 'error', `${failed} item${failed > 1 ? 's' : ''} could not be uploaded.`);
-    else toast('Upload finished with errors', 'warning', `${ok} uploaded, ${failed} failed.`);
-    const mine = useToasts.getState().toasts.find(t => !before.has(t.id));
-    uploadSuppress.current.myId = mine ? mine.id : null;
-    uploadSuppress.current.active = true;
-    // Keep swallowing late-arriving server upload notifications, then stand down.
-    setTimeout(() => { uploadSuppress.current.active = false; }, 6000);
-    await load();
-    api.files.usage().then(setUsage).catch(() => {});
+    if (tab !== 'files') go('files', path);
+    enqueueUploads(path, files, relativePaths);
   };
-
-  const retryUpload = async (id: string) => {
-    const previous = uploadsRef.current.find(u => u.id === id);
-    if (!previous || (previous.status !== 'error' && previous.status !== 'cancelled')) return;
-    const retry: UploadItem = { ...previous, controller: new AbortController(), pct: 0, status: 'queued', error: undefined };
-    setUploads(items => items.map(item => item.id === id ? retry : item));
-    setUploadPanelOpen(true);
-    const ok = await runUploadItem(retry);
-    toast(ok ? 'Upload complete' : 'Upload failed', ok ? 'success' : 'error',
-      ok ? `${retry.name} was uploaded.` : 'The item remains here so you can retry again.');
-    await load();
-    api.files.usage().then(setUsage).catch(() => {});
-  };
-
-  const cancelUpload = (id: string) => {
-    const item = uploadsRef.current.find(upload => upload.id === id);
-    if (!item || (item.status !== 'queued' && item.status !== 'uploading')) return;
-    item.controller.abort();
-    setUploads(items => items.map(upload => upload.id === id
-      ? { ...upload, status: 'cancelled', error: 'Cancelled — you can retry this upload.' }
-      : upload));
-  };
-
-  const clearFinishedUploads = () => setUploads(prev => prev.filter(u => u.status === 'uploading' || u.status === 'queued'));
+  useEffect(() => {
+    // Hundreds of small files finish within seconds: refresh at most once a second, always after the last one.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => { timer = undefined; void loadRef.current(); loadUsage(); };
+    const schedule = () => { timer ??= setTimeout(refresh, 1000); };
+    window.addEventListener('aerie:upload-complete', schedule);
+    return () => { window.removeEventListener('aerie:upload-complete', schedule); clearTimeout(timer); };
+  }, []);
 
   const onFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files: File[] = e.target.files ? Array.from(e.target.files) : [];
@@ -829,32 +808,43 @@ export default function Files() {
     if (files.length) doUpload(files);
   };
 
+  const busyRef = useRef(false);
+  // Shown inside the dialog: a toast would sit dimmed behind it.
+  const [nameError, setNameError] = useState('');
+  useEffect(() => { setNameError(''); }, [newFolder, rename, newFolderName, renameValue]);
   const createFolder = async () => {
     const name = newFolderName.trim();
-    if (!name) return;
+    if (!name || busyRef.current) return;
+    busyRef.current = true;
     try {
       await api.files.mkdir(path, name);
       toast('Folder created', 'success');
       setNewFolder(false);
       setNewFolderName('');
-      await load();
-    } catch {
-      toast('Could not create folder', 'error');
-    }
+    } catch (error) {
+      setNameError(fileError(error));
+      return;
+    } finally { busyRef.current = false; }
+    // Not part of "busy": on a slow line the next new folder or rename must not be ignored.
+    await loadRef.current();
   };
 
   const doRename = async () => {
     if (!rename) return;
     const nv = renameValue.trim();
     if (!nv || nv === rename.name) { setRename(null); return; }
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
       await api.files.rename(rename.path, nv);
       toast('Renamed', 'success');
       setRename(null);
-      await load();
-    } catch {
-      toast('Rename failed', 'error');
-    }
+      clearSelection();
+    } catch (error) {
+      setNameError(fileError(error));
+      return;
+    } finally { busyRef.current = false; }
+    await loadRef.current();
   };
 
   const doStar = async (e: FileEntry) => {
@@ -870,38 +860,76 @@ export default function Files() {
   const doDelete = async (paths: string[]) => {
     try {
       await api.files.delete(paths);
-      toast(`Moved ${paths.length} item${paths.length > 1 ? 's' : ''} to Trash`, 'success');
+      toast(`Moved ${plural(paths.length, 'item')} to Trash`, 'success', undefined, { label: 'Undo', onClick: () => void undoDelete(paths) });
       clearSelection();
-      await load();
-      api.files.usage().then(setUsage).catch(() => {});
-    } catch {
-      toast('Delete failed', 'error');
+    } catch (error) {
+      toast('Delete failed', 'error', fileError(error));
     }
+    // Also after an error: part of the selection may already be gone.
+    await loadRef.current();
+    loadUsage();
+  };
+  const undoDelete = async (paths: string[]) => {
+    try {
+      const wanted = new Set(paths);
+      // Trash is newest first, so the first match for a path is the one just deleted.
+      for (const item of await api.files.trash()) {
+        if (wanted.delete(item.originalPath)) await api.files.restore(item.id);
+      }
+      if (wanted.size) toast('Not everything could be put back', 'warning', 'Look in Trash for the rest.');
+      else toast('Put back', 'success');
+    } catch (error) {
+      toast('Could not undo', 'error', fileError(error));
+    }
+    await loadRef.current();
+    loadUsage();
+  };
+  const undoMove = async (paths: string[], dest: string) => {
+    try {
+      const byFolder = new Map<string, string[]>();
+      for (const p of paths) byFolder.set(parentFolder(p), [...(byFolder.get(parentFolder(p)) || []), p]);
+      for (const [folder, items] of byFolder) {
+        await api.files.move(items.map(p => `${dest === '/' ? '' : dest}/${p.split('/').pop()}`), folder);
+      }
+      toast('Put back', 'success');
+    } catch (error) {
+      toast('Could not undo', 'error', fileError(error));
+    }
+    await loadRef.current();
   };
 
+  // A second tap while the first is still running would fail on files that are already gone.
+  const transferRef = useRef(false);
   const doMoveCopy = async (dest: string) => {
-    if (!picker) return;
+    if (!picker || transferRef.current) return;
+    transferRef.current = true;
     const { mode, paths } = picker;
     try {
       if (mode === 'move') await api.files.move(paths, dest);
       else await api.files.copy(paths, dest);
-      toast(mode === 'move' ? 'Moved' : 'Copied', 'success');
+      const where = `To ${dest === '/' ? 'Home' : dest.split('/').pop()}`;
+      if (mode === 'move') toast(`Moved ${plural(paths.length, 'item')}`, 'success', where, { label: 'Undo', onClick: () => void undoMove(paths, dest) });
+      else toast(`Copied ${plural(paths.length, 'item')}`, 'success', where);
       setPicker(null);
       clearSelection();
-      await load();
-    } catch {
-      toast(`${mode === 'move' ? 'Move' : 'Copy'} failed`, 'error');
-    }
+    } catch (error) {
+      toast(`${mode === 'move' ? 'Move' : 'Copy'} failed`, 'error', fileError(error));
+    } finally { transferRef.current = false; }
+    // Also after an error: part of the selection may already have gone over.
+    await loadRef.current();
   };
 
   const bulkDownload = (paths: string[]) => {
-    paths.forEach((p, i) => setTimeout(() => triggerDownload(p), i * 200));
+    if (paths.length < selected.size) toast('Folders cannot be downloaded', 'info', paths.length ? 'Only the files are downloaded.' : 'Open the folder and choose the files in it.');
+    // The phone's download manager needs a moment to take each handed-over link.
+    const gap = (window as any).CloudBoxNative ? 1500 : 200;
+    paths.forEach((p, i) => setTimeout(() => triggerDownload(p), i * gap));
   };
 
   // trash actions
   const restoreTrash = async (id: string) => {
-    try { await api.files.restore(id); toast('Restored', 'success'); await load(); }
-    catch { toast('Restore failed', 'error'); }
+    try { await api.files.restore(id); toast('Restored', 'success'); await load(); loadUsage(); }
+    catch (error) { toast('Restore failed', 'error', fileError(error)); }
   };
   const purgeTrash = async (id?: string) => {
     try { await api.files.purge(id); toast(id ? 'Deleted forever' : 'Trash emptied', 'success'); await load(); }
@@ -921,6 +949,8 @@ export default function Files() {
   // per-entry context menu items
   const menuItems = (e: FileEntry) => [
     { label: e.isFolder ? 'Open' : 'Preview', icon: e.isFolder ? <Icon.Folder size={15} /> : <Icon.Eye size={15} />, onClick: () => onEntryClick(e) },
+    // Same Creative Studio hand-off as the preview's "Open in" buttons.
+    ...(!e.isFolder ? appsFor(craft, e.name).slice(0, 2).map(a => ({ label: `Open in ${a.name}`, icon: <Icon.Edit size={15} />, onClick: () => nav(studioUrl(a.id, e.path)) })) : []),
     ...(!e.isFolder ? [{ label: 'Download', icon: <Icon.Download size={15} />, onClick: () => triggerDownload(e.path) }] : []),
     { label: 'Rename', icon: <Icon.Edit size={15} />, onClick: () => { setRename(e); setRenameValue(e.name); } },
     { label: e.starred ? 'Unstar' : 'Star', icon: <Icon.Star size={15} filled={e.starred} />, onClick: () => doStar(e) },
@@ -936,19 +966,23 @@ export default function Files() {
 
   const headerActions = (
     <div className="flex items-center gap-2">
-      <button className="btn-secondary" onClick={() => setNewFolder(true)}><Icon.Plus size={16} /> <span className="hidden sm:inline">New Folder</span></button>
-      <Menu trigger={<button className="btn-primary"><Icon.Upload size={16} /> <span className="hidden sm:inline">Upload</span></button>}
-        items={[
-          { label: 'Upload files', icon: <Icon.Upload size={15} />, onClick: () => fileInputRef.current?.click() },
-          { label: 'Upload folder', icon: <Icon.Folder size={15} />, onClick: () => folderInputRef.current?.click() },
-        ]} />
+      <button type="button" className="btn-secondary" aria-label="New folder" onClick={() => setNewFolder(true)}><Icon.Plus size={16} /> <span className="hidden sm:inline">New Folder</span></button>
+      {/* Phones/tablets upload with the floating button (one upload control per
+          screen); the menu with folder upload is for desktop. */}
+      <div className={cx(tab === 'files' && 'hidden lg:block')}>
+        <Menu trigger={<button type="button" className="btn-primary" aria-label="Upload"><Icon.Upload size={16} /> <span className="hidden sm:inline">Upload</span></button>}
+          items={[
+            { label: 'Upload files', icon: <Icon.Upload size={15} />, onClick: () => fileInputRef.current?.click() },
+            { label: 'Upload folder', icon: <Icon.Folder size={15} />, onClick: () => folderInputRef.current?.click() },
+          ]} />
+      </div>
     </div>
   );
 
   // ---------------------------------------------------------------------------
   return (
     <div className="animate-fade-in">
-      <PageHeader title="Files" subtitle="Your private cloud storage" icon={<Icon.Files size={22} />} actions={headerActions} />
+      <PageHeader title="Files" subtitle="Your private cloud storage" icon={<NavIcon.Files size={26} />} actions={headerActions} />
 
       {/* hidden inputs */}
       <input ref={fileInputRef} type="file" multiple hidden onChange={onFileInput} />
@@ -957,12 +991,14 @@ export default function Files() {
         webkitdirectory="" directory="" />
 
       {/* Segmented tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 mb-5">
+      {/* Phones: all five tabs in one row (icon over label) — Shared/Trash used to
+          scroll off-screen. Wider screens keep the pill row. */}
+      <div className="grid grid-cols-5 gap-1 sm:flex sm:items-center sm:gap-1.5 sm:overflow-x-auto pb-1 mb-5" aria-label="File views">
         {TABS.map(t => (
-          <button key={t.key} onClick={() => go(t.key)}
-            className={cx('flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium whitespace-nowrap transition-colors',
-              tab === t.key ? 'bg-brand-500/20 text-brand-200 border border-brand-500/30' : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border border-transparent')}>
-            {t.icon} {t.label}
+          <button key={t.key} type="button" onClick={() => go(t.key)} aria-current={tab === t.key ? 'page' : undefined}
+            className={cx('min-w-0 flex flex-col sm:flex-row items-center gap-0.5 sm:gap-2 px-1 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-transparent text-[11px] sm:text-sm font-medium whitespace-nowrap transition-colors',
+              tab === t.key ? 'bg-white text-ink-950' : 'text-slate-400 hover:text-white hover:bg-ink-700')}>
+            {t.icon} <span className="max-w-full truncate">{t.label}</span>
           </button>
         ))}
       </div>
@@ -976,7 +1012,7 @@ export default function Files() {
               {tab === 'files' ? (
                 (listing?.breadcrumbs || [{ name: 'Home', path: '/' }]).map((b, i, arr) => (
                   <React.Fragment key={b.path}>
-                    {i > 0 && <Icon.ChevronRight size={14} className="text-slate-600 shrink-0" />}
+                    {i > 0 && <Icon.ChevronRight size={14} className="text-slate-500 shrink-0" />}
                     <button onClick={() => openFolder(b.path)}
                       className={cx('px-1.5 py-1 rounded-lg text-sm truncate max-w-[10rem] hover:bg-white/[0.06] transition-colors',
                         i === arr.length - 1 ? 'text-white font-semibold' : 'text-slate-400')}>
@@ -999,7 +1035,7 @@ export default function Files() {
                 </div>
               )}
               {tab === 'files' && (
-                <Menu trigger={<button className="btn-secondary !py-2"><Icon.Filter size={15} /> <span className="hidden sm:inline">{sortLabel}</span></button>}
+                <Menu trigger={<button type="button" aria-label={`Sort: ${sortLabel}`} className="btn-secondary !py-2"><Icon.Filter size={15} /> <span className="hidden sm:inline">{sortLabel}</span></button>}
                   items={[
                     { label: 'Name', icon: <Icon.Doc size={15} />, onClick: () => setSort('name') },
                     { label: 'Size', icon: <Icon.Cloud size={15} />, onClick: () => setSort('size') },
@@ -1010,8 +1046,8 @@ export default function Files() {
               {/* view toggle */}
               {tab !== 'shared' && tab !== 'trash' && (
                 <div className="flex items-center rounded-xl bg-white/[0.05] border border-white/[0.06] p-0.5">
-                  <button onClick={() => setView('grid')} className={cx('icon-btn !w-8 !h-8', view === 'grid' && 'bg-brand-500/25 text-brand-200')}><Icon.Grid size={16} /></button>
-                  <button onClick={() => setView('list')} className={cx('icon-btn !w-8 !h-8', view === 'list' && 'bg-brand-500/25 text-brand-200')}><Icon.List size={16} /></button>
+                  <button type="button" aria-label="Grid view" aria-pressed={view === 'grid'} onClick={() => setView('grid')} className={cx('icon-btn !w-8 !h-8', view === 'grid' && '!bg-white !text-ink-950')}><Icon.Grid size={16} /></button>
+                  <button type="button" aria-label="List view" aria-pressed={view === 'list'} onClick={() => setView('list')} className={cx('icon-btn !w-8 !h-8', view === 'list' && '!bg-white !text-ink-950')}><Icon.List size={16} /></button>
                 </div>
               )}
             </div>
@@ -1020,10 +1056,10 @@ export default function Files() {
           {/* Selection bar */}
           {selected.size > 0 && (
             <div className="glass-strong rounded-xl p-2 mb-4 flex items-center gap-1.5 sm:gap-2 animate-scale-in shadow-float sticky top-2 z-20">
-              <button className="icon-btn shrink-0" onClick={clearSelection} title="Clear selection"><Icon.Close size={16} /></button>
+              <button type="button" className="icon-btn shrink-0" onClick={clearSelection} title="Clear selection" aria-label="Clear selection"><Icon.Close size={16} /></button>
               <span className="text-sm font-medium text-white px-0.5 whitespace-nowrap">{selected.size}<span className="hidden sm:inline"> selected</span></span>
               {(tab === 'files' || tab === 'recent' || tab === 'starred') && (
-                <button className="btn-ghost !py-1.5 !px-2 shrink-0" onClick={toggleSelectAll} title={allSelected ? 'Deselect all' : 'Select all'}>
+                <button className="btn-ghost !py-1.5 !px-2 shrink-0" onClick={toggleSelectAll} title={allSelected ? 'Deselect this page' : 'Select this page'} aria-label={allSelected ? 'Deselect this page' : 'Select this page'}>
                   <Icon.Check size={15} /> <span className="hidden md:inline">{allSelected ? 'None' : 'All'}</span>
                 </button>
               )}
@@ -1041,24 +1077,24 @@ export default function Files() {
           {/* CONTENT AREA (drop target) */}
           <div
             onDragOver={e => { if (tab === 'files') { e.preventDefault(); setDragOver(true); } }}
-            onDragLeave={() => setDragOver(false)}
+            onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
             onDrop={onDrop}
             className={cx('relative rounded-2xl transition-all min-h-[16rem]',
-              dragOver && 'ring-2 ring-brand-500/60 ring-offset-2 ring-offset-ink-950 bg-brand-500/[0.04]')}>
+              dragOver && 'ring-2 ring-brand-500 ring-offset-2 ring-offset-ink-950')}>
 
             {loadError && (
               <div role="alert" className="mb-3 rounded-xl border border-accent-red/25 bg-accent-red/10 px-4 py-3 flex flex-wrap items-center gap-3">
                 <Icon.Warning size={17} className="text-accent-red shrink-0" />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium text-white">Couldn't refresh this view</p>
-                  <p className="text-xs text-slate-400 truncate">{loadError}</p>
+                  <p className="text-xs text-slate-400">{loadError}</p>
                 </div>
-                <button className="btn-secondary !py-1.5" onClick={() => void load()}><Icon.Refresh size={14} /> Retry</button>
+                <button className="btn-secondary !py-1.5" onClick={() => { void load(); if (!usage) loadUsage(); }}><Icon.Refresh size={14} /> Retry</button>
               </div>
             )}
 
             {dragOver && (
-              <div className="absolute inset-0 z-20 grid place-items-center rounded-2xl bg-ink-950/70 backdrop-blur-sm pointer-events-none">
+              <div className="absolute inset-0 z-20 grid place-items-center rounded-2xl bg-ink-950/90 pointer-events-none">
                 <div className="text-center">
                   <Icon.Upload size={38} className="text-brand-400 mx-auto mb-2" />
                   <p className="text-white font-semibold">Drop to upload</p>
@@ -1080,7 +1116,7 @@ export default function Files() {
               <EmptyState
                 icon={tab === 'starred' ? <Icon.Star size={28} /> : tab === 'recent' ? <Icon.Clock size={28} /> : <Icon.Folder size={28} />}
                 title={query ? 'No matches' : tab === 'starred' ? 'No starred files' : tab === 'recent' ? 'Nothing recent' : 'This folder is empty'}
-                subtitle={query ? 'Try a different search term.' : tab === 'files' ? 'Drag files here or use the Upload button to get started.' : 'Files you star or open will show up here.'}
+                subtitle={query ? 'Try a different search term.' : tab === 'files' ? 'Use the Upload button, or drag files here on a computer.' : 'Files you star or open will show up here.'}
                 action={tab === 'files' && !query ? <button className="btn-primary" onClick={() => fileInputRef.current?.click()}><Icon.Upload size={16} /> Upload files</button> : undefined}
               />
             ) : view === 'grid' ? (
@@ -1095,7 +1131,7 @@ export default function Files() {
               </div>
             ) : (
               <div className="card !p-0 overflow-hidden">
-                <div className="hidden sm:flex items-center gap-3 px-4 py-2.5 border-b border-white/[0.06] text-xs font-medium text-slate-500 uppercase tracking-wide">
+                <div className="hidden sm:flex items-center gap-3 px-4 py-2.5 border-b border-white/[0.06] text-xs font-medium text-slate-500">
                   <div className="w-5" />
                   <div className="w-8" />
                   <div className="flex-1">Name</div>
@@ -1115,35 +1151,33 @@ export default function Files() {
               </div>
             )}
           </div>
+          {tab === 'files' && hasCurrentData && (listing?.total || 0) > 100 && <nav aria-label="Folder pages" className="flex items-center justify-between gap-3 py-4">
+            <button className="btn-secondary" disabled={loading || (listing?.offset || 0) === 0} onClick={() => setPage(Math.max(0, Math.floor((listing?.offset || 0) / 100) - 1))}>Previous</button>
+            <span className="muted text-sm">{(listing?.offset || 0) + 1}–{Math.min((listing?.offset || 0) + 100, listing?.total || 0)} of {listing?.total} · selection applies to this page</span>
+            <button className="btn-secondary" disabled={loading || (listing?.offset || 0) + 100 >= (listing?.total || 0)} onClick={() => setPage(Math.floor((listing?.offset || 0) / 100) + 1)}>Next</button>
+          </nav>}
         </div>
 
         {/* SIDE COLUMN — storage --------------------------------------------- */}
         <div className="space-y-5 hidden lg:block sticky top-4">
-          <StorageCard usage={usage} />
+          <StorageCard usage={usage} failed={usageFailed} />
         </div>
       </div>
 
       {/* Mobile storage card */}
-      <div className="lg:hidden mt-6"><StorageCard usage={usage} /></div>
+      {/* Bottom room so the card can scroll clear of the fixed upload FAB. */}
+      <div className={cx('lg:hidden mt-6', tab === 'files' && 'pb-20')}><StorageCard usage={usage} failed={usageFailed} /></div>
 
       {/* Mobile / tablet upload FAB */}
       {tab === 'files' && (
         <button aria-label="Upload files" onClick={() => fileInputRef.current?.click()}
-          className="lg:hidden fixed right-5 z-30 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white grid place-items-center shadow-glow shadow-float active:scale-95 transition-transform"
+          className="lg:hidden fixed right-5 z-30 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-400 text-ink-950 grid place-items-center shadow-float active:scale-95 transition-transform"
           // Sit above the mobile bottom tab bar (and the mini player when present) so
           // taps on the "AI" tab underneath never hit the FAB.
           style={{ bottom: player.current ? '10rem' : '5.5rem' }}>
           <Icon.Upload size={24} />
         </button>
       )}
-
-      {/* Persistent upload progress panel */}
-      <UploadPanel uploads={uploads} open={uploadPanelOpen} setOpen={setUploadPanelOpen}
-        onClear={clearFinishedUploads} onRetry={id => void retryUpload(id)} onCancel={cancelUpload}
-        // Anchor bottom-LEFT on desktop so it doesn't overlap the bottom-right toasts
-        // or the right-hand Storage sidebar; full-width above the tab bar on mobile.
-        positionClass={cx('left-4 right-4 sm:right-auto sm:left-5 sm:w-[22rem]',
-          player.current ? 'bottom-[9.75rem] lg:!bottom-[6rem]' : 'bottom-[5.5rem] lg:!bottom-6')} />
 
       {/* ---- Modals ---- */}
       <Modal open={newFolder} onClose={() => setNewFolder(false)} title="New folder" size="sm"
@@ -1154,6 +1188,7 @@ export default function Files() {
         <input autoFocus value={newFolderName} onChange={e => setNewFolderName(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && createFolder()}
           placeholder="Folder name" className="input w-full" />
+        {nameError && <p role="alert" className="text-sm text-accent-red mt-2">{nameError}</p>}
       </Modal>
 
       <Modal open={!!rename} onClose={() => setRename(null)} title="Rename" size="sm"
@@ -1161,17 +1196,23 @@ export default function Files() {
           <button className="btn-secondary" onClick={() => setRename(null)}>Cancel</button>
           <button className="btn-primary" onClick={doRename}>Rename</button>
         </>}>
-        <input autoFocus value={renameValue} onChange={e => setRenameValue(e.target.value)}
+        <input autoFocus value={renameValue} aria-label="New name"
+          // The part after the dot stays, so the file keeps opening.
+          onFocus={e => { const dot = rename?.isFolder ? -1 : e.target.value.lastIndexOf('.'); e.target.setSelectionRange(0, dot > 0 ? dot : e.target.value.length); }}
+          onChange={e => setRenameValue(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && doRename()} className="input w-full" />
+        {nameError && <p role="alert" className="text-sm text-accent-red mt-2">{nameError}</p>}
       </Modal>
 
-      {preview && <PreviewModal entry={preview} onClose={() => setPreview(null)} />}
+      {preview && <PreviewModal key={preview.path} entry={preview} onClose={() => setPreview(null)} />}
       {shareEntry && <ShareModal entry={shareEntry} onClose={() => setShareEntry(null)}
         onChanged={() => { setShareGeneration(value => value + 1); if (tab === 'shared') void load(); }} />}
       {versionsEntry && <VersionsModal entry={versionsEntry} onClose={() => setVersionsEntry(null)} onRestored={load} />}
 
       <FolderPicker open={!!picker} title={picker?.mode === 'move' ? 'Move to folder' : 'Copy to folder'}
         actionLabel={picker?.mode === 'move' ? 'Move' : 'Copy'}
+        initialPath={tab === 'files' ? path : parentFolder(picker?.paths[0])}
+        moving={picker?.mode === 'move' ? picker.paths : undefined}
         onClose={() => setPicker(null)} onPick={doMoveCopy} />
 
       <ConfirmModal open={!!confirmDel} onClose={() => setConfirmDel(null)}
@@ -1197,69 +1238,6 @@ export default function Files() {
 // Persistent upload panel
 // ---------------------------------------------------------------------------
 
-function UploadPanel({ uploads, open, setOpen, onClear, onRetry, onCancel, positionClass }:
-  { uploads: UploadItem[]; open: boolean; setOpen: (f: (o: boolean) => boolean) => void; onClear: () => void; onRetry: (id: string) => void; onCancel: (id: string) => void; positionClass: string }) {
-  if (uploads.length === 0) return null;
-  const active = uploads.filter(u => u.status === 'uploading' || u.status === 'queued').length;
-  const done = uploads.filter(u => u.status === 'done').length;
-  const errs = uploads.filter(u => u.status === 'error' || u.status === 'cancelled').length;
-  const allDone = active === 0;
-  const overall = Math.round(uploads.reduce((a, u) => a + (u.status === 'done' ? 100 : u.pct), 0) / uploads.length);
-
-  return (
-    <div className={cx('fixed z-40 animate-scale-in', positionClass)}>
-      <div className="glass-strong rounded-2xl shadow-float overflow-hidden border border-white/[0.08]">
-        <div className="flex items-center gap-2.5 px-4 py-3">
-          {active > 0 ? <Spinner size={16} className="text-brand-400" />
-            : errs > 0 ? <Icon.Warning size={16} className="text-accent-red" />
-            : <Icon.Check size={16} className="text-accent-green" />}
-          <button onClick={() => setOpen(o => !o)} className="flex-1 min-w-0 text-left">
-            <p className="text-sm font-medium text-white truncate">
-              {active > 0 ? `Uploading ${active} item${active > 1 ? 's' : ''}… ${overall}%`
-                : errs > 0 ? `${done} done · ${errs} failed`
-                : `${done} upload${done > 1 ? 's' : ''} complete`}
-            </p>
-          </button>
-          {allDone && (
-            <button className="icon-btn !w-7 !h-7" title="Clear" onClick={onClear}><Icon.Close size={15} /></button>
-          )}
-          <button className="icon-btn !w-7 !h-7" title={open ? 'Collapse' : 'Expand'} onClick={() => setOpen(o => !o)}>
-            <Icon.ChevronDown size={16} className={cx('transition-transform', !open && 'rotate-180')} />
-          </button>
-        </div>
-        {active > 0 && !open && <div className="px-4 pb-3 -mt-1"><ProgressBar value={overall} /></div>}
-        {open && (
-          <div className="max-h-64 overflow-y-auto border-t border-white/[0.06] divide-y divide-white/[0.04]">
-            {uploads.map(u => (
-              <div key={u.id} className="flex items-center gap-2.5 px-4 py-2.5">
-                <span className={cx('w-7 h-7 rounded-lg grid place-items-center shrink-0',
-                  u.status === 'done' ? 'bg-accent-green/15 text-accent-green'
-                    : u.status === 'error' || u.status === 'cancelled' ? 'bg-accent-red/15 text-accent-red'
-                    : 'bg-white/[0.06] text-slate-400')}>
-                  {u.status === 'done' ? <Icon.Check size={14} /> : u.status === 'error' || u.status === 'cancelled' ? <Icon.Warning size={14} /> : <Icon.Upload size={13} />}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs text-slate-200 truncate">{u.name}</p>
-                  {u.status === 'uploading'
-                    ? <ProgressBar value={u.pct} className="mt-1.5" />
-                    : <p className={cx('text-[11px]', u.error ? 'text-accent-red' : 'muted')}>{u.error || (u.status === 'queued' ? 'Queued' : formatBytes(u.size))}</p>}
-                </div>
-                {u.status === 'uploading' && <span className="text-[11px] muted tabular-nums w-9 text-right">{u.pct}%</span>}
-                {(u.status === 'queued' || u.status === 'uploading') && (
-                  <button className="icon-btn !w-7 !h-7" title="Cancel upload" aria-label={`Cancel upload of ${u.name}`} onClick={() => onCancel(u.id)}><Icon.Close size={14} /></button>
-                )}
-                {(u.status === 'error' || u.status === 'cancelled') && (
-                  <button className="btn-secondary !py-1 !px-2 text-xs" onClick={() => onRetry(u.id)}><Icon.Refresh size={13} /> Retry</button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Grid card
 // ---------------------------------------------------------------------------
@@ -1268,7 +1246,7 @@ function FileGridCard({ entry, selected, anySelected, onOpen, onToggle, onLongPr
   { entry: FileEntry; selected: boolean; anySelected: boolean; onOpen: () => void; onToggle: () => void; onLongPress: () => void; menu: any[] }) {
   const [imgOk, setImgOk] = useState(true);
   const showThumb = isThumbable(entry) && imgOk;
-  const lp = useLongPress(onLongPress);
+  const lp = useLongPress(onLongPress, onToggle);
   const activate = () => {
     if (lp.fired.current) { lp.fired.current = false; return; }
     onOpen();
@@ -1278,26 +1256,26 @@ function FileGridCard({ entry, selected, anySelected, onOpen, onToggle, onLongPr
     : `${entry.isFolder ? 'Open folder' : 'Open file'} ${entry.name}`;
   return (
     <div
-      onContextMenu={e => { e.preventDefault(); onToggle(); }}
-      className={cx('group relative card card-hover cursor-pointer !p-0 overflow-hidden select-none focus-within:!border-brand-500/50',
-        selected && '!border-brand-500/60 ring-1 ring-brand-500/40')}>
+      onContextMenu={lp.onContextMenu}
+      className={cx('group relative card card-hover cursor-pointer !p-0 overflow-hidden select-none focus-within:!border-edge',
+        selected && '!border-brand-500 ring-1 ring-brand-500')}>
       {/* checkbox */}
       <button type="button" aria-label={`${selected ? 'Deselect' : 'Select'} ${entry.name}`} aria-pressed={selected}
         onContextMenu={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onToggle(); }}
         className={cx('absolute top-2 left-2 z-10 w-6 h-6 rounded-md grid place-items-center transition-all',
-          selected ? 'bg-brand-500 text-white' : 'bg-black/40 text-white/70 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100',
-          anySelected && 'opacity-100')}>
-        {selected ? <Icon.Check size={14} /> : <span className="w-3 h-3 rounded-[3px] border border-white/70" />}
+          selected ? 'bg-brand-500 text-ink-950' : 'bg-ink-950/75 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100',
+          anySelected ? 'opacity-100' : '[@media(hover:none)]:pointer-events-none')}>
+        {selected ? <Icon.Check size={14} /> : <span className="w-3 h-3 rounded-[3px] border border-white" />}
       </button>
       {/* kebab */}
-      <div className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity"
+      <div className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity"
         onContextMenu={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
         <Menu trigger={<button type="button" aria-label={`Actions for ${entry.name}`} aria-haspopup="menu"
-          className="w-7 h-7 rounded-lg bg-black/40 grid place-items-center text-white/80 hover:text-white"><Icon.More size={16} /></button>} items={menu} />
+          className="w-7 h-7 [@media(hover:none)]:w-9 [@media(hover:none)]:h-9 rounded-lg bg-ink-950/75 grid place-items-center text-white hover:bg-ink-950"><Icon.More size={16} /></button>} items={menu} />
       </div>
 
       <button type="button" aria-label={activationLabel} aria-pressed={anySelected ? selected : undefined} onClick={activate} {...lp.handlers}
-        className="block w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-400/80">
+        className="block w-full text-left focus-visible:-outline-offset-[3px]">
         {/* thumbnail / icon */}
         <span className="relative aspect-[4/3] grid place-items-center overflow-hidden bg-ink-900">
           {showThumb ? (
@@ -1306,7 +1284,7 @@ function FileGridCard({ entry, selected, anySelected, onOpen, onToggle, onLongPr
                 className="w-full h-full object-cover" alt="" />
               {entry.kind === 'video' && (
                 <span className="absolute inset-0 grid place-items-center pointer-events-none">
-                  <span className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-sm grid place-items-center text-white">
+                  <span className="w-9 h-9 rounded-full bg-ink-950/75 grid place-items-center text-white">
                     <Icon.Play size={16} />
                   </span>
                 </span>
@@ -1325,7 +1303,7 @@ function FileGridCard({ entry, selected, anySelected, onOpen, onToggle, onLongPr
             <span className="text-sm text-white truncate flex-1">{entry.name}</span>
             {entry.starred && <Icon.Star size={13} filled className="text-accent-amber shrink-0" />}
           </span>
-          <span className="block text-xs muted mt-0.5">{entry.isFolder ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size)}</span>
+          <span className="block text-xs muted mt-0.5">{entry.isFolder ? plural(entry.itemCount ?? 0, 'item') : formatBytes(entry.size)}</span>
         </span>
       </button>
     </div>
@@ -1338,7 +1316,7 @@ function FileGridCard({ entry, selected, anySelected, onOpen, onToggle, onLongPr
 
 function FileListRow({ entry, selected, anySelected, onOpen, onToggle, onLongPress, menu }:
   { entry: FileEntry; selected: boolean; anySelected: boolean; onOpen: () => void; onToggle: () => void; onLongPress: () => void; menu: any[] }) {
-  const lp = useLongPress(onLongPress);
+  const lp = useLongPress(onLongPress, onToggle);
   const [imgOk, setImgOk] = useState(true);
   const showThumb = isThumbable(entry) && imgOk;
   const activate = () => {
@@ -1349,23 +1327,23 @@ function FileListRow({ entry, selected, anySelected, onOpen, onToggle, onLongPre
     ? `${selected ? 'Deselect' : 'Select'} ${entry.name}`
     : `${entry.isFolder ? 'Open folder' : 'Open file'} ${entry.name}`;
   return (
-    <div onContextMenu={e => { e.preventDefault(); onToggle(); }}
+    <div onContextMenu={lp.onContextMenu}
       className={cx('group flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors hover:bg-white/[0.03] focus-within:bg-white/[0.03] select-none', selected && 'bg-brand-500/10')}>
       <button type="button" aria-label={`${selected ? 'Deselect' : 'Select'} ${entry.name}`} aria-pressed={selected}
         onContextMenu={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onToggle(); }}
         className={cx('w-5 h-5 rounded-md grid place-items-center shrink-0 transition-all',
-          selected ? 'bg-brand-500 text-white' : cx('border border-white/15 text-transparent group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100', anySelected ? 'opacity-100 !border-white/40' : 'opacity-0'))}>
+          selected ? 'bg-brand-500 text-ink-950' : cx('border border-edge text-transparent group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100', anySelected ? 'opacity-100' : 'opacity-0'))}>
         <Icon.Check size={13} />
       </button>
       <button type="button" aria-label={activationLabel} aria-pressed={anySelected ? selected : undefined} onClick={activate} {...lp.handlers}
-        className="flex items-center gap-3 flex-1 min-w-0 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400/80">
+        className="flex items-center gap-3 flex-1 min-w-0 text-left rounded-lg">
         {showThumb ? (
           <span className="relative w-8 h-8 rounded-lg overflow-hidden shrink-0 bg-ink-900 grid place-items-center">
             <img src={api.files.thumbUrl(entry.path)} loading="lazy" onError={() => setImgOk(false)}
               className="w-full h-full object-cover" alt="" />
             {entry.kind === 'video' && (
               <span className="absolute inset-0 grid place-items-center pointer-events-none">
-                <span className="w-4 h-4 rounded-full bg-black/55 grid place-items-center text-white"><Icon.Play size={9} /></span>
+                <span className="w-4 h-4 rounded-full bg-ink-950/75 grid place-items-center text-white"><Icon.Play size={9} /></span>
               </span>
             )}
           </span>
@@ -1378,12 +1356,12 @@ function FileListRow({ entry, selected, anySelected, onOpen, onToggle, onLongPre
           <span className="text-sm text-white truncate">{entry.name}</span>
           {entry.starred && <Icon.Star size={13} filled className="text-accent-amber shrink-0" />}
         </span>
-        <span className="w-24 text-right text-xs muted hidden sm:block tabular-nums">{entry.isFolder ? `${entry.itemCount ?? 0} items` : formatBytes(entry.size)}</span>
+        <span className="w-24 text-right text-xs muted hidden sm:block tabular-nums">{entry.isFolder ? plural(entry.itemCount ?? 0, 'item') : formatBytes(entry.size)}</span>
         <span className="w-28 text-right text-xs text-slate-500 hidden sm:block">{formatRelative(entry.modifiedAt)}</span>
       </button>
       <div onContextMenu={e => e.stopPropagation()} onClick={e => e.stopPropagation()} className="w-9 grid place-items-center">
         <Menu trigger={<button type="button" aria-label={`Actions for ${entry.name}`} aria-haspopup="menu"
-          className="icon-btn !w-8 !h-8 opacity-60 group-hover:opacity-100 group-focus-within:opacity-100"><Icon.More size={16} /></button>} items={menu} />
+          className="icon-btn !w-8 !h-8 opacity-80 group-hover:opacity-100 group-focus-within:opacity-100"><Icon.More size={16} /></button>} items={menu} />
       </div>
     </div>
   );
@@ -1401,7 +1379,7 @@ function TrashView({ items, onRestore, onPurge, onEmpty }:
   return (
     <div>
       <div className="flex items-center justify-between mb-3">
-        <p className="text-sm muted">{items.length} item{items.length > 1 ? 's' : ''} in Trash</p>
+        <p className="text-sm muted">{plural(items.length, 'item')} in Trash</p>
         <button className="btn-danger !py-1.5" onClick={onEmpty}><Icon.Trash size={15} /> Empty Trash</button>
       </div>
       <div className="card !p-0 overflow-hidden divide-y divide-white/[0.04]">
@@ -1431,22 +1409,23 @@ function TrashView({ items, onRestore, onPurge, onEmpty }:
 // ---------------------------------------------------------------------------
 
 const KIND_META: Record<string, { label: string; color: string }> = {
-  image: { label: 'Photos', color: '#ec4899' },
-  video: { label: 'Videos', color: '#f43f5e' },
-  audio: { label: 'Audio', color: '#a855f7' },
-  document: { label: 'Documents', color: '#22d3ee' },
-  spreadsheet: { label: 'Sheets', color: '#10b981' },
-  pdf: { label: 'PDFs', color: '#ef4444' },
-  archive: { label: 'Archives', color: '#94a3b8' },
-  other: { label: 'Other', color: '#64748b' },
+  image: { label: 'Photos', color: TONE.ochre },
+  video: { label: 'Videos', color: TONE.steel },
+  audio: { label: 'Audio', color: TONE.bone },
+  document: { label: 'Documents', color: TONE.sea },
+  spreadsheet: { label: 'Sheets', color: TONE.done },
+  pdf: { label: 'PDFs', color: TONE.rose },
+  archive: { label: 'Archives', color: TONE.quiet },
+  other: { label: 'Other', color: TONE.edge },
 };
 
-function StorageCard({ usage }: { usage: StorageUsage | null }) {
+function StorageCard({ usage, failed }: { usage: StorageUsage | null; failed: boolean }) {
   if (!usage) {
     return (
       <div className="card p-5">
         <div className="flex items-center gap-2 mb-3"><Icon.Cloud size={18} className="text-slate-500" /><h3 className="font-semibold text-white">Storage</h3></div>
-        <div className="grid place-items-center py-6 text-slate-600"><Spinner size={20} /></div>
+        {failed ? <p className="text-sm muted">Could not be loaded right now.</p>
+          : <div className="grid place-items-center py-6 text-slate-500"><Spinner size={20} /></div>}
       </div>
     );
   }
@@ -1466,19 +1445,19 @@ function StorageCard({ usage }: { usage: StorageUsage | null }) {
       {/* segmented bar */}
       <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden flex mt-2">
         {kinds.map(([k, v]) => (
-          <div key={k} style={{ width: `${(v.bytes / total) * pct}%`, background: (KIND_META[k]?.color || '#64748b') }} className="h-full first:rounded-l-full transition-all" title={`${k}: ${formatBytes(v.bytes)}`} />
+          <div key={k} style={{ width: `${(v.bytes / total) * pct}%`, background: (KIND_META[k]?.color || TONE.edge) }} className="h-full first:rounded-l-full transition-all" title={`${k}: ${formatBytes(v.bytes)}`} />
         ))}
       </div>
-      <p className="text-xs muted mt-2">{usage.fileCount.toLocaleString()} files · {pct.toFixed(0)}% used</p>
+      <p className="text-xs muted mt-2">{plural(usage.fileCount, 'file')} · {pct.toFixed(0)}% used</p>
 
       <div className="mt-4 space-y-2.5">
         {kinds.slice(0, 6).map(([k, v]) => {
-          const meta = KIND_META[k] || { label: k, color: '#64748b' };
+          const meta = KIND_META[k] || { label: k, color: TONE.edge };
           return (
             <div key={k} className="flex items-center gap-2.5 text-sm">
               <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: meta.color }} />
               <span className="capitalize text-slate-300 flex-1 truncate">{meta.label}</span>
-              <span className="text-slate-500 text-xs">{v.count.toLocaleString()}</span>
+              <span className="text-slate-500 text-xs">{v.count.toLocaleString(currentLocale())}</span>
               <span className="text-slate-400 text-xs w-16 text-right tabular-nums">{formatBytes(v.bytes)}</span>
             </div>
           );

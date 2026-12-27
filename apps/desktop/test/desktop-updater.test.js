@@ -14,6 +14,7 @@ const {
   downloadPlan,
   downloadSignedRelease,
   installLinuxAppImage,
+  refreshLinuxMenuEntry,
   linuxRelaunchOptions,
   pruneLinuxUpdaterOrphans,
   pruneSupersededLinuxRollback,
@@ -235,7 +236,7 @@ test('cross-origin discovery, catalog tampering, and replayed builds fail closed
   const content = Buffer.from('signed release');
   const release = fixture.sign(releaseFor(content));
   const discover = catalog => discoverSignedRelease({
-    serverUrl: 'http://192.168.1.11:8200', currentVersion: '1.7.0', currentBuild: 8,
+    serverUrl: 'http://192.168.0.10:8200', currentVersion: '1.7.0', currentBuild: 8,
     platform: 'linux', pinnedKey: fixture.pinned,
     fetchImpl: async url => url.endsWith('/api/apps')
       ? json(catalog)
@@ -247,7 +248,7 @@ test('cross-origin discovery, catalog tampering, and replayed builds fail closed
   await assert.rejects(discover(catalogFor(release, { notes: 'Catalog changed these notes' })),
     /release_catalog_signature_mismatch/);
   assert.equal(await discoverSignedRelease({
-    serverUrl: 'http://192.168.1.11:8200', currentVersion: '1.7.0', currentBuild: 8,
+    serverUrl: 'http://192.168.0.10:8200', currentVersion: '1.7.0', currentBuild: 8,
     highestAcceptedBuild: 9, platform: 'linux', pinnedKey: fixture.pinned,
     fetchImpl: async url => url.endsWith('/api/apps')
       ? json(catalogFor(release))
@@ -810,6 +811,43 @@ test('Linux orphan cleanup preserves everything when current recovery state is t
     assert.equal((await fsp.lstat(fixture.obsoletePath)).isFile(), true);
     assert.equal((await fsp.lstat(fixture.legacyPath)).isFile(), true);
   });
+});
+
+test('the first start after an update gives the menu entry its icon, and later updates still accept it', async t => {
+  const root = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'aerie-menu-icon-')));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const { install, desktopEntry, managedDir, targetPath, obsoletePath } = await linuxOrphanCleanupFixture(root);
+  const icon = path.join(managedDir, 'aerie.png');
+  const source = path.join(root, 'icon.png');
+  const plain = await fsp.readFile(desktopEntry, 'utf8');
+  await fsp.writeFile(source, 'picture one');
+
+  assert.equal(await refreshLinuxMenuEntry(install, 11, source), false); // not the installed build
+  assert.equal(await refreshLinuxMenuEntry(install, 10, path.join(root, 'missing.png')), false);
+  assert.equal(await fsp.readFile(desktopEntry, 'utf8'), plain);
+
+  assert.equal(await refreshLinuxMenuEntry(install, 10, source), true);
+  const withIcon = await fsp.readFile(desktopEntry, 'utf8');
+  assert.equal(withIcon, plain.replace('Terminal=', `Icon=${icon}\nTerminal=`)
+    .replace('StartupWMClass=Aerie', 'StartupWMClass=aerie-desktop'));
+  assert.equal(require('../package.json').desktopName, 'aerie-desktop.desktop');
+  assert.equal(await fsp.readFile(icon, 'utf8'), 'picture one');
+  assert.equal(await refreshLinuxMenuEntry(install, 10, source), false); // nothing left to do
+  await fsp.writeFile(source, 'picture two');
+  await refreshLinuxMenuEntry(install, 10, source);
+  assert.equal(await fsp.readFile(icon, 'utf8'), 'picture two');
+  assert.deepEqual((await fsp.readdir(managedDir)).filter(name => name.includes('.new-')), []);
+
+  const running = { previousInstall: install, currentVersion: '1.8.2', currentBuild: 10,
+    env: { XDG_DATA_HOME: path.join(root, 'data') }, homedir: root, platform: 'linux', runningExecutablePath: targetPath };
+  assert.equal(await verifiedManagedCurrentAppImage(running), targetPath);
+  assert.equal((await pruneLinuxUpdaterOrphans(install, 10)).validated, true);
+  await assert.rejects(fsp.access(obsoletePath));
+
+  await fsp.appendFile(desktopEntry, 'X-Mine=true\n');
+  assert.equal(await refreshLinuxMenuEntry(install, 10, source), false);
+  assert.match(await fsp.readFile(desktopEntry, 'utf8'), /X-Mine=true/); // changed by the user: left alone
+  assert.equal(await verifiedManagedCurrentAppImage(running), null);
 });
 
 test('FUSE-less Linux installs use AppImage extract-and-run across launcher and relaunch', async t => {

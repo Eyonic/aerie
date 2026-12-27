@@ -2,14 +2,19 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
-import { cx, formatRelative, initials, copyText } from '../lib/utils';
+import { accountErrorMessage, cx, formatRelative, initials, copyText } from '../lib/utils';
 import { useAuth, toast } from '../lib/store';
 import { PageLoader, EmptyState, PageHeader, ConfirmModal, Modal, Spinner, Badge } from '../components/ui';
+import { TONE, textOn } from '../lib/tones';
 import type {
   User, Device, Notification, AiMode, TranslationCapabilities, TranslationPreferences, TranslationProvider,
 } from '../lib/model';
-import { applyAppearance, cacheAppearance, DEFAULT_APPEARANCE, type AppearancePrefs } from '../lib/preferences';
+import { appearanceFrom, applyAppearance, cacheAppearance, DEFAULT_APPEARANCE, type AppearancePrefs } from '../lib/preferences';
+import { NotificationSettings } from '../components/NotificationSettings';
+import { PhotoAiSettings } from '../components/PhotoAi';
+import { prepareAvatar } from '../lib/avatar-image';
 
 type TabKey = 'profile' | 'security' | 'devices' | 'ai' | 'notifications' | 'preferences';
 
@@ -18,7 +23,7 @@ const isValidEmail = (v: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 
 const TABS: { key: TabKey; label: string; icon: React.ReactNode; hint: string }[] = [
   { key: 'profile', label: 'Profile', icon: <Icon.Settings size={17} />, hint: 'Name, email & avatar' },
-  { key: 'security', label: 'Security', icon: <Icon.Shield size={17} />, hint: 'Password' },
+  { key: 'security', label: 'Security', icon: <Icon.Shield size={17} />, hint: 'Password & sign-in codes' },
   { key: 'devices', label: 'Devices', icon: <Icon.Device size={17} />, hint: 'Signed-in devices' },
   { key: 'ai', label: 'AI & Privacy', icon: <Icon.Robot size={17} />, hint: 'Data & AI controls' },
   { key: 'notifications', label: 'Notifications', icon: <Icon.Bell size={17} />, hint: 'Alerts & activity' },
@@ -52,12 +57,12 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 function Avatar({ name, color, size = 72, src }: { name: string; color: string; size?: number; src?: string | null }) {
   if (src) {
-    return <img src={src} alt={name} className="rounded-2xl object-cover shadow-glow shrink-0 bg-ink-800"
+    return <img src={src} alt={name} className="rounded-2xl object-cover shrink-0 bg-ink-800"
       style={{ width: size, height: size }} />;
   }
   return (
-    <div className="rounded-2xl grid place-items-center font-bold text-white shadow-glow shrink-0"
-      style={{ width: size, height: size, background: `linear-gradient(135deg, ${color}, ${color}bb)`, fontSize: size * 0.36 }}>
+    <div className={cx('rounded-2xl grid place-items-center font-bold shrink-0', textOn(color))}
+      style={{ width: size, height: size, background: color, fontSize: size * 0.36 }}>
       {initials(name || '?')}
     </div>
   );
@@ -77,24 +82,26 @@ function ProfileTab({ user }: { user: User }) {
     const file = e.target.files?.[0];
     e.target.value = ''; // allow re-picking the same file
     if (!file) return;
-    if (!file.type.startsWith('image/')) { toast('Choose an image file', 'warning'); return; }
-    if (file.size > 12 * 1024 * 1024) { toast('Image is too large', 'warning', 'Max 12 MB.'); return; }
+    // Some phone file pickers give no type; the server checks the content anyway.
+    if (file.type && !file.type.startsWith('image/')) { toast('Choose a photo or picture', 'warning'); return; }
     setUploadingPic(true);
     try {
-      setUser(await api.settings.avatar.upload(file));
+      const picture = await prepareAvatar(file);
+      if (picture.size > 12 * 1024 * 1024) { toast('That picture is too large', 'warning', 'Choose one smaller than 12 MB.'); return; }
+      setUser(await api.settings.avatar.upload(picture));
       toast('Profile picture updated', 'success');
     } catch (e: any) {
-      toast('Could not upload picture', 'error', e?.message === 'invalid_image' ? 'That file is not a valid image.' : e?.message);
+      toast('Could not upload picture', 'error', e?.message === 'invalid_image' ? 'This picture cannot be read. Try a JPG or PNG.' : accountErrorMessage(e?.message));
     } finally { setUploadingPic(false); }
   };
   const removePhoto = async () => {
     setUploadingPic(true);
     try { setUser(await api.settings.avatar.remove()); toast('Profile picture removed', 'info'); }
-    catch (e: any) { toast('Could not remove picture', 'error', e?.message); }
+    catch (e: any) { toast('Could not remove picture', 'error', accountErrorMessage(e?.message)); }
     finally { setUploadingPic(false); }
   };
 
-  const dirty = displayName !== user.displayName || (email || '') !== (user.email || '') || color !== user.avatarColor;
+  const dirty = displayName !== user.displayName || (email || '') !== (user.email || '') || color !== (user.avatarColor || '#6366f1');
   const emailInvalid = !!email.trim() && !isValidEmail(email.trim());
 
   const save = async () => {
@@ -104,16 +111,18 @@ function ProfileTab({ user }: { user: User }) {
     try {
       const updated = await api.settings.profile({ displayName: displayName.trim(), email: email.trim() || null, avatarColor: color });
       setUser(updated);
-      toast('Profile updated', 'success');
+      // Show what was stored, but keep anything typed while it was saving.
+      setDisplayName(v => v === displayName ? updated.displayName : v); setEmail(v => v === email ? updated.email || '' : v);
+      toast('Profile saved', 'success');
     } catch (e: any) {
-      toast('Could not save profile', 'error', e?.message);
+      toast('Could not save profile', 'error', accountErrorMessage(e?.message));
     } finally { setSaving(false); }
   };
 
   return (
     <Section title="Profile" subtitle="How you appear across Aerie."
       footer={<>
-        <button className="btn-ghost" disabled={!dirty || saving} onClick={() => { setDisplayName(user.displayName); setEmail(user.email || ''); setColor(user.avatarColor); }}>Reset</button>
+        <button className="btn-ghost" disabled={!dirty || saving} onClick={() => { setDisplayName(user.displayName); setEmail(user.email || ''); setColor(user.avatarColor || '#6366f1'); }}>Reset</button>
         <button className="btn-primary" disabled={!dirty || saving || emailInvalid} onClick={save}>{saving ? <Spinner size={16} /> : 'Save changes'}</button>
       </>}>
       <div className="flex flex-col sm:flex-row gap-6">
@@ -122,19 +131,19 @@ function ProfileTab({ user }: { user: User }) {
             <Avatar name={displayName} color={color} size={84} src={user.avatarUrl ? api.url(user.avatarUrl) : undefined} />
             <button type="button" onClick={() => fileRef.current?.click()} disabled={uploadingPic}
               aria-label="Change profile picture"
-              className="absolute inset-0 rounded-2xl bg-black/55 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity grid place-items-center text-white">
+              className="absolute inset-0 rounded-2xl bg-ink-950/75 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity grid place-items-center text-white">
               {uploadingPic ? <Spinner size={20} /> : <Icon.Upload size={22} />}
             </button>
           </div>
           <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={pickPhoto} />
-          <div className="text-center hidden sm:block">
+          <div className="min-w-0 sm:text-center">
             <p className="text-sm font-medium text-white truncate max-w-[9rem]">{displayName || 'Unnamed'}</p>
             <p className="text-xs muted">@{user.username}</p>
-            <div className="flex items-center justify-center gap-2 mt-2">
-              <button type="button" className="text-xs text-brand-400 hover:underline disabled:opacity-50" disabled={uploadingPic} onClick={() => fileRef.current?.click()}>
-                {user.avatarUrl ? 'Change' : 'Upload photo'}
+            <div className="flex items-center sm:justify-center gap-4 sm:gap-2 mt-1 sm:mt-2">
+              <button type="button" className="py-2 sm:py-0 text-sm sm:text-xs text-brand-400 hover:underline disabled:opacity-50" disabled={uploadingPic} onClick={() => fileRef.current?.click()}>
+                {uploadingPic ? 'Please wait…' : user.avatarUrl ? 'Change' : 'Upload photo'}
               </button>
-              {user.avatarUrl && <button type="button" className="text-xs text-slate-500 hover:text-accent-red disabled:opacity-50" disabled={uploadingPic} onClick={removePhoto}>Remove</button>}
+              {user.avatarUrl && <button type="button" className="py-2 sm:py-0 text-sm sm:text-xs text-slate-400 hover:text-accent-red disabled:opacity-50" disabled={uploadingPic} onClick={removePhoto}>Remove</button>}
             </div>
           </div>
         </div>
@@ -142,24 +151,26 @@ function ProfileTab({ user }: { user: User }) {
           <Field label="Display name">
             <input className="input" value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Your name" maxLength={60} />
           </Field>
-          <Field label="Email" hint={emailInvalid ? undefined : 'Used for notifications and account recovery.'}>
+          <Field label="Email" hint={emailInvalid ? undefined : 'Optional. Aerie does not send email; only your admin can see this.'}>
             <input className={cx('input', emailInvalid && 'ring-1 ring-accent-red')} type="email" value={email}
               onChange={e => setEmail(e.target.value)} placeholder="you@example.com"
               aria-invalid={emailInvalid} />
             {emailInvalid && <span className="block text-xs text-accent-red mt-1.5 flex items-center gap-1"><Icon.Warning size={12} /> That doesn't look like a valid email address.</span>}
           </Field>
-          <Field label="Avatar color" hint="Pick an accent for your avatar and initials.">
+          <div role="group" aria-label="Avatar color">
+            <span className="block text-sm font-medium text-slate-300 mb-1.5">Avatar color</span>
             <div className="flex flex-wrap gap-2.5 mt-1">
               {AVATAR_COLORS.map(c => (
-                <button key={c} onClick={() => setColor(c)} aria-label={`Select color ${c}`}
-                  className={cx('w-8 h-8 rounded-full transition-transform hover:scale-110 grid place-items-center ring-offset-2 ring-offset-ink-900',
+                <button key={c} type="button" aria-pressed={color === c} onClick={() => setColor(c)} aria-label={`Select color ${c}`}
+                  className={cx('w-8 h-8 rounded-full transition-transform hover:scale-110 grid place-items-center ring-offset-2 ring-offset-ink-850',
                     color === c ? 'ring-2 ring-white scale-110' : 'ring-0')}
                   style={{ background: c }}>
-                  {color === c && <Icon.Check size={15} className="text-white drop-shadow" />}
+                  {color === c && <Icon.Check size={15} className={textOn(c)} />}
                 </button>
               ))}
             </div>
-          </Field>
+            <span className="block text-xs text-slate-500 mt-1.5">{user.avatarUrl ? 'Shown behind your initials when you have no picture.' : 'The color behind your initials.'}</span>
+          </div>
         </div>
       </div>
     </Section>
@@ -167,52 +178,50 @@ function ProfileTab({ user }: { user: User }) {
 }
 
 // ---------------- Security ----------------
+const MIN_PASSWORD = 12;
+
 function SecurityTab() {
   const [cur, setCur] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const [curError, setCurError] = useState('');
+  const missing = MIN_PASSWORD - next.length;
   const strength = useMemo(() => {
-    let s = 0;
-    if (next.length >= 12) s++;
-    if (/[A-Z]/.test(next) && /[a-z]/.test(next)) s++;
-    if (/\d/.test(next)) s++;
-    if (/[^A-Za-z0-9]/.test(next)) s++;
-    return s;
+    if (next.length < MIN_PASSWORD) return 0;
+    const variety = [/[A-Z]/.test(next) && /[a-z]/.test(next), /\d/.test(next), /[^A-Za-z0-9]/.test(next), next.length >= 16];
+    return 1 + Math.min(3, variety.filter(Boolean).length);
   }, [next]);
-  const strengthLabel = ['Too short', 'Weak', 'Fair', 'Good', 'Strong'][next ? strength : 0];
-  const strengthColor = ['#64748b', '#ef4444', '#f59e0b', '#3b82f6', '#10b981'][next ? strength : 0];
+  const strengthLabel = strength ? ['Weak', 'Fair', 'Good', 'Strong'][strength - 1] : `Too short: ${missing} more character${missing === 1 ? '' : 's'}`;
+  const strengthColor = [TONE.error, TONE.error, TONE.warning, TONE.sea, TONE.done][strength];
 
   const save = async () => {
+    if (saving) return;
     if (!cur) { toast('Enter your current password', 'warning'); return; }
-    if (next.length < 12) { toast('New password must be at least 12 characters', 'warning'); return; }
+    if (next.length < MIN_PASSWORD) { toast('New password must be at least 12 characters', 'warning'); return; }
     if (next !== confirm) { toast('Passwords do not match', 'warning'); return; }
     if (next === cur) { toast('New password must differ from the current one', 'warning'); return; }
-    setSaving(true);
+    setSaving(true); setCurError('');
     try {
       await api.settings.password(cur, next);
-      toast('Password changed', 'success');
+      toast('Password changed', 'success', 'Your other devices were signed out.');
       setCur(''); setNext(''); setConfirm('');
     } catch (e: any) {
-      // Map raw API error codes to human-friendly messages — never surface the code.
-      const friendly: Record<string, string> = {
-        wrong_password: 'Your current password is incorrect.',
-        password_too_short: 'Use at least 12 characters. A long passphrase works well.',
-        password_unchanged: 'Choose a password different from the current one.',
-        unauthorized: 'Your session expired. Please sign in again.',
-      };
-      toast('Could not change password', 'error', friendly[e?.message] || 'Something went wrong. Please try again.');
+      if (e?.message === 'wrong_password') setCurError('That is not your current password.');
+      else toast('Could not change password', 'error', e?.message === 'unauthorized' ? 'Your session expired. Please sign in again.' : accountErrorMessage(e?.message));
     } finally { setSaving(false); }
   };
 
   return (
     <div className="space-y-6">
-      <Section title="Change password" subtitle="Use a strong, unique password you don't reuse elsewhere."
+      <Section title="Change password" subtitle="At least 12 characters. A few random words work well. Your other devices are signed out."
         footer={<button className="btn-primary" disabled={saving || !cur || !next || !confirm} onClick={save}>{saving ? <Spinner size={16} /> : 'Update password'}</button>}>
-        <div className="max-w-md space-y-5">
+        <div className="max-w-md space-y-5" onKeyDown={e => { if (e.key === 'Enter') void save(); }}>
           <Field label="Current password">
-            <input className="input" type="password" autoComplete="current-password" value={cur} onChange={e => setCur(e.target.value)} />
+            <input className={cx('input', curError && 'ring-1 ring-accent-red')} type="password" autoComplete="current-password" value={cur}
+              aria-invalid={!!curError} onChange={e => { setCur(e.target.value); setCurError(''); }} />
+            {curError && <span role="alert" className="block text-xs text-accent-red mt-1.5">{curError}</span>}
           </Field>
           <Field label="New password">
             <input className="input" type="password" autoComplete="new-password" value={next} onChange={e => setNext(e.target.value)} />
@@ -227,8 +236,9 @@ function SecurityTab() {
               </div>
             )}
           </Field>
-          <Field label="Confirm new password" hint="Re-enter the new password to confirm.">
+          <Field label="Confirm new password" hint={confirm ? undefined : 'Type the new password once more.'}>
             <input className={cx('input', confirm && confirm !== next && 'ring-1 ring-accent-red')} type="password" autoComplete="new-password" value={confirm} onChange={e => setConfirm(e.target.value)} />
+            {confirm && confirm !== next && <span className="block text-xs text-accent-red mt-1.5">The two passwords are not the same yet.</span>}
           </Field>
         </div>
       </Section>
@@ -257,11 +267,15 @@ function TwoFactorSection() {
   // Disable flow
   const [disableOpen, setDisableOpen] = useState(false);
   const [password, setPassword] = useState('');
+  const [disableCode, setDisableCode] = useState('');
   const [disabling, setDisabling] = useState(false);
 
+  const [statusError, setStatusError] = useState(false);
   const load = async () => {
+    setStatusError(false);
     try { setStatus(await api.settings.twoFa.status()); }
-    catch { setStatus({ enabled: false, recoveryCodesRemaining: 0 }); }
+    // Never fall back to "disabled": that misreports the account's security.
+    catch { setStatusError(true); }
   };
   useEffect(() => { load(); }, []);
 
@@ -279,9 +293,8 @@ function TwoFactorSection() {
       try { setQrDataUrl(await QRCode.toDataURL(otpauth, { margin: 1, width: 200 })); }
       catch { setQrDataUrl(''); }
     } catch (e: any) {
-      toast('Could not start 2FA setup', 'error', e?.message);
       if (e?.message === 'wrong_password') setCodeError('Your account password is incorrect.');
-      else setSetupOpen(false);
+      else { toast('Could not start 2FA setup', 'error', accountErrorMessage(e?.message)); setSetupOpen(false); }
     } finally { setSetupLoading(false); }
   };
 
@@ -296,20 +309,21 @@ function TwoFactorSection() {
       await load();
     } catch (e: any) {
       if (e?.message === 'invalid_code') setCodeError('That code is incorrect. Check your app and try again.');
-      else { setCodeError('Could not verify the code. Try again.'); toast('Could not enable 2FA', 'error', e?.message); }
+      else { setCodeError('Could not verify the code. Try again.'); toast('Could not enable 2FA', 'error', accountErrorMessage(e?.message)); }
     } finally { setVerifying(false); }
   };
 
   const disable = async () => {
     if (!password) { toast('Enter your account password', 'warning'); return; }
+    if (!disableCode.trim()) { toast('Enter an authenticator or recovery code', 'warning'); return; }
     setDisabling(true);
     try {
-      await api.settings.twoFa.disable(password);
+      await api.settings.twoFa.disable(password, disableCode.trim());
       toast('Two-factor authentication disabled', 'success');
-      setDisableOpen(false); setPassword('');
+      setDisableOpen(false); setPassword(''); setDisableCode('');
       await load();
     } catch (e: any) {
-      toast('Could not disable 2FA', 'error', e?.message || 'Check your password and try again.');
+      toast('Could not disable 2FA', 'error', accountErrorMessage(e?.message, 'Check your password and code, then try again.'));
     } finally { setDisabling(false); }
   };
 
@@ -337,8 +351,13 @@ function TwoFactorSection() {
   };
 
   return (
-    <Section title="Two-factor authentication" subtitle="Add an extra layer of security using an authenticator app.">
-      {status === null ? (
+    <Section title="Two-factor authentication" subtitle="Signing in also asks for a code from an app on your phone, so a stolen password is not enough.">
+      {status === null && statusError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-slate-300">
+          <Icon.Warning size={18} className="text-accent-amber shrink-0" /><span className="flex-1 min-w-0">Couldn't load your two-factor status.</span>
+          <button type="button" className="btn-secondary" onClick={() => { void load(); }}>Retry</button>
+        </div>
+      ) : status === null ? (
         <div className="grid place-items-center py-4 text-brand-400"><Spinner size={22} /></div>
       ) : (
         <div className="flex flex-col sm:flex-row sm:items-center gap-4">
@@ -354,12 +373,12 @@ function TwoFactorSection() {
             </div>
             <p className="text-xs muted mt-0.5">
               {status.enabled
-                ? `Sign-in requires a time-based code. ${status.recoveryCodesRemaining} unused recovery codes remain.`
-                : 'Sign-in currently only requires your password.'}
+                ? `Signing in also asks for a code from your app. ${status.recoveryCodesRemaining} recovery code${status.recoveryCodesRemaining === 1 ? '' : 's'} left.${status.recoveryCodesRemaining < 3 ? ' Turn it off and on again to get new ones.' : ''}`
+                : 'Signing in only asks for your password.'}
             </p>
           </div>
           {status.enabled
-            ? <button className="btn-danger shrink-0" onClick={() => { setPassword(''); setDisableOpen(true); }}>Disable 2FA</button>
+            ? <button className="btn-danger shrink-0" onClick={() => { setPassword(''); setDisableCode(''); setDisableOpen(true); }}>Disable 2FA</button>
             : <button className="btn-primary shrink-0" onClick={startSetup}>Enable 2FA</button>}
         </div>
       )}
@@ -377,22 +396,22 @@ function TwoFactorSection() {
           <div className="grid place-items-center py-10 text-brand-400"><Spinner size={26} /></div>
         ) : recoveryAcknowledgementRequired ? (
           <div className="space-y-4">
-            <div className="rounded-xl border border-accent-amber/30 bg-accent-amber/10 p-3 text-sm text-amber-100">Each recovery code works once. Store them somewhere separate from this server; they cannot be shown again.</div>
+            <div className="rounded-xl border border-accent-amber/30 bg-accent-amber/10 p-3 text-sm text-white">Each recovery code works once. Store them somewhere separate from this server; they cannot be shown again.</div>
             <div className="grid grid-cols-2 gap-2">{recoveryCodes.map(value => <code key={value} className="rounded-lg bg-ink-800 px-2 py-2 text-center text-xs text-slate-200 select-all">{value}</code>)}</div>
             {recoveryCodes.length > 0 && <button className="btn-secondary w-full" onClick={() => copyText(recoveryCodes.join('\n')).then(ok => toast(ok ? 'Recovery codes copied' : 'Copy failed', ok ? 'success' : 'error'))}><Icon.Copy size={15} /> Copy all codes</button>}
           </div>
         ) : !secret ? (
           <div className="space-y-4">
-            <p className="text-sm muted">Confirm your account password before creating a new authenticator secret.</p>
+            <p className="text-sm muted">Enter your Aerie password to start. You need an authenticator app, such as Google Authenticator.</p>
             <Field label="Account password"><input className="input" type="password" autoComplete="current-password" value={setupPassword} onChange={e => { setSetupPassword(e.target.value); setCodeError(''); }} onKeyDown={e => { if (e.key === 'Enter') void beginSetup(); }} /></Field>
             {codeError && <p className="text-xs text-accent-red">{codeError}</p>}
           </div>
         ) : (
           <div className="space-y-4">
-            <p className="text-sm muted">Scan this code with an authenticator app (Google Authenticator, 1Password, Authy), then enter the 6-digit code to confirm.</p>
+            <p className="text-sm muted">Scan this code with an authenticator app (Google Authenticator, 1Password, Authy), then enter the 6-digit code to confirm. Is the app on this same phone? Copy the key below and paste it there.</p>
             <div className="flex flex-col items-center gap-2">
               {qrDataUrl ? (
-                <img src={qrDataUrl} alt="Aerie 2FA QR code" width={200} height={200} className="rounded-xl bg-white p-2 max-w-full" />
+                <img src={qrDataUrl} alt="Aerie 2FA QR code" width={200} height={200} className="rounded-xl bg-paper p-2 max-w-full" />
               ) : (
                 <div className="w-[200px] max-w-full aspect-square rounded-xl bg-white/[0.04] border border-white/[0.06] grid place-items-center text-center px-4">
                   <p className="text-xs muted">QR unavailable — add the key below to your app manually.</p>
@@ -412,7 +431,7 @@ function TwoFactorSection() {
             <div>
               <span className="block text-xs font-medium text-slate-400 mb-1.5">6-digit verification code</span>
               <input className={cx('input text-center text-2xl font-mono tracking-[0.4em]', codeError && 'ring-1 ring-accent-red')}
-                inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="000000"
+                inputMode="numeric" autoComplete="one-time-code" placeholder="000000"
                 value={code}
                 onChange={e => { setCode(e.target.value.replace(/\D/g, '').slice(0, 6)); setCodeError(''); }}
                 onKeyDown={e => { if (e.key === 'Enter' && code.length === 6) verify(); }} />
@@ -426,14 +445,19 @@ function TwoFactorSection() {
       <Modal open={disableOpen} onClose={() => !disabling && setDisableOpen(false)} title="Disable two-factor authentication" size="sm"
         footer={<>
           <button className="btn-secondary" disabled={disabling} onClick={() => setDisableOpen(false)}>Cancel</button>
-          <button className="btn-danger" disabled={disabling || !password} onClick={disable}>{disabling ? <Spinner size={16} /> : 'Disable 2FA'}</button>
+          <button className="btn-danger" disabled={disabling || !password || !disableCode.trim()} onClick={disable}>{disabling ? <Spinner size={16} /> : 'Disable 2FA'}</button>
         </>}>
         <div className="space-y-4">
-          <p className="text-sm muted">Turning off two-factor authentication makes your account less secure. Enter your account password to confirm.</p>
+          <p className="text-sm muted">Turning off two-factor authentication makes your account less secure. Confirm with your account password and a current code.</p>
           <Field label="Account password">
             <input className="input" type="password" autoComplete="current-password" value={password}
               onChange={e => setPassword(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter' && password) disable(); }} />
+              onKeyDown={e => { if (e.key === 'Enter' && password && disableCode.trim()) disable(); }} />
+          </Field>
+          <Field label="Authenticator or recovery code">
+            <input className="input font-mono uppercase" autoComplete="one-time-code" maxLength={14} placeholder="000000" value={disableCode}
+              onChange={e => setDisableCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 14))}
+              onKeyDown={e => { if (e.key === 'Enter' && password && disableCode.trim()) disable(); }} />
           </Field>
         </div>
       </Modal>
@@ -509,11 +533,11 @@ function DevicesTab() {
                 </div>
                 <p className="text-xs muted mt-0.5 flex items-center gap-1.5">
                   <Icon.Clock size={12} /> {formatRelative(d.lastSeen)}
-                  {d.ip && <span className="text-slate-600">· {d.ip}</span>}
-                  {d.backupStatus && <span className="text-slate-600">· backup {d.backupStatus}</span>}
+                  {d.ip && <span className="text-slate-500">· {d.ip}</span>}
+                  {d.backupStatus && <span className="text-slate-500">· backup {d.backupStatus}</span>}
                 </p>
               </div>
-              <button className="btn-ghost !px-3 !text-accent-red hover:!bg-accent-red/10 shrink-0" onClick={() => setRevoking(d)}>
+              <button className="btn-ghost !px-3 !text-accent-red hover:!bg-accent-red/10 shrink-0" aria-label="Sign out this device" onClick={() => setRevoking(d)}>
                 <Icon.Logout size={15} />
                 <span className="hidden sm:inline">Sign out</span>
               </button>
@@ -531,11 +555,13 @@ function DevicesTab() {
 
 // ---------------- AI & Privacy ----------------
 const AI_MODES: { key: AiMode; label: string; desc: string; icon: React.ReactNode; color: string }[] = [
-  { key: 'local_only', label: 'Local provider only', color: '#10b981', icon: <Icon.Cpu size={18} />, desc: 'Send AI requests only to the local provider endpoint configured by your administrator (for example, Ollama). Network exposure depends on where that endpoint is hosted.' },
-  { key: 'ask_before_send', label: 'Ask before sending', color: '#f59e0b', icon: <Icon.Shield size={18} />, desc: 'Use the configured local provider first, and ask for permission before sending a request to a configured cloud AI provider.' },
-  { key: 'external_allowed', label: 'External allowed', color: '#6366f1', icon: <Icon.Cloud size={18} />, desc: 'Automatically use external AI providers when helpful. Best quality, but selected content may leave your server.' },
-  { key: 'disabled', label: 'Disabled', color: '#64748b', icon: <Icon.Close size={18} />, desc: 'Turn off all AI features across Aerie. No prompts, suggestions, or generation.' },
+  { key: 'local_only', label: 'Local provider only', color: TONE.done, icon: <Icon.Cpu size={18} />, desc: 'Only use the AI your admin set up as local. Nothing is sent to a cloud AI service.' },
+  { key: 'ask_before_send', label: 'Ask before sending', color: TONE.warning, icon: <Icon.Shield size={18} />, desc: 'Use the local AI first. Aerie asks you before anything is sent to a cloud AI service.' },
+  { key: 'external_allowed', label: 'External allowed', color: TONE.clay, icon: <Icon.Cloud size={18} />, desc: 'Aerie may use cloud AI services without asking. Best results, but the text or pictures you use it on can leave your server.' },
+  { key: 'disabled', label: 'Disabled', color: TONE.quiet, icon: <Icon.Close size={18} />, desc: 'Turn off all AI features across Aerie. No prompts, suggestions, or generation.' },
 ];
+
+const AI_MODE_ORDER: AiMode[] = ['disabled', 'local_only', 'ask_before_send', 'external_allowed'];
 
 const COMMON_TRANSLATION_LANGUAGES = [
   'en', 'nl', 'de', 'fr', 'es', 'it', 'pt', 'pl', 'cs', 'da', 'sv', 'no', 'tr', 'uk', 'ar', 'hi', 'ja', 'ko', 'zh',
@@ -604,7 +630,7 @@ function AiTab({ user }: { user: User }) {
       await loadTranslation(true);
     } catch (e: any) {
       setMode(prev);
-      toast('Could not update AI mode', 'error', e?.message);
+      toast('Could not update AI mode', 'error', accountErrorMessage(e?.message));
     } finally { setSaving(false); }
   };
 
@@ -630,7 +656,7 @@ function AiTab({ user }: { user: User }) {
 
   const addCustomLanguage = () => {
     const language = canonicalLanguage(customLanguage);
-    if (!language) { toast('Invalid language code', 'warning', 'Use a BCP 47 code such as en, nl, pt-BR or zh-Hant.'); return; }
+    if (!language) { toast('Invalid language code', 'warning', 'Use a short code such as en, nl or pt-BR.'); return; }
     if (!translation?.languages.some(item => item.toLowerCase() === language.toLowerCase())) toggleLanguage(language);
     setCustomLanguage('');
   };
@@ -647,6 +673,8 @@ function AiTab({ user }: { user: User }) {
     finally { setTranslationSaving(false); }
   };
 
+  // Least → most permissive; the administrator's ceiling caps what can be picked.
+  const ceilingRank = user.aiModeMax ? AI_MODE_ORDER.indexOf(user.aiModeMax) : -1;
   const accountAiAllowed = mode !== 'disabled' && user.features?.ai !== false;
   const localAvailable = accountAiAllowed && !!translationCaps?.localConfigured;
   const externalAvailable = accountAiAllowed && mode !== 'local_only' && !!translationCaps?.externalAllowed;
@@ -663,17 +691,19 @@ function AiTab({ user }: { user: User }) {
       <div className="grid gap-3 sm:grid-cols-2">
         {AI_MODES.map(m => {
           const active = mode === m.key;
+          const blocked = !active && ceilingRank >= 0 && AI_MODE_ORDER.indexOf(m.key) > ceilingRank;
           return (
-            <button key={m.key} type="button" aria-pressed={active} onClick={() => pick(m.key)} disabled={saving}
-              className={cx('text-left card !rounded-xl p-4 border transition-all',
-                active ? 'border-brand-500 bg-brand-500/[0.06] shadow-glow' : 'border-white/[0.05] card-hover')}>
+            <button key={m.key} type="button" aria-pressed={active} onClick={() => pick(m.key)} disabled={saving || blocked}
+              title={blocked ? 'Not allowed for this account by your administrator' : undefined}
+              className={cx('text-left card !rounded-xl p-4 border transition-all', blocked && 'opacity-50 cursor-not-allowed',
+                active ? '!border-brand-500 !bg-ink-700' : 'card-hover')}>
               <div className="flex items-start gap-3">
                 <div className="w-9 h-9 rounded-lg grid place-items-center shrink-0" style={{ background: `${m.color}22`, color: m.color }}>{m.icon}</div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold text-white">{m.label}</span>
-                    <span className={cx('w-4 h-4 rounded-full border grid place-items-center shrink-0', active ? 'border-brand-400 bg-brand-500' : 'border-slate-600')}>
-                      {active && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                    <span className={cx('w-4 h-4 rounded-full border grid place-items-center shrink-0', active ? 'border-brand-500 bg-brand-500' : 'border-edge')}>
+                      {active && <span className="w-1.5 h-1.5 rounded-full bg-ink-950" />}
                     </span>
                   </div>
                   <p className="text-xs muted mt-1 leading-relaxed">{m.desc}</p>
@@ -683,7 +713,7 @@ function AiTab({ user }: { user: User }) {
           );
         })}
       </div>
-      <p className="text-xs text-slate-500 mt-4 flex items-center gap-1.5"><Icon.Info size={13} /> Changes apply immediately across all AI features.</p>
+      <p className="text-xs text-slate-500 mt-4 flex items-center gap-1.5"><Icon.Info size={13} /> Changes apply immediately across all AI features.{ceilingRank >= 0 && ceilingRank < AI_MODE_ORDER.length - 1 ? ' Greyed-out modes are not allowed for this account by your administrator.' : ''}</p>
     </Section>
     <Section title="Translation" subtitle="Choose where translations run and which target languages appear in editors and subtitle tools."
       footer={<button className="btn-primary" disabled={!translation || translationSaving || JSON.stringify(translation) === JSON.stringify(savedTranslation)} onClick={() => void saveTranslation()}>{translationSaving ? <Spinner size={16} /> : 'Save translation settings'}</button>}>
@@ -699,11 +729,11 @@ function AiTab({ user }: { user: User }) {
         <div>
           <p className="mb-2 text-sm font-medium text-slate-200">Translation engine</p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <button type="button" disabled={!localAvailable} aria-pressed={translation.provider === 'local'} onClick={() => setProvider('local')} className={cx('card !rounded-xl p-4 text-left border disabled:cursor-not-allowed disabled:opacity-50', translation.provider === 'local' ? 'border-brand-500 bg-brand-500/[0.06]' : 'border-white/[0.05]')}>
+            <button type="button" disabled={!localAvailable} aria-pressed={translation.provider === 'local'} onClick={() => setProvider('local')} className={cx('card !rounded-xl p-4 text-left border disabled:cursor-not-allowed disabled:opacity-50', translation.provider === 'local' ? '!border-brand-500 !bg-ink-700' : '!border-edge')}>
               <div className="flex items-center gap-3"><span className="grid h-9 w-9 place-items-center rounded-lg bg-accent-green/15 text-accent-green"><Icon.Cpu size={18} /></span><span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-white">{translationCaps.localName}</span><span className="block text-xs muted">Runs through your configured local endpoint.</span></span>{translation.provider === 'local' && <Icon.Check size={17} className="text-brand-300" />}</div>
               {!translationCaps.localConfigured && <p className="mt-2 text-xs text-accent-amber">A local provider is not configured yet.</p>}
             </button>
-            <button type="button" disabled={!externalAvailable} aria-pressed={translation.provider === 'external'} onClick={() => setProvider('external')} className={cx('card !rounded-xl p-4 text-left border disabled:cursor-not-allowed disabled:opacity-50', translation.provider === 'external' ? 'border-brand-500 bg-brand-500/[0.06]' : 'border-white/[0.05]')}>
+            <button type="button" disabled={!externalAvailable} aria-pressed={translation.provider === 'external'} onClick={() => setProvider('external')} className={cx('card !rounded-xl p-4 text-left border disabled:cursor-not-allowed disabled:opacity-50', translation.provider === 'external' ? '!border-brand-500 !bg-ink-700' : '!border-edge')}>
               <div className="flex items-center gap-3"><span className="grid h-9 w-9 place-items-center rounded-lg bg-brand-500/15 text-brand-300"><Icon.Cloud size={18} /></span><span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-white">{translationCaps.externalName}</span><span className="block text-xs muted">Sends only the text being translated to the configured provider.</span></span>{translation.provider === 'external' && <Icon.Check size={17} className="text-brand-300" />}</div>
               {externalAvailable && <p className="mt-2 text-xs text-slate-500">Saving this choice gives standing permission to use this provider for translations. Change back to Local at any time.</p>}
               {!externalAvailable && <p className="mt-2 text-xs text-accent-amber">{externalUnavailableMessage}</p>}
@@ -714,9 +744,9 @@ function AiTab({ user }: { user: User }) {
           <div className="mb-2"><p className="text-sm font-medium text-slate-200">Target languages</p><p className="text-xs muted">Every selected language becomes a separate Translate action; nothing is guessed from the source language.</p></div>
           <div className="flex flex-wrap gap-2">{COMMON_TRANSLATION_LANGUAGES.map(code => {
             const active = translation.languages.some(language => language.toLowerCase() === code.toLowerCase());
-            return <button type="button" key={code} aria-pressed={active} onClick={() => toggleLanguage(code)} className={cx('rounded-full border px-3 py-1.5 text-sm transition', active ? 'border-brand-400/50 bg-brand-500/15 text-white' : 'border-white/[0.08] text-slate-400 hover:text-white')}>{active && <Icon.Check size={13} className="mr-1 inline" />}{languageLabel(code)}</button>;
+            return <button type="button" key={code} aria-pressed={active} onClick={() => toggleLanguage(code)} className={cx('rounded border px-3 py-1.5 text-sm transition', active ? 'border-white bg-white font-semibold text-ink-950' : 'border-edge text-slate-300 hover:bg-ink-700 hover:text-white')}>{active && <Icon.Check size={13} className="mr-1 inline" />}{languageLabel(code)}</button>;
           })}</div>
-          {translation.languages.filter(code => !COMMON_TRANSLATION_LANGUAGES.some(common => common.toLowerCase() === code.toLowerCase())).length > 0 && <div className="mt-2 flex flex-wrap gap-2">{translation.languages.filter(code => !COMMON_TRANSLATION_LANGUAGES.some(common => common.toLowerCase() === code.toLowerCase())).map(code => <button type="button" key={code} aria-pressed="true" onClick={() => toggleLanguage(code)} className="rounded-full border border-brand-400/50 bg-brand-500/15 px-3 py-1.5 text-sm text-white"><Icon.Check size={13} className="mr-1 inline" />{languageLabel(code)} ({code})</button>)}</div>}
+          {translation.languages.filter(code => !COMMON_TRANSLATION_LANGUAGES.some(common => common.toLowerCase() === code.toLowerCase())).length > 0 && <div className="mt-2 flex flex-wrap gap-2">{translation.languages.filter(code => !COMMON_TRANSLATION_LANGUAGES.some(common => common.toLowerCase() === code.toLowerCase())).map(code => <button type="button" key={code} aria-pressed="true" onClick={() => toggleLanguage(code)} className="rounded border border-white bg-white px-3 py-1.5 text-sm font-semibold text-ink-950"><Icon.Check size={13} className="mr-1 inline" />{languageLabel(code)} ({code})</button>)}</div>}
           <div className="mt-3 flex max-w-md gap-2"><input className="input" value={customLanguage} onChange={event => setCustomLanguage(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); addCustomLanguage(); } }} placeholder="Add language code, e.g. pt-BR" aria-label="Custom translation language code" /><button type="button" className="btn-secondary shrink-0" onClick={addCustomLanguage}>Add</button></div>
           <p className="mt-2 text-xs text-slate-500" aria-live="polite">Selected: {translation.languages.map(code => `${languageLabel(code)} (${code})`).join(', ')}</p>
         </div>
@@ -727,19 +757,21 @@ function AiTab({ user }: { user: User }) {
 
 // ---------------- Notifications ----------------
 const LEVEL_STYLE: Record<Notification['level'], { color: string; icon: React.ReactNode }> = {
-  info: { color: '#3b82f6', icon: <Icon.Info size={15} /> },
-  success: { color: '#10b981', icon: <Icon.Check size={15} /> },
-  warning: { color: '#f59e0b', icon: <Icon.Warning size={15} /> },
-  error: { color: '#ef4444', icon: <Icon.Warning size={15} /> },
+  info: { color: TONE.sea, icon: <Icon.Info size={15} /> },
+  success: { color: TONE.done, icon: <Icon.Check size={15} /> },
+  warning: { color: TONE.warning, icon: <Icon.Warning size={15} /> },
+  error: { color: TONE.error, icon: <Icon.Warning size={15} /> },
 };
 
 function NotificationsTab() {
   const [items, setItems] = useState<Notification[] | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const [loadFailed, setLoadFailed] = useState(false);
   const load = async () => {
+    setLoadFailed(false);
     try { setItems(await api.notifications.list()); }
-    catch { setItems([]); }
+    catch { setLoadFailed(true); }
   };
   useEffect(() => { load(); }, []);
 
@@ -754,10 +786,13 @@ function NotificationsTab() {
     } finally { setBusy(false); }
   };
 
+  if (items === null && loadFailed) return <LoadFailed what="notifications" onRetry={() => { void load(); }} />;
   if (items === null) return <PageLoader />;
   const unread = items.filter(n => !n.read).length;
 
   return (
+    <div className="space-y-6">
+    <NotificationSettings />
     <Section title="Notifications" subtitle={unread ? `${unread} unread` : 'You are all caught up.'}
       footer={items.length > 0 ? <button className="btn-secondary" disabled={busy || unread === 0} onClick={markAll}>{busy ? <Spinner size={16} /> : <><Icon.Check size={15} /> Mark all read</>}</button> : undefined}>
       {items.length === 0 ? (
@@ -767,7 +802,7 @@ function NotificationsTab() {
           {items.map(n => {
             const s = LEVEL_STYLE[n.level];
             return (
-              <div key={n.id} className={cx('flex items-start gap-3 rounded-xl p-3.5 transition-colors', n.read ? 'bg-transparent' : 'bg-brand-500/[0.05]')}>
+              <div key={n.id} className={cx('flex items-start gap-3 rounded-xl p-3.5 transition-colors', n.read ? 'bg-transparent' : 'bg-ink-700')}>
                 <div className="w-8 h-8 rounded-lg grid place-items-center shrink-0 mt-0.5" style={{ background: `${s.color}22`, color: s.color }}>{s.icon}</div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -775,7 +810,7 @@ function NotificationsTab() {
                     {!n.read && <span className="w-2 h-2 rounded-full bg-brand-400 shrink-0" />}
                   </div>
                   {n.body && <p className="text-xs muted mt-0.5 leading-relaxed">{n.body}</p>}
-                  <p className="text-[11px] text-slate-600 mt-1">{formatRelative(n.ts)}</p>
+                  <p className="text-[11px] text-slate-500 mt-1">{formatRelative(n.ts)}</p>
                 </div>
               </div>
             );
@@ -783,6 +818,7 @@ function NotificationsTab() {
         </div>
       )}
     </Section>
+    </div>
   );
 }
 
@@ -796,20 +832,31 @@ const DEFAULT_PREFS: Prefs = { ...DEFAULT_APPEARANCE };
 function Toggle({ label, on, onChange }: { label: string; on: boolean; onChange: (v: boolean) => void }) {
   return (
     <button type="button" role="switch" aria-checked={on} aria-label={label} onClick={() => onChange(!on)}
-      className={cx('w-11 h-6 rounded-full relative transition-colors shrink-0', on ? 'bg-brand-500' : 'bg-white/[0.12]')}>
-      <span className={cx('absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-all', on ? 'left-[22px]' : 'left-0.5')} />
+      className={cx('w-11 h-6 rounded-full relative transition-colors shrink-0', on ? 'bg-brand-500' : 'bg-ink-600 ring-1 ring-inset ring-edge')}>
+      <span className={cx('absolute top-0.5 w-5 h-5 rounded-full transition-all', on ? 'left-[calc(100%-1.375rem)] bg-ink-950' : 'left-0.5 bg-white')} />
     </button>
   );
 }
 
-function PrefRow({ title, desc, children }: { title: string; desc: string; children: React.ReactNode }) {
+const AUTO_LABELS = { movie: 'movies', tv: 'series', artist: 'artists', audiobook: 'audiobooks' } as const;
+
+function PrefRow({ title, desc, children }: { title: string; desc: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-4 py-4 border-b border-white/[0.05] last:border-0">
       <div className="min-w-0">
         <p className="text-sm font-medium text-white">{title}</p>
-        <p className="text-xs muted mt-0.5">{desc}</p>
+        <div className="text-xs muted mt-0.5">{desc}</div>
       </div>
       <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function LoadFailed({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <div role="alert">
+      <EmptyState icon={<Icon.Warning size={28} />} title={`Couldn't load ${what}`} subtitle="Check your connection and try again."
+        action={<button type="button" className="btn-primary" onClick={onRetry}><Icon.Refresh size={16} /> Retry</button>} />
     </div>
   );
 }
@@ -817,54 +864,52 @@ function PrefRow({ title, desc, children }: { title: string; desc: string; child
 function PreferencesTab() {
   const [prefs, setPrefs] = useState<Prefs | null>(null);
   const [autoRequest, setAutoRequest] = useState<boolean | null>(null);
+  const [autoWeek, setAutoWeek] = useState<Record<string, { thisWeek: number; cap: number }> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [unsaved, setUnsaved] = useState(false);
   const [autoSaving, setAutoSaving] = useState(false);
   const { user } = useAuth();
   const setUser = useAuth.getState().setUser;
 
-  useEffect(() => {
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadPrefs = () => {
+    setLoadFailed(false);
     api.settings.get()
       .then(r => {
-        const loaded = r.preferences || {};
-        const merged: Prefs = {
-          reduceMotion: loaded.reduceMotion === true,
-          compact: loaded.compact === true,
-          highContrast: loaded.highContrast === true,
-          largeText: loaded.largeText === true,
-          language: loaded.language === 'nl' ? 'nl' : DEFAULT_PREFS.language,
-        };
+        const merged: Prefs = appearanceFrom(r.preferences);
         applyAppearance(merged); cacheAppearance(merged);
         setPrefs(merged);
       })
-      .catch(() => { applyAppearance(DEFAULT_PREFS); setPrefs(DEFAULT_PREFS); });
+      // Showing defaults here would let the next toggle save them over the
+      // real (unloaded) preferences and reset the cached appearance.
+      .catch(() => setLoadFailed(true));
+  };
+  useEffect(() => {
+    loadPrefs();
     api.autorequest.status()
-      .then(s => setAutoRequest(s.enabled))
+      .then(s => { setAutoRequest(s.enabled); setAutoWeek(s.kinds || null); })
       .catch(() => setAutoRequest(user?.features?.autoRequest !== false));
   }, []);
 
-  // Apply + cache immediately so the change is visible the instant a toggle flips.
-  const update = (patch: Partial<Prefs>) => setPrefs(p => {
-    if (!p) return p;
-    const nextP = { ...p, ...patch };
-    applyAppearance(nextP); cacheAppearance(nextP);
-    return nextP;
-  });
-
-  const save = async () => {
+  // Every change shows at once and is saved in the order it was made. After a failed
+  // save the button offers to try again.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const pending = useRef(0);
+  const store = (patch: Partial<Prefs>) => {
+    pending.current += 1; setSaving(true);
+    queue.current = queue.current.then(async () => {
+      try { await api.settings.preferences(patch); if (Object.keys(patch).length > 1) setUnsaved(false); }
+      catch {
+        setUnsaved(true);
+        toast('Could not save your preferences', 'error', 'Check your connection, then tap Save preferences.');
+      } finally { pending.current -= 1; if (!pending.current) setSaving(false); }
+    });
+  };
+  const update = (patch: Partial<Prefs>) => {
     if (!prefs) return;
-    setSaving(true);
-    try {
-      await api.settings.preferences({
-        reduceMotion: prefs.reduceMotion,
-        compact: prefs.compact,
-        highContrast: prefs.highContrast,
-        largeText: prefs.largeText,
-        language: prefs.language,
-      });
-      toast('Preferences saved', 'success');
-    } catch (e: any) {
-      toast('Could not save preferences', 'error', e?.message);
-    } finally { setSaving(false); }
+    const nextP = { ...prefs, ...patch };
+    applyAppearance(nextP); cacheAppearance(nextP); setPrefs(nextP);
+    store(unsaved ? nextP : patch);
   };
 
   const toggleAutoRequest = async (enabled: boolean) => {
@@ -876,19 +921,20 @@ function PreferencesTab() {
       if (user) setUser({ ...user, features: { ...(user.features || {}), autoRequest: res.enabled } });
       toast(res.enabled ? 'Auto-add enabled' : 'Auto-add disabled', res.enabled ? 'success' : 'info');
     } catch (e: any) {
-      setAutoRequest(v => !v);
-      toast('Could not update auto-add', 'error', e?.message);
+      setAutoRequest(!enabled);
+      toast('Could not update auto-add', 'error', accountErrorMessage(e?.message));
     } finally {
       setAutoSaving(false);
     }
   };
 
+  if (!prefs && loadFailed) return <LoadFailed what="preferences" onRetry={loadPrefs} />;
   if (!prefs) return <PageLoader />;
 
   return (
     <div className="space-y-6">
       <Section title="Preferences" subtitle="Tune the look and feel of Aerie."
-        footer={<button className="btn-primary" disabled={saving} onClick={save}>{saving ? <Spinner size={16} /> : 'Save preferences'}</button>}>
+        footer={<button className="btn-primary" disabled={saving || !unsaved} onClick={() => store(prefs)}>{saving ? <><Spinner size={16} /> Saving…</> : unsaved ? 'Save preferences' : <><Icon.Check size={15} /> Saved</>}</button>}>
         <div>
           <PrefRow title="Compact density" desc="Tighten spacing and text size across the whole app.">
             <Toggle label="Compact density" on={prefs.compact} onChange={v => update({ compact: v })} />
@@ -905,19 +951,26 @@ function PreferencesTab() {
           <PrefRow title="Interface language" desc="Use Aerie in English or Dutch.">
             <select className="input !w-36" value={prefs.language} onChange={e => update({ language: e.target.value as 'en' | 'nl' })}><option value="en">English</option><option value="nl">Nederlands</option></select>
           </PrefRow>
-          <PrefRow title="Auto-add movies, shows & music I'll like" desc="Up to 3 a week, based on your history. You'll get a notification for each.">
+          <PrefRow title="Auto-add movies, shows, music & audiobooks I'll like"
+            desc={<>Every week up to 3 movies, 1 series, 3 music artists and 5 audiobooks, picked from what you watch and listen to. You'll get a notification for each.
+              {autoWeek && autoRequest && (
+                <span className="block mt-1 text-[11px] text-slate-400">
+                  This week: {(['movie', 'tv', 'artist', 'audiobook'] as const).map(k => `${autoWeek[k]?.thisWeek ?? 0}/${autoWeek[k]?.cap ?? 0} ${AUTO_LABELS[k]}`).join(' · ')}
+                </span>
+              )}</>}>
             {autoRequest === null ? <Spinner size={16} /> : (
               <div className={cx(autoSaving && 'opacity-60 pointer-events-none')}>
-                <Toggle label="Auto-add movies, shows and music" on={autoRequest} onChange={toggleAutoRequest} />
+                <Toggle label="Auto-add movies, shows, music and audiobooks" on={autoRequest} onChange={toggleAutoRequest} />
               </div>
             )}
           </PrefRow>
         </div>
         <div className="mt-5 flex items-start gap-2.5 rounded-xl bg-ink-800/60 p-3.5">
           <Icon.Info size={16} className="text-brand-400 shrink-0 mt-0.5" />
-          <p className="text-xs muted leading-relaxed">These apply instantly and are remembered on this device. Aerie uses a premium dark theme throughout for a cohesive, focused experience — a light theme is planned for a future release.</p>
+          <p className="text-xs muted leading-relaxed">Changes are saved right away and also apply on your other devices the next time you open Aerie there.</p>
         </div>
       </Section>
+      {user?.features?.photos !== false && <PhotoAiSettings />}
       </div>
   );
 }
@@ -935,34 +988,41 @@ export default function Settings() {
     setParams(p, { replace: true });
   };
 
+  // On a phone the chosen tab can sit outside the row; bring it into view.
+  const chipsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const row = chipsRef.current, chip = row?.querySelector<HTMLElement>('[aria-current]');
+    if (row && chip) row.scrollLeft = chip.offsetLeft - row.offsetLeft - (row.clientWidth - chip.offsetWidth) / 2;
+  }, [active, !!user]);
+
   if (!user) return <PageLoader />;
 
   return (
     <div className="animate-fade-in">
-      <PageHeader title="Settings" subtitle="Manage your account, devices and preferences." icon={<Icon.Settings size={22} />} />
+      <PageHeader title="Settings" subtitle="Manage your account, devices and preferences." icon={<NavIcon.Settings size={26} />} />
 
       <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 mt-6">
         {/* Tab list */}
         <nav className="min-w-0 lg:sticky lg:top-4 lg:self-start">
           <div className="hidden lg:block space-y-1">
             {TABS.map(t => (
-              <button key={t.key} onClick={() => setTab(t.key)}
+              <button key={t.key} type="button" aria-current={active === t.key ? 'page' : undefined} onClick={() => setTab(t.key)}
                 className={cx('w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors',
-                  active === t.key ? 'bg-brand-500/15 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]')}>
-                <span className={cx('shrink-0', active === t.key ? 'text-brand-400' : 'text-slate-500')}>{t.icon}</span>
+                  active === t.key ? 'bg-white text-ink-950' : 'text-slate-400 hover:text-white hover:bg-ink-700')}>
+                <span className={cx('shrink-0', active !== t.key && 'text-slate-500')}>{t.icon}</span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium">{t.label}</span>
-                  <span className="block text-xs text-slate-500 truncate">{t.hint}</span>
+                  <span className={cx('block text-xs truncate', active === t.key ? 'text-slate-700' : 'text-slate-500')}>{t.hint}</span>
                 </span>
-                {active === t.key && <Icon.ChevronRight size={16} className="text-brand-400 shrink-0" />}
+                {active === t.key && <Icon.ChevronRight size={16} className="shrink-0" />}
               </button>
             ))}
           </div>
           {/* Mobile chips */}
-          <div className="lg:hidden flex gap-2 overflow-x-auto pb-1 -mx-1 px-1 min-w-0">
+          <div ref={chipsRef} className="lg:hidden flex gap-2 overflow-x-auto pb-1 -mx-1 px-1 min-w-0">
             {TABS.map(t => (
-              <button key={t.key} onClick={() => setTab(t.key)}
-                className={cx('chip whitespace-nowrap flex items-center gap-1.5', active === t.key && '!bg-brand-500/20 !text-white ring-1 ring-brand-500/40')}>
+              <button key={t.key} type="button" aria-current={active === t.key ? 'page' : undefined} onClick={() => setTab(t.key)}
+                className={cx('chip whitespace-nowrap flex items-center gap-1.5', active === t.key && 'chip-on')}>
                 {t.icon}{t.label}
               </button>
             ))}

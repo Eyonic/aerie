@@ -29,14 +29,45 @@ function hotp(secret: Buffer, counter: number): string {
   return (code % 1_000_000).toString().padStart(6, '0');
 }
 
-export function verify(secretBase32: string, token: string): boolean {
-  if (!token || !/^\d{6}$/.test(token.trim())) return false;
+// Returns the matched 30-second step so callers can persist it and refuse the
+// same (or an older) code a second time; `afterStep` is the last accepted step.
+export function verifyStep(secretBase32: string, token: string, afterStep = 0, now = Date.now()): number | null {
+  if (typeof token !== 'string' || !/^\d{6}$/.test(token.trim())) return null;
   const secret = base32Decode(secretBase32);
-  const t = Math.floor(Date.now() / 1000);
+  const current = Math.floor(now / 30_000);
   for (let w = -1; w <= 1; w++) { // ±30s clock drift tolerance
-    if (hotp(secret, Math.floor(t / 30) + w) === token.trim()) return true;
+    const step = current + w;
+    if (step > afterStep && hotp(secret, step) === token.trim()) return step;
   }
-  return false;
+  return null;
+}
+
+export function verify(secretBase32: string, token: string): boolean {
+  return verifyStep(secretBase32, token) !== null;
+}
+
+// Recovery codes: unambiguous A–Z/2–9 only. Codes issued before 1.9.3 came from
+// upper-cased base64url and may contain "_" (their stored hash kept it), so
+// verification also tries the legacy normalisation.
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateRecoveryCode(): string {
+  let value = '';
+  for (let i = 0; i < 12; i++) value += RECOVERY_ALPHABET[crypto.randomInt(RECOVERY_ALPHABET.length)];
+  return `${value.slice(0, 4)}-${value.slice(4, 8)}-${value.slice(8, 12)}`;
+}
+
+function recoveryDigest(normalized: string): string {
+  return crypto.createHash('sha256').update(normalized).digest('hex');
+}
+
+export function recoveryCodeHash(code: string): string {
+  return recoveryDigest(String(code).toUpperCase().replace(/[^A-Z0-9]/g, ''));
+}
+
+export function recoveryCodeCandidates(code: unknown): string[] {
+  const upper = String(code ?? '').toUpperCase();
+  return [...new Set([recoveryCodeHash(upper), recoveryDigest(upper.replace(/[^A-Z0-9_]/g, ''))])];
 }
 
 export function otpauthUri(secret: string, account: string, issuer = 'Aerie'): string {

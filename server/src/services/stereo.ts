@@ -270,14 +270,14 @@ function drain(): void {
   void generate(task).then(renditionId => {
     const completed = db.prepare(`UPDATE jobs SET status='done',progress=1,result_urls=?,finished_at=datetime('now')
       WHERE id=? AND status='running'`).run(JSON.stringify([renditionId]), task.id);
-    if (completed.changes) notify(task.userId, '3D movie ready', 'Your red/cyan rendition is ready to watch.', 'success');
+    if (completed.changes) notify(task.userId, '3D movie ready', 'Your red/cyan rendition is ready to watch.', 'success', undefined, { category: 'jobs' });
   }).catch(error => {
     const status = (db.prepare('SELECT status FROM jobs WHERE id=?').get(task.id) as any)?.status;
     if (status === 'cancelled') return;
     const code = String(error?.message || 'stereo_generation_failed');
     db.prepare("UPDATE jobs SET status='error',error=?,finished_at=datetime('now') WHERE id=? AND status='running'")
       .run(/^[a-z][a-z0-9_]{1,100}$/i.test(code) ? code : 'stereo_generation_failed', task.id);
-    notify(task.userId, '3D conversion failed', 'Aerie could not create this 3D rendition.', 'error');
+    notify(task.userId, '3D conversion failed', 'Aerie could not create this 3D rendition.', 'error', undefined, { category: 'jobs' });
   }).finally(() => { active = false; drain(); });
 }
 

@@ -66,7 +66,7 @@ test('request ownership isolates accounts, strips usernames, and admits only pla
 });
 
 test('ownership lookup targets are exact, deduplicated, and have a fixed placeholder ceiling', () => {
-  const requests = Array.from({ length: 100 }, (_, index) => ({
+  const requests = Array.from({ length: 300 }, (_, index) => ({
     id: index + 1,
     mediaType: index % 2 ? 'tv' : 'movie',
     tmdbId: 1_000 + index,
@@ -76,7 +76,7 @@ test('ownership lookup targets are exact, deduplicated, and have a fixed placeho
   assert.deepEqual(targets.slice(0, 4), [
     'jellyseerr-request:1', 'movie:1000', 'jellyseerr-request:2', 'tv:1001',
   ]);
-  assert.equal(targets.includes('jellyseerr-request:41'), false);
+  assert.equal(targets.includes('jellyseerr-request:121'), false);
   assert.deepEqual(requestOwnershipAuditTargets([
     { id: 5, mediaType: 'movie', tmdbId: 8 },
     { id: 5, mediaType: 'movie', tmdbId: 8 },

@@ -291,11 +291,17 @@ export function registerDelete(input: { userId: number; stableId: string; origin
   return { entry: publicEntry(existing), cursor };
 }
 
-async function walk(root: string): Promise<Array<{ rel: string; real: string; size: number; mtimeMs: number }>> {
-  const files: Array<{ rel: string; real: string; size: number; mtimeMs: number }> = [];
+type DiskFile = { rel: string; real: string; size: number; mtimeMs: number };
+const isGone = (error: any) => error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+
+/** `complete` is false when part of the tree could not be read: absence then proves nothing. */
+async function walk(root: string): Promise<{ files: DiskFile[]; complete: boolean }> {
+  const files: DiskFile[] = [];
+  let complete = true;
   async function step(dir: string, prefix: string) {
     let entries: fs.Dirent[];
-    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+    catch (error) { if (!isGone(error)) complete = false; return; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (entry.name.startsWith('.')) continue;
@@ -307,12 +313,32 @@ async function walk(root: string): Promise<Array<{ rel: string; real: string; si
         try {
           const stat = await fsp.stat(real);
           files.push({ rel, real, size: stat.size, mtimeMs: stat.mtimeMs });
-        } catch { /* file changed during scan; the next reconciliation picks it up */ }
+        } catch (error) { if (!isGone(error)) complete = false; }
       }
     }
   }
   await step(root, '');
-  return files;
+  return { files, complete };
+}
+
+/** A lost disk leaves an empty mount point. That must never read as "the user deleted everything". */
+async function assertStoragePresent(userId: number, base: string, root: string): Promise<void> {
+  try { await fsp.lstat(root); return; } catch (error) { if (!isGone(error)) return; }
+  const parts = base.split('/');
+  const userRoot = path.resolve(root, ...parts.map(() => '..'));
+  const names = await fsp.readdir(userRoot).catch(() => [] as string[]);
+  if (names.length) return;
+  // Somebody whose only folder was this one may have put it in the trash.
+  const synced = db.prepare('SELECT MAX(updated_at) at FROM sync_entries WHERE user_id=? AND base=? AND deleted=0').get(userId, base) as any;
+  const trashed = parts.some((_part, index) => db.prepare(`SELECT 1 FROM trash
+    WHERE user_id=? AND trim(original_path,'/')=? AND is_folder=1 AND deleted_at>=?`)
+    .get(userId, parts.slice(0, index + 1).join('/'), synced?.at || ''));
+  if (!trashed) throw Object.assign(new Error('sync_storage_unavailable'), { status: 503 });
+}
+
+async function stillOnDisk(root: string, rel: string): Promise<boolean> {
+  try { return (await fsp.lstat(path.join(root, ...rel.split('/')))).isFile(); }
+  catch (error) { return !isGone(error); }
 }
 
 /**
@@ -320,9 +346,10 @@ async function walk(root: string): Promise<Array<{ rel: string; real: string; si
  * A unique content-hash match is treated as a rename, retaining the stable ID.
  */
 export async function reconcileBase(userId: number, base: string, root: string): Promise<void> {
-  const disk = await walk(root);
+  const { files: disk, complete } = await walk(root);
   const rows = db.prepare('SELECT * FROM sync_entries WHERE user_id=? AND base=? AND deleted=0 ORDER BY rel_path')
     .all(userId, base) as EntryRow[];
+  if (rows.length && !disk.length) await assertStoragePresent(userId, base, root);
   const rowsByRel = new Map(rows.map(row => [row.rel_path, row]));
   const seen = new Set<string>();
   const unmatchedDisk: Array<(typeof disk)[number] & { contentHash: string }> = [];
@@ -346,7 +373,13 @@ export async function reconcileBase(userId: number, base: string, root: string):
     registerUpsert({ userId, base, rel: file.rel, contentHash, size: file.size, mtimeMs: file.mtimeMs, stableId: row.stable_id, originDevice: 'server' });
   }
 
-  const missing = rows.filter(row => !seen.has(row.stable_id));
+  // Only a file that is certainly gone may be renamed or deleted on the devices.
+  const missing: EntryRow[] = [];
+  if (complete) {
+    for (const row of rows) {
+      if (!seen.has(row.stable_id) && !await stillOnDisk(root, row.rel_path)) missing.push(row);
+    }
+  }
   const missingByFingerprint = new Map<string, EntryRow[]>();
   for (const row of missing) {
     const key = `${row.size}:${row.content_hash}`;

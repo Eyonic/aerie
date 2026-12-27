@@ -28,4 +28,16 @@ export function cachedAppearance(): AppearancePrefs {
   try { return { ...DEFAULT_APPEARANCE, ...JSON.parse(localStorage.getItem(PREFS_LS_KEY) || '{}') }; } catch { return DEFAULT_APPEARANCE; }
 }
 
+/** Appearance from the server's saved preferences (unknown/missing keys → defaults). */
+export function appearanceFrom(loaded: any): AppearancePrefs {
+  const p = loaded || {};
+  return {
+    reduceMotion: p.reduceMotion === true,
+    compact: p.compact === true,
+    highContrast: p.highContrast === true,
+    largeText: p.largeText === true,
+    language: p.language === 'nl' ? 'nl' : DEFAULT_APPEARANCE.language,
+  };
+}
+
 export function bootAppearance() { const p = cachedAppearance(); applyAppearance(p); return p; }

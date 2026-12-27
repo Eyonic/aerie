@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
+import { ownsDialogKey, pushDialogSurface } from './dialog-stack';
 
 export type PopupNavigationKey = 'ArrowDown' | 'ArrowUp' | 'Home' | 'End';
 
@@ -66,26 +67,14 @@ export function usePlayerDialog(dialogRef: RefObject<HTMLElement>, suspendFocusT
     if (!dialog) return;
 
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const background = Array.from(document.body.children)
-      .filter((element): element is HTMLElement => element instanceof HTMLElement && element !== dialog)
-      .map(element => ({
-        element,
-        inert: element.inert,
-        inertAttribute: element.getAttribute('inert'),
-        ariaHidden: element.getAttribute('aria-hidden'),
-      }));
     const previousOverflow = document.body.style.overflow;
 
-    for (const item of background) {
-      item.element.inert = true;
-      item.element.setAttribute('inert', '');
-      item.element.setAttribute('aria-hidden', 'true');
-    }
+    const releaseSurface = pushDialogSurface(dialog);
     document.body.style.overflow = 'hidden';
     dialog.focus();
 
     const handleTab = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || focusTrapSuspendedRef.current) return;
+      if (event.key !== 'Tab' || focusTrapSuspendedRef.current || !ownsDialogKey(dialog, event)) return;
       const focusable = visibleFocusableElements(dialog);
       if (!focusable.length) {
         event.preventDefault();
@@ -108,13 +97,7 @@ export function usePlayerDialog(dialogRef: RefObject<HTMLElement>, suspendFocusT
     return () => {
       document.removeEventListener('keydown', handleTab, true);
       document.body.style.overflow = previousOverflow;
-      for (const item of background) {
-        item.element.inert = item.inert;
-        if (item.inertAttribute === null) item.element.removeAttribute('inert');
-        else item.element.setAttribute('inert', item.inertAttribute);
-        if (item.ariaHidden === null) item.element.removeAttribute('aria-hidden');
-        else item.element.setAttribute('aria-hidden', item.ariaHidden);
-      }
+      releaseSurface();
       if (previousFocus?.isConnected) previousFocus.focus();
     };
   }, [dialogRef]);

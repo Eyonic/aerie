@@ -15,12 +15,16 @@ export type MediaTrackLike = {
   label?: unknown;
   default?: unknown;
   forced?: unknown;
+  /** Picture subtitle (PGS, DVD): only visible when the server draws it into the video. */
+  image?: unknown;
 };
 
 export type TrackMatcher = {
   language: string;
   label: string;
   forced: boolean;
+  /** The viewer took a picture subtitle although a text one in that language was there. */
+  overText?: true;
 };
 
 export type SubtitleAppearance = {
@@ -32,7 +36,9 @@ export type SubtitleAppearance = {
 };
 
 export type VideoPlaybackPreferences = {
-  version: 1;
+  // v2: autoplay defaults ON. A v1 blob always carried `autoplayNextEpisode:false`
+  // (the old default, saved alongside any other change), so only a v2 `false` is a choice.
+  version: 2;
   audioLanguage: string;
   subtitleLanguage: string;
   subtitleMode: SubtitleMode;
@@ -52,7 +58,7 @@ export type VideoChapter = {
 };
 
 export const DEFAULT_VIDEO_PLAYBACK_PREFERENCES: VideoPlaybackPreferences = {
-  version: 1,
+  version: 2,
   audioLanguage: '',
   subtitleLanguage: '',
   subtitleMode: 'foreign-only',
@@ -64,7 +70,7 @@ export const DEFAULT_VIDEO_PLAYBACK_PREFERENCES: VideoPlaybackPreferences = {
     edge: 'shadow',
     contrast: 'normal',
   },
-  autoplayNextEpisode: false,
+  autoplayNextEpisode: true,
   quality: 'auto',
   audioOutput: 'auto',
   manualAudio: null,
@@ -82,6 +88,7 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   eng: 'en', fin: 'fi', fre: 'fr', fra: 'fr', ger: 'de', deu: 'de', gre: 'el', ell: 'el',
   heb: 'he', hin: 'hi', ita: 'it', jpn: 'ja', kor: 'ko', nor: 'no', pol: 'pl', por: 'pt',
   rum: 'ro', ron: 'ro', rus: 'ru', spa: 'es', swe: 'sv', tur: 'tr', ukr: 'uk', vie: 'vi',
+  bul: 'bg', est: 'et', hrv: 'hr', hun: 'hu', ind: 'id', lav: 'lv', lit: 'lt', slk: 'sk', slo: 'sk', slv: 'sl', srp: 'sr', tha: 'th',
 };
 
 function finiteNumber(value: unknown): number | null {
@@ -119,7 +126,7 @@ function cleanMatcher(value: unknown): TrackMatcher | null {
   const language = normalizeTrackLanguage(raw.language);
   const label = normalizeTrackLabel(raw.label);
   if (!language && !label) return null;
-  return { language, label, forced: raw.forced === true };
+  return { language, label, forced: raw.forced === true, ...(raw.overText === true ? { overText: true as const } : {}) };
 }
 
 export function matcherForTrack(track: MediaTrackLike): TrackMatcher | null {
@@ -127,6 +134,22 @@ export function matcherForTrack(track: MediaTrackLike): TrackMatcher | null {
   const label = normalizeTrackLabel(track.name ?? track.label);
   if (!language && !label) return null;
   return { language, label, forced: track.forced === true };
+}
+
+/** What to remember of a subtitle the viewer tapped. A picture one that was the only choice must not win from text in the next film. */
+export function matcherForPickedSubtitle(track: MediaTrackLike, tracks: MediaTrackLike[]): TrackMatcher | null {
+  const matcher = matcherForTrack(track);
+  const overText = track.image === true && tracks.some(other => other.image !== true && trackLanguage(other) === trackLanguage(track));
+  return matcher && overText ? { ...matcher, overText } : matcher;
+}
+
+/** Two tracks a saved preference cannot tell apart. Whichever of them the viewer picked is right. */
+export function sameTrackLabel(a: MediaTrackLike | null | undefined, b: MediaTrackLike | null | undefined): boolean {
+  return sameMatcher(a && matcherForTrack(a), b && matcherForTrack(b));
+}
+
+function sameMatcher(x: TrackMatcher | null | undefined, y: TrackMatcher | null | undefined): boolean {
+  return !!x && !!y && x.language === y.language && x.label === y.label && x.forced === y.forced;
 }
 
 export function audioTrackDisplayLabel(track: MediaTrackLike & { channels?: unknown }, index: number): string {
@@ -153,13 +176,13 @@ export function parseVideoPlaybackPreferences(value: unknown): VideoPlaybackPref
   const raw = value && typeof value === 'object' && !Array.isArray(value)
     ? value as Partial<VideoPlaybackPreferences> : {};
   return {
-    version: 1,
+    version: 2,
     audioLanguage: normalizeTrackLanguage(raw.audioLanguage),
     subtitleLanguage: normalizeTrackLanguage(raw.subtitleLanguage),
     subtitleMode: raw.subtitleMode === 'off' || raw.subtitleMode === 'always' ? raw.subtitleMode : 'foreign-only',
     subtitleOffsetMs: boundedNumber(raw.subtitleOffsetMs, 0, -10_000, 10_000, 100),
     subtitleAppearance: cleanAppearance(raw.subtitleAppearance),
-    autoplayNextEpisode: raw.autoplayNextEpisode === true,
+    autoplayNextEpisode: !((raw.version as number) === 2 && raw.autoplayNextEpisode === false),
     quality: PLAYBACK_QUALITY_SET.has(raw.quality as PlaybackQuality) ? raw.quality as PlaybackQuality : 'auto',
     audioOutput: raw.audioOutput === 'stereo' || raw.audioOutput === 'surround' ? raw.audioOutput : 'auto',
     manualAudio: cleanMatcher(raw.manualAudio),
@@ -246,6 +269,17 @@ export function selectPreferredAudioTrack<T extends MediaTrackLike>(
     || tracks.find(track => track.default === true) || tracks[0];
 }
 
+function textFirst<T extends MediaTrackLike>(tracks: T[]): T[] {
+  const text = tracks.filter(track => track.image !== true);
+  return text.length ? text : tracks;
+}
+
+/** Stream index the server must draw into the picture, or null when the selected subtitle is text (or off). */
+export function burnSubtitleIndex<T extends MediaTrackLike>(tracks: T[], selected: number | string | null): number | null {
+  const track = selected == null ? undefined : tracks.find(candidate => candidate.index === selected);
+  return track?.image === true && typeof track.index === 'number' ? track.index : null;
+}
+
 export function selectPreferredSubtitleTrack<T extends MediaTrackLike>(
   tracks: T[], preferences: VideoPlaybackPreferences,
 ): T | null {
@@ -254,20 +288,25 @@ export function selectPreferredSubtitleTrack<T extends MediaTrackLike>(
     ? tracks.filter(track => track.forced === true)
     : tracks;
   if (!modeTracks.length) return null;
-  const language = tracksInLanguage(modeTracks, preferences.subtitleLanguage);
-  const manual = bestMatcherTrack(language.length ? language : modeTracks, preferences.manualSubtitle);
+  // The very track the viewer picked, also when it is a picture subtitle next to a text one.
+  const picked = preferences.manualSubtitle;
+  const exact = picked?.label ? modeTracks.find(track => (track.image !== true || picked.overText)
+    && sameMatcher(matcherForTrack(track), picked)) : undefined;
+  if (exact) return exact;
+  // Forced lines belong to the spoken language when no subtitle language is chosen.
+  const wanted = preferences.subtitleLanguage || (preferences.subtitleMode === 'foreign-only' ? preferences.audioLanguage : '');
+  // Text beats pictures when both exist: it needs no re-encode and can be styled.
+  const language = textFirst(wanted ? tracksInLanguage(modeTracks, wanted) : modeTracks);
+  const manual = bestMatcherTrack(language, picked);
   if (manual) return manual;
-  if (preferences.subtitleMode === 'always') {
-    return language.find(track => track.default === true && track.forced !== true)
-      || language.find(track => track.forced !== true)
-      || language.find(track => track.default === true)
-      || language[0]
-      || modeTracks.find(track => track.default === true && track.forced !== true)
-      || modeTracks.find(track => track.forced !== true)
-      || modeTracks[0];
-  }
-  return language.find(track => track.default === true) || language[0]
-    || modeTracks.find(track => track.default === true) || modeTracks[0];
+  const full = preferences.subtitleMode === 'always' ? language.filter(track => track.forced !== true) : [];
+  const usable = full.length ? full : language;
+  if (usable.length) return usable.find(track => track.default === true) || usable[0];
+  // The wanted language is not there. Take a likely one, never just the first of twenty (often Arabic).
+  const others = textFirst(modeTracks.filter(track => preferences.subtitleMode !== 'always' || track.forced !== true));
+  return others.find(track => !trackLanguage(track))
+    || others.find(track => trackLanguage(track).split('-')[0] === 'en')
+    || others.find(track => track.default === true) || null;
 }
 
 export function sanitizeVideoChapters(value: unknown, durationSec = 0): VideoChapter[] {

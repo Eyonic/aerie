@@ -6,6 +6,7 @@ import * as jellyfin from '../services/jellyfin.js';
 import * as audiobookshelf from '../services/audiobookshelf.js';
 import * as jellyseerr from '../services/jellyseerr.js';
 import * as lidarr from '../services/lidarr.js';
+import * as speakers from '../services/speakers.js';
 
 const router = Router();
 
@@ -25,6 +26,9 @@ router.get('/', (req: AuthedRequest, res) => {
     imageGeneration: !!config.sd.url,
     musicGeneration: !!config.acestep.url,
     transcription: !!config.whisper.url,
+    // Room speakers belong to a single owning account; nobody else sees them.
+    speakers: speakers.isConfigured()
+      && String(req.user?.username || '').toLowerCase() === speakers.speakersSettings.owner.trim().toLowerCase(),
   });
 });
 

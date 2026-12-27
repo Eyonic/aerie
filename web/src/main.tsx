@@ -6,6 +6,8 @@ import { useAuth } from './lib/store';
 import { absorbHandoff, installHandoffProvider, syncSessionCookie } from './lib/handoff';
 import { bootAppearance } from './lib/preferences';
 import { getToken } from './lib/api';
+import { installNativeDownloads } from './lib/native-download';
+import { prefetchRoute } from './lib/route-prefetch';
 
 bootAppearance();
 
@@ -13,6 +15,10 @@ bootAppearance();
 // auth init reads the token.
 const hopped = absorbHandoff();
 installHandoffProvider();
+installNativeDownloads();
+
+// Signed in before: fetch the opened page's code while the account is checked.
+if (getToken()) prefetchRoute(window.location.pathname);
 
 function Root() {
   const init = useAuth(s => s.init);

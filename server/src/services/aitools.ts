@@ -3,6 +3,7 @@
 // media library, build playlists, generate images, etc. Executed server-side and
 // fed back to the Ollama tool-calling loop.
 import fsp from 'node:fs/promises';
+import { OfficeParser } from 'officeparser';
 import * as storage from './storage.js';
 import * as jf from './jellyfin.js';
 import * as abs from './audiobookshelf.js';
@@ -69,6 +70,22 @@ export function toolsForUser(user: User): any[] {
   });
 }
 
+const OFFICE_FILE = /\.(pdf|docx|xlsx|pptx|odt|ods|odp)$/i;
+const MAX_OFFICE_BYTES = 20 * 1024 * 1024;
+
+/** The words inside a PDF or office file; its raw bytes mean nothing to the model. */
+async function officeText(real: string, fileType: string): Promise<string> {
+  const ast = await OfficeParser.parseOffice(await fsp.readFile(real), {
+    fileType: fileType as any,
+    abortSignal: AbortSignal.timeout(12_000),
+    ocr: false,
+    extractAttachments: false,
+    includeRawContent: false,
+    decompressionLimits: { maxUncompressedBytes: 64 * 1024 * 1024, maxZipEntries: 2_000, maxTableCells: 500_000 },
+  });
+  return String((await ast.to('text')).value).trim();
+}
+
 async function safe<T>(p: Promise<T>, f: T): Promise<T> { try { return await p; } catch { return f; } }
 
 function fmtBytes(b: number) { if (!b) return '0 B'; const u = ['B', 'KB', 'MB', 'GB', 'TB']; const i = Math.min(Math.floor(Math.log(b) / Math.log(1024)), u.length - 1); return `${(b / 1024 ** i).toFixed(1)} ${u[i]}`; }
@@ -108,17 +125,19 @@ export async function execTool(name: string, args: any, ctx: Ctx): Promise<any> 
       assertContentFeature(user, 'files');
       await ensureFileCatalog({ id: userId, username });
       const u = fileCatalogUsage(userId);
-      u.usedBytes = await safe(writes.chargedUsageBytes({ id: userId, username }), u.usedBytes);
+      u.usedBytes = await safe(writes.displayUsageBytes({ id: userId, username }, { fallbackBytes: u.usedBytes }).then(r => r.bytes), u.usedBytes);
       return { used: fmtBytes(u.usedBytes), files: u.fileCount, byType: Object.fromEntries(Object.entries(u.byKind).map(([k, v]: any) => [k, fmtBytes(v.bytes)])) };
     }
     case 'read_document': {
       assertContentFeature(user, 'files');
       try {
         const { real, stat } = await storage.statRealAsync(username, args.path);
-        if (stat.size > 2_000_000) return { error: 'file too large' };
-        const content = await fsp.readFile(real, 'utf8');
+        const office = OFFICE_FILE.exec(real)?.[1].toLowerCase();
+        if (stat.size > (office ? MAX_OFFICE_BYTES : 2_000_000)) return { error: 'This file is too large to read here.' };
+        const content = office ? await officeText(real, office) : await fsp.readFile(real, 'utf8');
+        if (!content || content.includes('\0')) return { error: 'There is no readable text in this file.' };
         return { path: args.path, content: content.slice(0, 12000) };
-      } catch { return { error: 'could not read file' }; }
+      } catch { return { error: 'This file could not be opened.' }; }
     }
     case 'find_duplicate_photos': {
       assertContentFeature(user, 'photos');
@@ -134,17 +153,17 @@ export async function execTool(name: string, args: any, ctx: Ctx): Promise<any> 
       };
     }
     case 'list_media': {
-      const limit = args.limit || 15;
+      const limit = resultLimit(args.limit, 15);
       const required = MEDIA_KINDS[String(args.kind || '')];
       if (!required) return { items: [] };
       assertContentFeature(user, required);
-      if (args.kind === 'movies') return { items: (await safe(jf.listByType('Movie', { Limit: limit, SortBy: 'DateCreated', SortOrder: 'Descending' }), [])).map((m: any) => ({ name: m.name, year: m.year })) };
-      if (args.kind === 'series') return { items: (await safe(jf.listByType('Series', { Limit: limit }), [])).map((m: any) => ({ name: m.name, year: m.year })) };
-      if (args.kind === 'albums') return { items: (await safe(jf.listByType('MusicAlbum', { Limit: limit }), [])).map((m: any) => ({ name: m.name, artist: m.albumArtist })) };
-      if (args.kind === 'songs') return { items: (await safe(jf.listByType('Audio', { Limit: limit }), [])).map((m: any) => ({ name: m.name, album: m.album })) };
+      if (args.kind === 'movies') return { items: (await safe(jf.listByType('Movie', { Limit: limit, SortBy: 'DateCreated', SortOrder: 'Descending' }), [])).map((m: any) => ({ id: m.id, name: m.name, year: m.year })) };
+      if (args.kind === 'series') return { items: (await safe(jf.listByType('Series', { Limit: limit }), [])).map((m: any) => ({ id: m.id, name: m.name, year: m.year })) };
+      if (args.kind === 'albums') return { items: (await safe(jf.listByType('MusicAlbum', { Limit: limit }), [])).map((m: any) => ({ id: m.id, name: m.name, artist: m.albumArtist })) };
+      if (args.kind === 'songs') return { items: (await safe(jf.listByType('Audio', { Limit: limit }), [])).map((m: any) => ({ id: m.id, name: m.name, album: m.album })) };
       if (args.kind === 'audiobooks') {
         if (!audiobooksEnabled) return { items: [] };
-        return { items: (await safe(abs.allBooks('book'), [])).slice(0, limit).map((b: any) => ({ title: b.title, author: b.author })) };
+        return { items: (await safe(abs.allBooks('book'), [])).slice(0, limit).map((b: any) => ({ id: b.id, title: b.title, author: b.author })) };
       }
       return { items: [] };
     }
@@ -181,12 +200,12 @@ export async function execTool(name: string, args: any, ctx: Ctx): Promise<any> 
     case 'create_playlist': {
       assertContentFeature(user, 'music');
       const q = String(args.mood || '').toLowerCase();
-      const all = await safe(jf.listByType('Audio', { Limit: 500 }), [] as any[]);
+      const all = await safe(jf.listAllByType('Audio'), [] as any[]);
       let picked = all.filter((s: any) => `${s.name} ${s.album} ${s.albumArtist} ${(s.genres || []).join(' ')}`.toLowerCase().includes(q));
       // Don't pad a themed request with a random grab-bag of unrelated songs. If little/nothing
       // matches the mood, return only the genuine matches (fewer/none) — the UI renders an empty
       // result as "No songs matched" rather than a misleading "chill mix" of unrelated tracks.
-      picked = picked.slice(0, args.count || 20);
+      picked = picked.slice(0, resultLimit(args.count, 20));
       return { name: `${args.mood} mix`, tracks: picked.map((s: any) => ({ id: s.id, title: s.name, artist: s.albumArtist || s.album })) };
     }
     case 'generate_image': {

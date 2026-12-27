@@ -71,14 +71,18 @@ function summary(row: any) {
     usedAt: row.used_at || null,
     revokedAt: row.revoked_at || null,
     usedByUsername: row.used_by_username || null,
+    createdByUsername: row.created_by_username || null,
     status: status(row),
   };
 }
 
-export function listInvites(createdByUserId: number) {
-  return (db.prepare(`SELECT i.*,u.username used_by_username FROM user_invites i
+// Invitations belong to the household, not to one administrator: every admin
+// sees and can revoke all of them (the routes are admin-only).
+export function listInvites() {
+  return (db.prepare(`SELECT i.*,u.username used_by_username,c.username created_by_username FROM user_invites i
     LEFT JOIN users u ON u.id=i.used_by_user_id
-    WHERE i.created_by_user_id=? ORDER BY i.created_at DESC LIMIT 250`).all(createdByUserId) as any[]).map(summary);
+    LEFT JOIN users c ON c.id=i.created_by_user_id
+    ORDER BY i.created_at DESC LIMIT 250`).all() as any[]).map(summary);
 }
 
 export function createInvite(createdByUserId: number, input: any) {
@@ -104,15 +108,18 @@ export function createInvite(createdByUserId: number, input: any) {
   return { invite: summary(row), token };
 }
 
-export function revokeInvite(createdByUserId: number, inviteId: string): boolean {
+export function revokeInvite(inviteId: string): boolean {
   if (!/^ui_[A-Za-z0-9_-]{24}$/.test(inviteId)) return false;
   return db.prepare(`UPDATE user_invites SET revoked_at=datetime('now')
-    WHERE id=? AND created_by_user_id=? AND used_at IS NULL AND revoked_at IS NULL`).run(inviteId, createdByUserId).changes === 1;
+    WHERE id=? AND used_at IS NULL AND revoked_at IS NULL`).run(inviteId).changes === 1;
 }
 
 function activeInvite(token: unknown): any {
-  const row = db.prepare(`SELECT * FROM user_invites WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL
-    AND datetime(expires_at)>datetime('now')`).get(inviteHash(cleanToken(token))) as any;
+  // An invitation is only as good as its issuer: it stops working once the
+  // creator is demoted or deactivated (and works again if they are reinstated).
+  const row = db.prepare(`SELECT i.* FROM user_invites i JOIN users c ON c.id=i.created_by_user_id
+    WHERE i.token_hash=? AND i.used_at IS NULL AND i.revoked_at IS NULL AND datetime(i.expires_at)>datetime('now')
+      AND c.role='admin' AND c.disabled_at IS NULL`).get(inviteHash(cleanToken(token))) as any;
   if (!row) throw Object.assign(new Error('invite_not_found'), { status: 404 });
   return row;
 }
@@ -140,9 +147,9 @@ export async function acceptInvite(token: unknown, input: any) {
   const create = db.transaction(() => {
     const invite = activeInvite(rawToken);
     const info = db.prepare(`INSERT INTO users
-      (username,storage_id,display_name,email,password_hash,role,avatar_color,storage_quota_bytes,ai_mode,features)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(username, crypto.randomUUID(), displayName, invite.email, passwordHash, invite.role,
-        avatarColor, invite.storage_quota_bytes, invite.ai_mode, invite.features);
+      (username,storage_id,display_name,email,password_hash,role,avatar_color,storage_quota_bytes,ai_mode,ai_mode_max,features)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(username, crypto.randomUUID(), displayName, invite.email, passwordHash, invite.role,
+        avatarColor, invite.storage_quota_bytes, invite.ai_mode, invite.ai_mode, invite.features);
     const used = db.prepare(`UPDATE user_invites SET used_at=datetime('now'),used_by_user_id=?
       WHERE id=? AND used_at IS NULL AND revoked_at IS NULL AND datetime(expires_at)>datetime('now')`)
       .run(info.lastInsertRowid, invite.id);

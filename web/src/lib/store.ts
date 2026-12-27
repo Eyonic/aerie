@@ -1,10 +1,12 @@
 // Global state: auth, the app-wide media player (audio), and toast notifications.
 import { create } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 import type { User, MediaItem, Book } from './model';
 import {
   acknowledgeApiAuthMarker,
   api,
   configureApiCookieSessionSync,
+  getToken,
   invalidateApiAccountScope,
   setApiAccountScope,
   setToken,
@@ -17,10 +19,44 @@ import { createAuthSync, type AuthSyncHandle, type AuthSyncReason } from './auth
 interface AuthState {
   user: User | null;
   loading: boolean;
+  /** The last session check got no answer from the server, so the session may still be good. */
+  unreachable: boolean;
+  /** Signed out here, while the server still has to be told. */
+  signOutWaiting?: boolean;
   init: () => Promise<void>;
   login: (u: string, p: string, code?: string) => Promise<'ok' | 'needs2fa'>;
   logout: () => Promise<void>;
   setUser: (u: User) => void;
+}
+
+// Only the server can clear the session cookie. Until it has answered a sign-out,
+// this mark keeps every later start from opening that account again.
+const SIGN_OUT_PENDING_KEY = 'aerie_sign_out_pending';
+let signOutPending = false;
+let signingOut: Promise<boolean> | null = null;
+function markSignOut(pending: boolean) {
+  signOutPending = pending;
+  try {
+    if (pending) localStorage.setItem(SIGN_OUT_PENDING_KEY, '1');
+    else localStorage.removeItem(SIGN_OUT_PENDING_KEY);
+  } catch { /* storage can be disabled */ }
+}
+function isSignOutPending(): boolean {
+  try { return localStorage.getItem(SIGN_OUT_PENDING_KEY) === '1'; } catch { return signOutPending; }
+}
+/** True once the server has ended the session, or says that it already was. */
+function endRemoteSession(): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout>;
+  const run: Promise<boolean> = Promise.race([
+    api.logout().then(() => true, error => error?.status === 401),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 15_000); }),
+  ]).then(ended => {
+    clearTimeout(timer);
+    // A newer sign-in or sign-out has taken over: this answer is not about that one.
+    if (signingOut === run) { signingOut = null; if (ended) markSignOut(false); }
+    return ended;
+  });
+  return signingOut = run;
 }
 
 let authOperation = 0;
@@ -53,6 +89,7 @@ function publishAuthChange(reason: AuthSyncReason) {
 
 async function revalidatePeerSession(operation: number) {
   try {
+    if (isSignOutPending()) throw new Error('signed_out');
     const { user } = await api.me();
     if (operation !== authOperation) return;
     setApiAccountScope(user.id);
@@ -116,33 +153,47 @@ export function stopAuthSynchronization() {
 export const useAuth = create<AuthState>((set, get) => ({
   user: null,
   loading: true,
+  unreachable: false,
   init: async () => {
     startAuthSynchronization();
     const operation = ++authOperation;
     try {
+      if (isSignOutPending()) {
+        // Signing out drops the token, so one that is here now came from a newer sign-in.
+        if (getToken()) markSignOut(false);
+        else throw Object.assign(new Error('signed_out'), { status: await (signingOut ?? endRemoteSession()) ? 401 : 0 });
+      }
       const { user } = await api.me();
       if (operation !== authOperation) return;
       setApiAccountScope(user.id);
-      await downloads.activate(user.id);
+      try { await downloads.activate(user.id); }
+      catch { await downloads.lock().catch(() => undefined); }
       if (operation !== authOperation) return;
       activatePlayerSession(user.id);
-      set({ user, loading: false });
-    } catch {
+      set({ user, loading: false, unreachable: false });
+    } catch (error: any) {
       if (operation !== authOperation) return;
       // A stale or rejected session must not leave a previous account's player
       // queue or offline-cache binding alive in this tab.
       void downloads.lock().catch(() => undefined);
       deactivatePlayerSession(false);
       usePlayer.getState().clear();
-      setToken(null);
+      // Only a refusal ends the session. A server that is restarting or out of
+      // reach must not make the apps forget their stored sign-in.
+      const unreachable = error?.status !== 401;
+      if (!unreachable) setToken(null);
       setApiAccountScope(null);
-      set({ user: null, loading: false });
+      set({ user: null, loading: false, unreachable, signOutWaiting: unreachable && isSignOutPending() });
     }
   },
   login: async (username, password, code) => {
     startAuthSynchronization();
     const operation = ++authOperation;
+    // A sign-out that is still on its way would clear the new session's cookie.
+    if (signingOut) await Promise.race([signingOut, new Promise(resolve => setTimeout(resolve, 5_000))]);
+    signingOut = null;
     const res = await api.login(username, password, code);
+    if (!('needs2fa' in res)) markSignOut(false);
     if (operation !== authOperation) throw new Error('account_session_changed');
     if ('needs2fa' in res) return 'needs2fa';
     const previous = get().user;
@@ -152,7 +203,7 @@ export const useAuth = create<AuthState>((set, get) => ({
     // activate() locks a different account synchronously before its first
     // await; expose the new identity only after that lock has started.
     const activation = downloads.activate(res.user.id);
-    set({ user: res.user, loading: false });
+    set({ user: res.user, loading: false, unreachable: false });
     publishAuthChange('login');
     try { await activation; }
     catch { await downloads.lock().catch(() => undefined); }
@@ -166,14 +217,18 @@ export const useAuth = create<AuthState>((set, get) => ({
     // locking private local state synchronously for the current account.
     const operation = ++authOperation;
     const user = get().user;
-    const remoteLogout = api.logout().then(() => {
-      if (operation === authOperation) publishAuthChange('logout');
-    }).catch(() => undefined);
+    markSignOut(true);
+    const remoteLogout = endRemoteSession().then(ended => {
+      if (operation !== authOperation) return;
+      publishAuthChange('logout');
+      if (!ended) set({ unreachable: true, signOutWaiting: true });
+    });
     const offlineLock = lockLocalAuth(user?.id, false, true, true);
     await Promise.all([remoteLogout, offlineLock]);
   },
   setUser: (user) => {
     startAuthSynchronization();
+    markSignOut(false);
     setApiAccountScope(user.id);
     if (get().user?.id !== user.id) {
       ++authOperation;
@@ -183,7 +238,7 @@ export const useAuth = create<AuthState>((set, get) => ({
     // await, so an account switch cannot briefly expose the old member's list.
     void downloads.activate(user.id).catch(() => downloads.lock(user.id).catch(() => undefined));
     activatePlayerSession(user.id);
-    set({ user, loading: false });
+    set({ user, loading: false, unreachable: false });
   },
 }));
 
@@ -201,7 +256,9 @@ export interface Track {
   startAt?: number;   // resume position in seconds (audiobooks)
   timelineOffsetSec?: number; // local stream position -> whole book position
   totalDurationSec?: number;
+  workTitle?: string; // the book's own title when `title` names one file of it
   albumId?: string;
+  artistId?: string;
   replayGain?: {
     trackDb?: number;
     albumDb?: number;
@@ -229,8 +286,13 @@ interface PlayerState {
   shuffle: boolean;
   repeat: 'off' | 'one' | 'all';
   selectionId: number;
-  history: number[];
+  /** Queue positions still to come while shuffling. Shuffle reorders the queue
+   * itself, so the list on screen is always the order that plays. */
   shuffleRemaining: number[];
+  /** Track ids in the order from before shuffle; empty when nothing was shuffled. */
+  unshuffled: string[];
+  /** When and where the listener stopped a book or podcast; null once playing or moved. */
+  pause: { at: number; positionSec: number } | null;
   playTrack: (t: Track, queue?: Track[]) => void;
   playQueue: (q: Track[], startIndex?: number) => void;
   playAt: (i: number) => void;
@@ -244,6 +306,8 @@ interface PlayerState {
   moveTrack: (from: number, to: number) => void;
   setPlaying: (p: boolean) => void;
   setProgress: (t: number, d: number) => void;
+  markPaused: (positionSec: number) => void;
+  forgetPause: () => void;
   setVolume: (v: number) => void;
   setMuted: (m: boolean) => void;
   setPlaybackRate: (rate: number) => void;
@@ -273,6 +337,8 @@ type SavedPlayerSession = {
   normalizationEnabled?: boolean;
   shuffle: boolean;
   repeat: PlayerState['repeat'];
+  unshuffled?: string[]; // missing only in a session from before shuffle reordered the queue
+  listenedAt?: number; // last moment a book or podcast was playing
 };
 
 let activePlayerAccountId: number | null = null;
@@ -329,7 +395,9 @@ function savedTrack(value: unknown): Track | null {
   if (timelineOffsetSec != null) track.timelineOffsetSec = timelineOffsetSec;
   const totalDurationSec = finiteNumber(raw.totalDurationSec, 0, 366 * 24 * 3600);
   if (totalDurationSec != null) track.totalDurationSec = totalDurationSec;
+  if (typeof raw.workTitle === 'string' && raw.workTitle.length <= 1000) track.workTitle = raw.workTitle;
   if (typeof raw.albumId === 'string' && raw.albumId.length <= 512) track.albumId = raw.albumId;
+  if (typeof raw.artistId === 'string' && raw.artistId.length <= 512) track.artistId = raw.artistId;
   const replayGain = raw.replayGain;
   if (replayGain && typeof replayGain === 'object') {
     const safeGain = {
@@ -358,14 +426,44 @@ function savedTrack(value: unknown): Track | null {
   return track;
 }
 
-function shuffledIndices(length: number, except: number): number[] {
-  const values = Array.from({ length }, (_, index) => index).filter(index => index !== except);
+function shuffledTracks(tracks: Track[]): Track[] {
+  const values = tracks.slice();
   for (let i = values.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [values[i], values[j]] = [values[j], values[i]];
   }
   return values;
 }
+
+/** The chosen song first, all others after it in random order. */
+function shuffledAround(queue: Track[], index: number) {
+  return {
+    queue: [queue[index], ...shuffledTracks(queue.filter((_, i) => i !== index))],
+    index: 0,
+    unshuffled: queue.map(track => track.id),
+  };
+}
+
+/** Back to the order from before shuffle, with the same song still playing. */
+function inOriginalOrder(queue: Track[], index: number, unshuffled: string[]) {
+  const places = new Map<string, number[]>();
+  unshuffled.forEach((id, place) => { const list = places.get(id); if (list) list.push(place); else places.set(id, [place]); });
+  const order = queue
+    .map((track, i) => ({ i, place: places.get(track.id)?.shift() ?? unshuffled.length + i }))
+    .sort((left, right) => left.place - right.place)
+    .map(entry => entry.i);
+  return { queue: order.map(i => queue[i]), index: order.indexOf(index), unshuffled: [] as string[] };
+}
+
+function upcoming(shuffle: boolean, queue: Track[], index: number): number[] {
+  return shuffle && queue[index]?.kind === 'music' ? queue.slice(index + 1).map((_, offset) => index + 1 + offset) : [];
+}
+
+/** Listening that can be picked up again later; music just plays on. */
+export const isLongform = (track: Track | null | undefined): track is Track => track?.kind === 'audiobook' || track?.kind === 'podcast';
+
+/** Further than this from the place of the pause means the listener moved. */
+export const PAUSE_MOVED_SEC = 1;
 
 function playerSelection(queue: Track[], index: number, selectionId: number) {
   const current = queue[index] || null;
@@ -380,38 +478,36 @@ function playerSelection(queue: Track[], index: number, selectionId: number) {
     currentTime,
     duration,
     selectionId: selectionId + 1,
+    pause: null,
   };
+}
+
+function startQueue(s: PlayerState, tracks: Track[], at: number) {
+  const { queue, index, unshuffled } = s.shuffle && tracks[at]?.kind === 'music'
+    ? shuffledAround(tracks, at) : { queue: tracks.slice(), index: at, unshuffled: [] as string[] };
+  return { ...playerSelection(queue, index, s.selectionId), unshuffled, shuffleRemaining: upcoming(s.shuffle, queue, index) };
 }
 
 export const usePlayer = create<PlayerState>((set, get) => ({
   queue: [], index: 0, current: null, playing: false,
   progress: 0, currentTime: 0, duration: 0, volume: 1, muted: false, playbackRate: 1, normalizationEnabled: false,
-  shuffle: false, repeat: 'off', selectionId: 0, history: [], shuffleRemaining: [],
+  shuffle: false, repeat: 'off', selectionId: 0, shuffleRemaining: [], unshuffled: [], pause: null,
   playTrack: (t, suppliedQueue) => set(s => {
     let queue = suppliedQueue?.length ? suppliedQueue.slice() : [t];
     let index = queue.indexOf(t);
     if (index < 0) index = queue.findIndex(x => x.id === t.id && x.streamUrl === t.streamUrl);
     if (index < 0) index = queue.findIndex(x => x.id === t.id);
     if (index < 0) { queue = [t, ...queue]; index = 0; }
-    const selection = playerSelection(queue, index, s.selectionId);
-    return {
-      ...selection,
-      history: [],
-      shuffleRemaining: s.shuffle && queue[index]?.kind === 'music' ? shuffledIndices(queue.length, index) : [],
-    };
+    return startQueue(s, queue, index);
   }),
   playQueue: (q, startIndex = 0) => set(s => {
     if (!q.length) return {
       queue: [], index: 0, current: null, playing: false, progress: 0,
-      currentTime: 0, duration: 0, history: [], shuffleRemaining: [],
+      currentTime: 0, duration: 0, shuffleRemaining: [], unshuffled: [], pause: null,
       selectionId: s.selectionId + 1,
     };
     const index = Math.min(Math.max(0, Math.trunc(startIndex) || 0), q.length - 1);
-    return {
-      ...playerSelection(q.slice(), index, s.selectionId),
-      history: [],
-      shuffleRemaining: s.shuffle && q[index]?.kind === 'music' ? shuffledIndices(q.length, index) : [],
-    };
+    return startQueue(s, q, index);
   }),
   playAt: (i) => set(s => {
     if (!Number.isInteger(i) || i < 0 || i >= s.queue.length || i === s.index) {
@@ -419,150 +515,84 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     }
     return {
       ...playerSelection(s.queue, i, s.selectionId),
-      history: s.shuffle && s.queue[i]?.kind === 'music' ? [...s.history, s.index].slice(-s.queue.length) : [],
-      shuffleRemaining: s.shuffle && s.queue[i]?.kind === 'music' ? s.shuffleRemaining.filter(index => index !== i) : [],
+      shuffleRemaining: upcoming(s.shuffle, s.queue, i),
     };
   }),
   playNext: (value) => set(s => {
     const additions = (Array.isArray(value) ? value : [value]).filter(Boolean);
     if (!additions.length) return {};
     if (!s.current || !s.queue.length) {
-      return {
-        ...playerSelection(additions.slice(), 0, s.selectionId),
-        history: [],
-        shuffleRemaining: s.shuffle && additions[0]?.kind === 'music' ? shuffledIndices(additions.length, 0) : [],
-      };
+      return startQueue(s, additions, 0);
     }
     const insertion = s.index + 1;
     const queue = s.queue.slice();
     queue.splice(insertion, 0, ...additions);
-    const remap = (index: number) => index >= insertion ? index + additions.length : index;
-    const inserted = additions.map((_, offset) => insertion + offset);
-    const shuffleActive = s.shuffle && s.current.kind === 'music';
-    return {
-      queue,
-      current: queue[s.index],
-      history: s.history.map(remap),
-      // User-selected "Play next" takes priority over the random bag while
-      // preserving every remaining shuffled item after the insertion.
-      shuffleRemaining: shuffleActive
-        ? [...inserted, ...s.shuffleRemaining.map(remap).filter(index => !inserted.includes(index))]
-        : s.shuffleRemaining.map(remap),
-    };
+    // Without shuffle they should still follow the song they were put behind.
+    const unshuffled = s.unshuffled.slice();
+    if (unshuffled.length) unshuffled.splice(unshuffled.indexOf(s.current.id) + 1, 0, ...additions.map(track => track.id));
+    return { queue, current: queue[s.index], unshuffled, shuffleRemaining: upcoming(s.shuffle, queue, s.index) };
   }),
   addToQueue: (value) => set(s => {
     const additions = (Array.isArray(value) ? value : [value]).filter(Boolean);
     if (!additions.length) return {};
     if (!s.current || !s.queue.length) {
-      return {
-        ...playerSelection(additions.slice(), 0, s.selectionId),
-        history: [],
-        shuffleRemaining: s.shuffle && additions[0]?.kind === 'music' ? shuffledIndices(additions.length, 0) : [],
-      };
+      return startQueue(s, additions, 0);
     }
-    const first = s.queue.length;
     const queue = [...s.queue, ...additions];
-    const appended = additions.map((_, offset) => first + offset);
     return {
       queue,
       current: queue[s.index],
-      shuffleRemaining: s.shuffle && s.current.kind === 'music'
-        ? [...s.shuffleRemaining, ...appended]
-        : s.shuffleRemaining,
+      unshuffled: s.unshuffled.length ? [...s.unshuffled, ...additions.map(track => track.id)] : [],
+      shuffleRemaining: upcoming(s.shuffle, queue, s.index),
     };
   }),
   clearUpcoming: () => set(s => {
-    if (!s.current || !s.queue.length) return {};
-    if (!(s.shuffle && s.current.kind === 'music')) {
-      if (s.index >= s.queue.length - 1) return {};
-      return { queue: s.queue.slice(0, s.index + 1), current: s.current };
-    }
-    if (!s.shuffleRemaining.length) return {};
-    // A shuffled queue's future is the bag, not the visual index order. Keep
-    // every visited item so Previous remains meaningful, then compact indices.
-    const keep = new Set([...s.history, s.index]);
-    const queue: Track[] = [];
-    const remap = new Map<number, number>();
-    s.queue.forEach((track, index) => {
-      if (!keep.has(index)) return;
-      remap.set(index, queue.length);
-      queue.push(track);
-    });
-    const index = remap.get(s.index);
-    if (index == null) return {};
-    return {
-      queue,
-      index,
-      current: queue[index],
-      history: s.history.map(value => remap.get(value)).filter((value): value is number => value != null),
-      shuffleRemaining: [],
-    };
+    if (!s.current || s.index >= s.queue.length - 1) return {};
+    const queue = s.queue.slice(0, s.index + 1);
+    const kept = new Set(queue.map(track => track.id));
+    return { queue, current: s.current, unshuffled: s.unshuffled.filter(id => kept.has(id)), shuffleRemaining: [] };
   }),
   toggle: () => set(s => ({ playing: !s.playing })),
   setPlaying: (playing) => set({ playing }),
   next: () => {
-    const { queue, index, repeat, shuffle, shuffleRemaining, history, selectionId, current } = get();
+    const { queue, index, repeat, shuffle, selectionId, current } = get();
     if (!queue.length) return;
-    const shuffleActive = shuffle && current?.kind === 'music';
-    const repeatQueue = repeat === 'all' && current?.kind === 'music';
-    let ni: number;
-    let remaining = shuffleRemaining;
-    if (shuffleActive) {
-      if (!remaining.length) {
-        if (!repeatQueue) return set({ playing: false });
-        remaining = shuffledIndices(queue.length, index);
-      }
-      if (!remaining.length) return set({ playing: false });
-      [ni, ...remaining] = remaining;
-    } else {
-      ni = index + 1;
-      if (ni >= queue.length) {
-        if (repeatQueue) ni = 0;
-        else return set({ playing: false });
-      }
+    const isMusic = current?.kind === 'music';
+    let nextQueue = queue;
+    let ni = index + 1;
+    if (ni >= queue.length) {
+      if (repeat !== 'all' || !isMusic || (shuffle && queue.length < 2)) return set({ playing: false });
+      ni = 0;
+      // A new round in a new order; the song that just ended comes last.
+      if (shuffle) nextQueue = [...shuffledTracks(queue.slice(0, index)), queue[index]];
     }
-    set({
-      ...playerSelection(queue, ni, selectionId),
-      history: [...history, index].slice(-queue.length),
-      shuffleRemaining: remaining,
-    });
+    set({ ...playerSelection(nextQueue, ni, selectionId), shuffleRemaining: upcoming(shuffle, nextQueue, ni) });
   },
   prev: () => {
-    const { queue, index, shuffle, shuffleRemaining, history, selectionId, current } = get();
-    if (!queue.length) return;
-    const shuffleActive = shuffle && current?.kind === 'music';
-    const ni = shuffleActive && history.length ? history[history.length - 1] : Math.max(0, index - 1);
-    if (ni === index) return;
-    set({
-      ...playerSelection(queue, ni, selectionId),
-      history: shuffleActive ? history.slice(0, -1) : history,
-      shuffleRemaining: shuffleActive ? [index, ...shuffleRemaining.filter(value => value !== index)] : shuffleRemaining,
-    });
+    const { queue, index, shuffle, selectionId } = get();
+    if (!queue.length || index === 0) return;
+    set({ ...playerSelection(queue, index - 1, selectionId), shuffleRemaining: upcoming(shuffle, queue, index - 1) });
   },
   removeAt: (i) => set(s => {
     if (!Number.isInteger(i) || i < 0 || i >= s.queue.length) return {};
     if (s.queue.length === 1) return {
       queue: [], index: 0, current: null, playing: false, progress: 0,
-      currentTime: 0, duration: 0, history: [], shuffleRemaining: [],
+      currentTime: 0, duration: 0, shuffleRemaining: [], unshuffled: [], pause: null,
       selectionId: s.selectionId + 1,
     };
     const queue = s.queue.filter((_, index) => index !== i);
-    const remap = (value: number) => value === i ? null : value > i ? value - 1 : value;
-    const history = s.history.map(remap).filter((value): value is number => value != null);
-    const shuffleRemaining = s.shuffleRemaining.map(remap).filter((value): value is number => value != null);
+    const place = s.unshuffled.indexOf(s.queue[i].id);
+    const unshuffled = place < 0 ? s.unshuffled : s.unshuffled.filter((_, index) => index !== place);
     if (i !== s.index) {
       const index = i < s.index ? s.index - 1 : s.index;
-      return { queue, index, current: queue[index], history, shuffleRemaining };
+      return { queue, index, current: queue[index], unshuffled, shuffleRemaining: upcoming(s.shuffle, queue, index) };
     }
-    const shuffleActive = s.shuffle && s.current?.kind === 'music';
-    const shuffledNext = shuffleActive ? shuffleRemaining[0] : undefined;
-    const historyFallback = shuffleActive ? history[history.length - 1] : undefined;
-    const index = shuffledNext ?? historyFallback ?? Math.min(i, queue.length - 1);
+    const index = Math.min(i, queue.length - 1);
     return {
       ...playerSelection(queue, index, s.selectionId),
       playing: s.playing,
-      history: historyFallback === index && shuffledNext == null ? history.slice(0, -1) : history,
-      shuffleRemaining: shuffleActive ? shuffleRemaining.filter(value => value !== index) : shuffleRemaining,
+      unshuffled,
+      shuffleRemaining: upcoming(s.shuffle, queue, index),
     };
   }),
   moveTrack: (from, to) => set(s => {
@@ -582,15 +612,18 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       queue,
       index,
       current: queue[index],
-      history: s.history.map(remap),
-      shuffleRemaining: s.shuffleRemaining.map(remap),
+      shuffleRemaining: upcoming(s.shuffle, queue, index),
     };
   }),
-  setProgress: (currentTime, duration) => set({
+  markPaused: (positionSec) => set(s => isLongform(s.current) ? { pause: { at: Date.now(), positionSec } } : {}),
+  forgetPause: () => set(s => s.pause ? { pause: null } : {}),
+  setProgress: (currentTime, duration) => set(s => ({
     currentTime: Math.max(0, Number.isFinite(currentTime) ? currentTime : 0),
     duration: Math.max(0, Number.isFinite(duration) ? duration : 0),
     progress: duration > 0 && Number.isFinite(duration) ? Math.max(0, Math.min(1, currentTime / duration)) : 0,
-  }),
+    // Another place than where it stopped: the listener chose it.
+    pause: s.pause && Math.abs(currentTime - s.pause.positionSec) > PAUSE_MOVED_SEC ? null : s.pause,
+  })),
   setVolume: (value) => set({ volume: Math.max(0, Math.min(1, Number.isFinite(value) ? value : 1)), muted: false }),
   setMuted: (muted) => set({ muted }),
   setPlaybackRate: (value) => set({ playbackRate: Math.max(0.5, Math.min(3, Number.isFinite(value) ? value : 1)) }),
@@ -603,15 +636,17 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (queue[s.index]) queue[s.index] = current;
     return { current, queue };
   }),
-  toggleShuffle: () => set(s => ({
-    shuffle: !s.shuffle,
-    history: [],
-    shuffleRemaining: !s.shuffle && s.current?.kind === 'music' ? shuffledIndices(s.queue.length, s.index) : [],
-  })),
+  toggleShuffle: () => set(s => {
+    const shuffle = !s.shuffle;
+    const reordered = shuffle
+      ? s.current?.kind === 'music' ? shuffledAround(s.queue, s.index) : null
+      : s.current && s.unshuffled.length ? inOriginalOrder(s.queue, s.index, s.unshuffled) : null;
+    return { shuffle, ...reordered, shuffleRemaining: upcoming(shuffle, reordered?.queue ?? s.queue, reordered?.index ?? s.index) };
+  }),
   cycleRepeat: () => set(s => ({ repeat: s.repeat === 'off' ? 'all' : s.repeat === 'all' ? 'one' : 'off' })),
   clear: () => set(s => ({
     queue: [], index: 0, current: null, playing: false, progress: 0,
-    currentTime: 0, duration: 0, history: [], shuffleRemaining: [],
+    currentTime: 0, duration: 0, shuffleRemaining: [], unshuffled: [], pause: null,
     selectionId: s.selectionId + 1,
   })),
 }));
@@ -646,6 +681,8 @@ function parsePlayerSession(raw: string | null, accountId: number): SavedPlayerS
       normalizationEnabled: value.normalizationEnabled === true,
       shuffle: value.shuffle,
       repeat: value.repeat as PlayerState['repeat'],
+      unshuffled: Array.isArray(value.unshuffled) ? value.unshuffled.filter(id => typeof id === 'string') : undefined,
+      listenedAt: finiteNumber(value.listenedAt, 1, Date.now()),
     };
   } catch { return null; }
 }
@@ -676,6 +713,7 @@ export function flushPlayerSession(): void {
   const positionSec = nearEnd ? 0 : Math.max(0, Number.isFinite(state.currentTime) ? state.currentTime : 0);
   const safeQueue = queue as Track[];
   safeQueue[index] = { ...safeQueue[index], startAt: positionSec || undefined };
+  const savedIds = new Set(safeQueue.map(track => track.id));
   const value: SavedPlayerSession = {
     version: 1,
     accountId,
@@ -690,6 +728,8 @@ export function flushPlayerSession(): void {
     normalizationEnabled: state.normalizationEnabled,
     shuffle: state.shuffle,
     repeat: state.repeat,
+    unshuffled: state.unshuffled.filter(id => savedIds.has(id)),
+    listenedAt: !isLongform(state.current) ? undefined : state.playing ? Date.now() : state.pause?.at,
   };
   try { storage.setItem(playerSessionKey(accountId), JSON.stringify(value)); } catch { /* quota/private mode */ }
 }
@@ -710,25 +750,29 @@ export function activatePlayerSession(accountId: number): void {
     usePlayer.setState({ volume: saved.volume, muted: saved.muted, playbackRate: saved.playbackRate, normalizationEnabled: saved.normalizationEnabled === true, shuffle: saved.shuffle, repeat: saved.repeat });
     return;
   }
-  const queue = saved.queue.slice();
-  queue[saved.index] = { ...queue[saved.index], startAt: saved.positionSec || undefined };
+  const restored = saved.queue.slice();
+  restored[saved.index] = { ...restored[saved.index], startAt: saved.positionSec || undefined };
+  // A session from before shuffle reordered the queue still has to be shuffled once.
+  const { queue, index, unshuffled } = saved.shuffle && !saved.unshuffled && restored[saved.index].kind === 'music'
+    ? shuffledAround(restored, saved.index) : { queue: restored, index: saved.index, unshuffled: saved.unshuffled || [] };
   usePlayer.setState(state => ({
-    ...playerSelection(queue, saved.index, state.selectionId),
+    ...playerSelection(queue, index, state.selectionId),
     // Browsers correctly block surprise autoplay after a reload. Restore the
     // exact queue and position, visibly paused, so one tap resumes it.
     playing: false,
+    pause: saved.listenedAt ? { at: saved.listenedAt, positionSec: saved.positionSec } : null,
     currentTime: saved.positionSec,
-    duration: saved.durationSec || queue[saved.index]?.durationSec || 0,
-    progress: (saved.durationSec || queue[saved.index]?.durationSec || 0) > 0
-      ? Math.max(0, Math.min(1, saved.positionSec / (saved.durationSec || queue[saved.index]!.durationSec!))) : 0,
+    duration: saved.durationSec || queue[index]?.durationSec || 0,
+    progress: (saved.durationSec || queue[index]?.durationSec || 0) > 0
+      ? Math.max(0, Math.min(1, saved.positionSec / (saved.durationSec || queue[index]!.durationSec!))) : 0,
     volume: saved.volume,
     muted: saved.muted,
     playbackRate: saved.playbackRate,
     normalizationEnabled: saved.normalizationEnabled === true,
     shuffle: saved.shuffle,
     repeat: saved.repeat,
-    history: [],
-    shuffleRemaining: saved.shuffle && queue[saved.index]?.kind === 'music' ? shuffledIndices(queue.length, saved.index) : [],
+    unshuffled,
+    shuffleRemaining: upcoming(saved.shuffle, queue, index),
   }));
 }
 
@@ -750,7 +794,7 @@ usePlayer.subscribe((state, previous) => {
     return;
   }
   if (state.current !== previous.current || state.queue !== previous.queue || state.index !== previous.index || state.currentTime !== previous.currentTime
-    || state.playing !== previous.playing || state.volume !== previous.volume || state.muted !== previous.muted
+    || state.playing !== previous.playing || state.pause !== previous.pause || state.volume !== previous.volume || state.muted !== previous.muted
     || state.playbackRate !== previous.playbackRate || state.normalizationEnabled !== previous.normalizationEnabled
     || state.shuffle !== previous.shuffle || state.repeat !== previous.repeat) schedulePlayerSessionSave();
 });
@@ -758,20 +802,20 @@ usePlayer.subscribe((state, previous) => {
 if (typeof window !== 'undefined') window.addEventListener('pagehide', flushPlayerSession);
 
 // ---------- Toasts ----------
-export interface Toast { id: string; title: string; body?: string; level: 'info' | 'success' | 'warning' | 'error'; }
+export interface Toast { id: string; title: string; body?: string; level: 'info' | 'success' | 'warning' | 'error'; action?: { label: string; onClick: () => void }; }
 interface ToastState { toasts: Toast[]; push: (t: Omit<Toast, 'id'>) => void; dismiss: (id: string) => void; }
 export const useToasts = create<ToastState>((set) => ({
   toasts: [],
   push: (t) => {
     const id = Math.random().toString(36).slice(2);
     set(s => ({ toasts: [...s.toasts, { ...t, id }] }));
-    setTimeout(() => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })), 4200);
+    setTimeout(() => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })), t.action ? 8000 : 4200);
   },
   dismiss: (id) => set(s => ({ toasts: s.toasts.filter(x => x.id !== id) })),
 }));
 
-export function toast(title: string, level: Toast['level'] = 'info', body?: string) {
-  useToasts.getState().push({ title, body, level });
+export function toast(title: string, level: Toast['level'] = 'info', body?: string, action?: Toast['action']) {
+  useToasts.getState().push({ title, body, level, action });
 }
 
 // ---------- Command palette / search open state ----------
@@ -780,3 +824,9 @@ export const useUi = create<UiState>((set) => ({
   searchOpen: false, setSearchOpen: (searchOpen) => set({ searchOpen }),
   sidebarOpen: false, setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
 }));
+
+/** The player without its clock. `usePlayer()` re-renders about four times a second
+ * while audio plays; pages that only need the queue and the buttons use this. */
+export function usePlayerControls(): Omit<PlayerState, 'currentTime' | 'duration' | 'progress'> {
+  return usePlayer(useShallow(({ currentTime: _time, duration: _duration, progress: _progress, ...rest }) => rest));
+}

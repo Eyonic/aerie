@@ -24,6 +24,7 @@ await fs.writeFile(path.join(temporary, 'source-many.vtt'), [
   ]).flat(),
 ].join('\n'));
 
+const segments = new Map<string, string>();
 const aiCalls: any[] = [];
 const providerChecks: any[] = [];
 let insertedSubtitle: any[] | null = null;
@@ -74,6 +75,15 @@ mock.module(new URL('../src/lib/db.js', import.meta.url).href, {
         all: () => [],
         get: (...args: any[]) => {
           if (sql.includes('COUNT(*) count')) return { count: 0 };
+          if (sql.includes('FROM subtitle_segments')) {
+            const transcript = segments.get(args.join());
+            return transcript ? { transcript } : undefined;
+          }
+          if (sql.startsWith('SELECT payload FROM jobs')) {
+            return { payload: JSON.stringify({ kind: 'translate', itemId: 'movie-many',
+              source: { type: 'custom', id: 'source-many' }, targetLang: 'ja', provider: 'external' }) };
+          }
+          if (sql.includes('count(*) n')) return { n: 0 };
           if (sql.includes('FROM subtitles WHERE id=? AND item_id=?')) {
             const id = String(args[0]);
             return { id, item_id: String(args[1]), created_by: 31,
@@ -84,6 +94,7 @@ mock.module(new URL('../src/lib/db.js', import.meta.url).href, {
         },
         run: (...args: any[]) => {
           if (sql.includes('INSERT INTO subtitles')) insertedSubtitle = args;
+          if (sql.includes('INTO subtitle_segments')) segments.set(`${args[0]},${args[1]}`, args[2]);
           return { changes: 1 };
         },
       }),
@@ -96,7 +107,7 @@ mock.module(new URL('../src/lib/auth.js', import.meta.url).href, {
   },
 });
 mock.module(new URL('../src/services/jellyfin.js', import.meta.url).href, {
-  namedExports: { itemDetail: async () => ({ Type: 'Movie' }) },
+  namedExports: { itemDetail: async () => ({ Type: 'Movie', name: 'The Film' }) },
 });
 mock.module(new URL('../src/services/whisper.js', import.meta.url).href, {
   namedExports: { transcribe: async () => '' },
@@ -119,7 +130,7 @@ mock.module(new URL('../src/services/policy.js', import.meta.url).href, {
   namedExports: { assertFileAllowed: () => undefined },
 });
 mock.module(new URL('../src/services/media-proxy.js', import.meta.url).href, {
-  namedExports: { mediaBytes: async () => ({ status: 404, body: Buffer.alloc(0) }) },
+  namedExports: { SUBTITLE_FETCH: {}, mediaBytes: async () => ({ status: 404, body: Buffer.alloc(0) }) },
 });
 mock.module(new URL('../src/services/content-access.js', import.meta.url).href, {
   namedExports: {
@@ -177,7 +188,7 @@ test('subtitle worker keeps the selected provider and dynamic target through pro
   assert.match(output, /おはようございます/);
 });
 
-async function expectStoppedAfterFirstBatch(revoke: () => void, expectedError: string) {
+async function expectStoppedAfterFirstBatch(revoke: () => void, expectedError: RegExp) {
   aiCalls.length = 0;
   providerChecks.length = 0;
   insertedSubtitle = null;
@@ -194,23 +205,84 @@ async function expectStoppedAfterFirstBatch(revoke: () => void, expectedError: s
     'movie-many', { type: 'custom', id: 'source-many' }, 'ja', 31, 'external',
   );
   const notification = await completion;
-  assert.equal(notification.title, 'Subtitle job failed');
-  assert.equal(notification.message, expectedError);
+  assert.equal(notification.title, 'Subtitles failed');
+  assert.match(notification.message, expectedError);
   assert.equal(aiCalls.length, 1, 'no second batch may reach the former external provider');
   assert.equal(insertedSubtitle, null, 'a partially translated subtitle must not be published');
   assert.ok(providerChecks.length >= 3, 'the provider is re-authorized at each batch boundary');
 }
 
 test('a saved provider change stops a multi-batch external subtitle job before its next request', async () => {
-  await expectStoppedAfterFirstBatch(() => { selectedProvider = 'local'; }, 'translation_provider_changed');
+  await expectStoppedAfterFirstBatch(() => { selectedProvider = 'local'; }, /The Film\. Your translation engine changed/);
 });
 
 test('admin external-AI revocation stops a multi-batch subtitle job before its next request', async () => {
-  await expectStoppedAfterFirstBatch(() => { externalAllowed = false; }, 'external_translation_provider_unavailable');
+  await expectStoppedAfterFirstBatch(() => { externalAllowed = false; }, /cloud translator is switched off/);
 });
 
 test('account AI-feature revocation stops a multi-batch subtitle job before its next request', async () => {
-  await expectStoppedAfterFirstBatch(() => { accountAiEnabled = false; }, 'ai_disabled');
+  await expectStoppedAfterFirstBatch(() => { accountAiEnabled = false; }, /AI tools are switched off/);
+});
+
+test('a translator that joins two lines is asked again in smaller parts, and every line keeps its own text', async () => {
+  aiCalls.length = 0; insertedSubtitle = null; segments.clear();
+  selectedProvider = 'external'; externalAllowed = true; accountAiEnabled = true;
+  aiReply = async args => {
+    const rows = JSON.parse(args[1]).map((item: any) => ({ i: item.i, text: `NL ${item.text}` }));
+    if (rows.length > 10) rows.splice(3, 1);
+    return JSON.stringify(rows.reverse()); // the order of the answer does not matter, the numbers do
+  };
+  const completion = waitForNotification();
+  subtitles.translateSubtitles('movie-many', { type: 'custom', id: 'source-many' }, 'ja', 31, 'external');
+  const notification = await completion;
+  assert.equal(notification.title, 'Subtitles ready');
+  assert.match(notification.message, /^The Film\./);
+  const cues = subtitles.parseSubs(await fs.readFile(path.join(temporary, String(insertedSubtitle?.[5])), 'utf8'));
+  assert.deepEqual(cues.map(cue => cue.text), Array.from({ length: 41 }, (_, index) => `NL Line ${index + 1}`));
+});
+
+test('one line the translator never answers stays as it was, but nonsense for every line fails', async () => {
+  aiCalls.length = 0; insertedSubtitle = null; segments.clear();
+  aiReply = async args => {
+    const batch = JSON.parse(args[1]);
+    if (batch.some((item: any) => item.text === 'Line 7')) return 'I cannot translate this.';
+    return JSON.stringify(batch.map((item: any) => ({ ...item, text: `NL ${item.text}` })));
+  };
+  let completion = waitForNotification();
+  subtitles.translateSubtitles('movie-many', { type: 'custom', id: 'source-many' }, 'ja', 31, 'external');
+  assert.equal((await completion).title, 'Subtitles ready');
+  const cues = subtitles.parseSubs(await fs.readFile(path.join(temporary, String(insertedSubtitle?.[5])), 'utf8'));
+  assert.deepEqual(cues.filter(cue => !cue.text.startsWith('NL ')).map(cue => cue.text), ['Line 7']);
+
+  insertedSubtitle = null; segments.clear();
+  aiReply = async () => 'I cannot translate this.';
+  completion = waitForNotification();
+  subtitles.translateSubtitles('movie-many', { type: 'custom', id: 'source-many' }, 'ja', 31, 'external');
+  assert.equal((await completion).title, 'Subtitles failed');
+  assert.equal(insertedSubtitle, null);
+});
+
+test('a retry continues after the lines that were already translated', async () => {
+  aiCalls.length = 0; insertedSubtitle = null; segments.clear();
+  aiReply = async args => {
+    const batch = JSON.parse(args[1]);
+    if (batch.length === 1) throw new Error('offline');
+    return JSON.stringify(batch.map((item: any) => ({ ...item, text: `NL ${item.text}` })));
+  };
+  let completion = waitForNotification();
+  const jobId = subtitles.translateSubtitles('movie-many', { type: 'custom', id: 'source-many' }, 'ja', 31, 'external');
+  const failure = await completion;
+  assert.match(failure.message, /translator gave no usable answer/);
+  assert.equal(insertedSubtitle, null);
+  assert.equal(aiCalls.length, 3, 'an offline translator is not asked over and over');
+
+  aiCalls.length = 0;
+  aiReply = async args => JSON.stringify(JSON.parse(args[1]).map((item: any) => ({ ...item, text: `NL ${item.text}` })));
+  completion = waitForNotification();
+  await subtitles.retrySubtitleJob(jobId, 31);
+  assert.equal((await completion).title, 'Subtitles ready');
+  assert.equal(aiCalls.length, 1, 'only the last part is sent again');
+  assert.ok(insertedSubtitle);
 });
 
 test.after(async () => {

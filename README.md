@@ -2,14 +2,14 @@
 
 **Your entire digital life, self-hosted, in one app.** Aerie is a private-cloud hub that unifies your files, photos, movies, TV, music, audiobooks, documents and AI tools behind a single beautiful interface — powered by the self-hosted services you already run.
 
-![Dashboard](docs/screenshots/dashboard.png?v=2)
+![Home](docs/screenshots/dashboard.webp)
 
 ## What you get is an app that combines all of your backends into one ultimate app.
 
 
-- **Drive** — per-user file storage with uploads, sharing links, trash, versioning and indexed filename/path search
-- **Docs & Sheets** — built-in document (WYSIWYG) and spreadsheet editors with a safe formula engine, charts, durable recovery drafts and explicit cross-device conflict resolution
-- **Photos** — per-member timelines, favourites and albums, with private view-only album sharing to named household accounts and **zero extra containers**
+- **Drive** — per-user file storage with uploads, sharing links, trash, versioning, folder sharing between household accounts, and search in names and inside files
+- **Docs & Sheets** — built-in document (WYSIWYG) and spreadsheet editors with a safe formula engine, charts, durable recovery drafts and explicit cross-device conflict resolution; opens and saves Word, Excel and OpenDocument files
+- **Photos** — per-member timelines, favourites and albums, memories, a map, and private view-only album sharing to named household accounts. With the optional ML server you can also search by what is in a photo and group faces
 - **Sync Fabric** — true two-way desktop and Android folders with stable file identities, rename/delete propagation, resumable transfers and conflict copies; camera backup stays safely add-only
 - **Cloud Time Machine** — immutable, deduplicated snapshots with a browsable timeline, diffs, retention and staged file/folder restore
 - **Aerie Drive** — mount private files in Windows, macOS and Linux over WebDAV, or open them as a native Android document source
@@ -18,49 +18,45 @@
 - **Watch & listening history** — per-member history for movies, TV, music, audiobooks and podcasts, with real hours spent and weekly totals
 - **2K / 4K GPU upscaling** — a WebGL2 port of AMD FidelityFX Super Resolution 1.0 upscales toward 1440p or 2160p *on the viewer's own GPU* (Windows/Linux desktops)
 - **Removable red/cyan 3D** — attach a high-quality Dubois anaglyph rendition to any movie or episode, play it locally or cast it to a TV, switch back to the original instantly, and delete only the generated copy
-- **TV casting** — server-side Google Cast: send any movie to a Chromecast straight from the web app, with pause/seek controls
-- **Music** — albums, artists, AI "made for you" mixes, editable Play Next/upcoming queues, shuffle-safe history, low-gap handoff and opt-in clipping-safe loudness normalization
-- **Audiobooks & Podcasts** — multi-file books, resume across devices, backed by [Audiobookshelf](https://www.audiobookshelf.org)
+- **TV casting** — send any movie to a Chromecast or a DLNA TV (such as Samsung) from the server, with pause/seek controls. The Android app also finds Cast devices on *the viewer's own* network, so family members can cast at their own home
+- **Plays on what you have** — HEVC and AV1 are sent untouched to devices that can really decode them and converted for the rest; if a device promises a format and then freezes, the player notices and switches by itself
+- **Music** — albums, artists, AI "made for you" mixes, editable Play Next/upcoming queues, shuffle-safe history, low-gap handoff, a sleep timer and opt-in clipping-safe loudness normalization
+- **Audiobooks & Podcasts** — multi-file books, series view, sleep timer, resume across devices and download as one MP3, backed by [Audiobookshelf](https://www.audiobookshelf.org)
 - **Optimized artwork** — responsive WebP posters, covers and thumbnails with a persistent server-side cache under the Aerie data directory
-- **Requests** — family members request movies/TV via [Jellyseerr](https://github.com/Fallenbagel/jellyseerr) and music via [Lidarr](https://lidarr.audio), right from the app
+- **Offline downloads** — music, audiobooks, podcasts and video for on the road, kept per account
+- **Smart collections** — shelves that fill themselves by rules you choose
+- **Requests** — family members request movies/TV via [Jellyseerr](https://github.com/Fallenbagel/jellyseerr), music via [Lidarr](https://lidarr.audio) and audiobooks, right from the app; optional weekly automatic picks based on taste, with a limit per member
+- **StepRace** — a walking game for the family: a monthly race over a map, quests, chests, photo moments and chat. Its small Android app reads steps from Health Connect
+- **Creative Studio** — optional photo, vector, film, sound and PDF editors that run in the browser, installed with one script
+- **Room speakers** — play music in sync on Raspberry Pi speakers through Snapcast
 - **AI suite** — chat assistant with tool use (search your files, storage reports, playlists), image generation & inpainting (ComfyUI), music generation (ACE-Step), and voice input (Whisper) — using a cloud API (DeepSeek) or fully local (Ollama)
-- **Apps everywhere** — installable PWA plus hardened Windows/Linux desktop apps and an Android APK with verified in-app updates, Share to Aerie, trusted-device keys, LAN/cloud failover, Android Auto and native Drive access
+- **Notifications** — encrypted push to browsers, Android (without Google services) and desktop, with categories, quiet hours and a daily limit
+- **Apps everywhere** — a now-playing widget, installable PWA plus hardened Windows/Linux desktop apps and an Android APK with verified in-app updates, Share to Aerie, trusted-device keys, LAN/cloud failover, Android Auto and native Drive access
 - **Continuity & Mesh** — hand off routes and listening queues between trusted devices; encrypted LAN peers move sync chunks directly and fall back to the cloud automatically
-- **Self-care** — TOTP 2FA, verified recovery bundles, service monitoring, real built-in automations and an admin panel
+- **Self-care** — TOTP 2FA, verified recovery bundles, service monitoring, real built-in automations, invitation links for new members and an admin panel
 
 | | | |
 |---|---|---|
-| ![Movies](docs/screenshots/movies.png?v=2) | ![Player with 2K upscaling](docs/screenshots/player-2k.png?v=2) | ![Music](docs/screenshots/music.png?v=2) |
+| ![Movies](docs/screenshots/movies.webp) | ![TV shows](docs/screenshots/tv-shows.webp) | ![Music](docs/screenshots/music.webp) |
+| ![Audiobooks](docs/screenshots/audiobooks.webp) | ![Files](docs/screenshots/files.webp) | ![Devices and continuity](docs/screenshots/devices.webp) |
 
-Request new titles right from the app — movies & TV through Jellyseerr, and music (whole artist discographies) through your own Lidarr:
+### On your phone
 
-| | |
-|---|---|
-| ![Request movies & TV](docs/screenshots/requests.png?v=2) | ![Request music](docs/screenshots/requests-music.png?v=2) |
+| | | | |
+|---|---|---|---|
+| ![Home on a phone](docs/screenshots/phone-home.webp) | ![Music on a phone](docs/screenshots/phone-music.webp) | ![Audiobooks on a phone](docs/screenshots/phone-books.webp) | ![StepRace on a phone](docs/screenshots/phone-steprace.webp) |
 
-### Create — documents, spreadsheets & image editing
+### StepRace — walk together
 
-| | | |
-|---|---|---|
-| ![Documents](docs/screenshots/documents.png?v=2) | ![Spreadsheets with live formulas](docs/screenshots/spreadsheets.png?v=2) | ![Image editor with layers](docs/screenshots/image-editor.png?v=2) |
-
-### AI, on your own hardware
-
-| | | |
-|---|---|---|
-| ![AI Image Studio](docs/screenshots/ai-image-studio.png?v=2) | ![AI Music Studio](docs/screenshots/music-studio.png?v=2) | ![AI Assistant](docs/screenshots/assistant.png?v=2) |
-
-### Your library & files
-
-| | | |
-|---|---|---|
-| ![Files](docs/screenshots/files.png?v=2) | ![Audiobooks](docs/screenshots/audiobooks.png?v=2) | ![TV Shows](docs/screenshots/tv-shows.png?v=2) |
+![The monthly race map](docs/screenshots/race.webp)
 
 ### Runs like an appliance
 
-| | | |
-|---|---|---|
-| ![Automations](docs/screenshots/automations.png?v=2) | ![Live monitoring](docs/screenshots/monitoring.png?v=2) | ![Nightly backups](docs/screenshots/backups.png?v=2) |
+| | |
+|---|---|
+| ![Live monitoring](docs/screenshots/monitoring.webp) | ![Integrations](docs/screenshots/integrations.webp) |
+
+The people and step counts in these pictures are made up.
 
 ## How it works
 
@@ -76,17 +72,20 @@ Aerie is a single Docker container (Node/Express API + React web app). It doesn'
 | ComfyUI | AI image generation | `SD_URL` |
 | ACE-Step | AI music generation | `ACESTEP_URL` |
 | Wyoming Whisper | Voice input, AI subtitle generation | `WHISPER_URL` |
+| Immich ML server | Photo search by content, face grouping | `ML_URL` (`deploy/aerie-ml.sh`) |
+| Snapcast | Room speakers | `SPEAKERS_SNAPSERVER`, `SPEAKERS_OWNER` |
+| ntfy | Alerts for the admin | `NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN` |
 
 Files, Photos, Docs, Sheets, Shares, History, Folder sync, Backups and Automations are fully built-in and need nothing external. If Jellyfin's paths differ from Aerie's `/media` mount (renamed bind mounts), set `MEDIA_PATH_MAP` (e.g. `/data/movies=/media/Films`) so subtitle generation can read the files directly — without it Aerie falls back to streaming them from Jellyfin.
 
-Recovery bundles run at 03:00 server-local time by default. Set `TZ` to the
+Incremental recovery snapshots run at 03:00 server-local time by default. Unchanged file contents are stored once across retained snapshots. The first run creates the shared object store; subsequent runs reuse verified, unchanged objects. Backups → Export produces a portable full tar.gz archive. Existing full archives remain readable and are retained during the transition. Snapshot manifests on their own are not portable: copy their objects directory too, or use Export.
+
+Scheduled backups run at 03:00 server-local time by default. Set `TZ` to the
 host's IANA timezone, `BACKUP_SCHEDULE_HOUR` to a different hour (0–23), and
 `BACKUP_RETENTION` to the number of complete local bundles to keep. The Backups
 page reports these effective values and whether the nightly automation is on.
 
-**You don't need to touch a config file for any of this.** The admin **Integrations** page (sidebar → System → Integrations) lets you enter every service URL and API key from the browser, with one-click connection tests — values save to the database, apply instantly without a restart, and override the environment. Env vars remain fully supported as defaults/automation (see [`aerie.env.example`](aerie.env.example)); secrets saved in the app are write-only and never shown again.
-
-![Integrations](docs/screenshots/integrations.png?v=2)
+**You don't need to touch a config file for any of this.** The admin **Integrations** page (menu → Admin → Integrations) lets you enter every service URL and API key from the browser, with one-click connection tests — values save to the database, apply instantly without a restart, and override the environment. Env vars remain fully supported as defaults/automation (see [`aerie.env.example`](aerie.env.example)); secrets saved in the app are write-only and never shown again.
 
 It's also where you set your server's **public and LAN addresses** — the native apps learn both from the server and switch between them automatically (home Wi-Fi ↔ mobile data) without rebuilding or reconfiguring anything on the devices.
 
@@ -109,7 +108,7 @@ Open `http://YOUR-HOST:8200`. On first run Aerie creates an **admin** account an
 docker logs aerie | grep -A3 'First run'
 ```
 
-Log in, change the password (Settings → Security), optionally enable 2FA, and add accounts for your family in Admin.
+Log in, change the password (Settings → Security), optionally enable 2FA, and invite your family with a link from Admin.
 
 ## Installing on Unraid
 
@@ -171,8 +170,6 @@ Every video's CC menu has an **AI tools** section:
 
 Generation and translation run as background jobs with live progress in the menu — keep watching, you'll get a notification when the new track is ready. Generated tracks are stored server-side and remain private to the account that created them.
 
-![AI subtitle tools](docs/screenshots/subtitles-ai.png)
-
 ## Removable red/cyan 3D renditions
 
 Open the player's **Red/cyan 3D** menu and choose **Create full 3D movie**. Aerie runs the conversion locally on an NVIDIA GPU, stores the result under `/data/stereo`, and leaves the media library mounted read-only. The selected profile uses Video Depth Anything Small across time, resets depth state at detected scene cuts, smooths depth normalization between frames, uses iw3's learned `row_flow_v3` stereo warp with edge handling, caps disparity at a conservative 2%, and applies the Dubois red/cyan color transform. The master stays in 4:4:4 chroma because 4:2:0 noticeably increases red/cyan crosstalk.
@@ -193,7 +190,7 @@ Lower-resolution movies can be rendered toward 2560×1440 or 3840×2160 by the *
 - Integration API keys are encrypted at rest, write-only in the admin UI, and sent only by bounded same-origin proxy routes. Upstream redirects and oversized responses are rejected.
 - Public share links use high-entropy IDs, optional passwords, expiry and download limits. Passwords are exchanged for scoped HttpOnly share cookies rather than being placed in URLs.
 - Deactivating a member revokes sessions and stops their jobs without deleting files, history, snapshots or shares; restoring the account brings that data back.
-- Nightly recovery bundles include the database and required Aerie state, are checksummed before restore, and apply through a staged restart with automatic rollback on a failed database check.
+- Nightly incremental recovery snapshots include the database and required Aerie state, verify new objects before publication and all referenced content before restore, and apply through a staged restart with automatic rollback on a failed database check. Portable full archives remain supported.
 - The production container is compiled, runs as a non-root user with a read-only root filesystem, drops Linux capabilities, and exposes a health check used by the rollback-safe deploy script.
 
 ## License

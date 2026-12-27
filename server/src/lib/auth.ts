@@ -12,7 +12,8 @@ import { isSealed, seal, unseal } from '../services/secrets.js';
 export interface AuthedRequest extends Request {
   user?: User;
   sessionId?: string;
-  authMethod?: 'bearer' | 'cookie';
+  // 'steptoken' is only ever set by routes/steps.ts for its own scoped endpoints.
+  authMethod?: 'bearer' | 'cookie' | 'steptoken';
 }
 
 export type FeatureKey = Exclude<keyof NonNullable<User['features']>, 'autoRequest'>;
@@ -46,6 +47,8 @@ export function rowToUser(r: any): User {
     avatarUrl: r.avatar_version ? `/api/settings/avatar/${r.id}?v=${r.avatar_version}` : null,
     storageQuotaBytes: r.storage_quota_bytes,
     aiMode: r.ai_mode,
+    aiModeMax: r.ai_mode_max || null,
+    twoFactorEnabled: !!r.totp_enabled,
     features: parseFeatures(r.features),
     disabledAt: r.disabled_at || null,
     createdAt: r.created_at,
@@ -71,6 +74,29 @@ export function verifyAccountToken(token: string): any {
   }
 }
 
+// Checks a TOTP or one-time recovery code for an account with 2FA enabled and
+// consumes it: an accepted TOTP step is recorded so the same code cannot be
+// replayed inside its ±30s window. Throws when the sealed secret is unreadable.
+export function verifySecondFactor(row: any, code: unknown): 'totp' | 'recovery' | null {
+  const secret = unseal(row.totp_secret, `totp:${row.id}`);
+  if (!isSealed(row.totp_secret)) db.prepare('UPDATE users SET totp_secret=? WHERE id=?').run(seal(secret, `totp:${row.id}`), row.id);
+  if (typeof code !== 'string' || !code) return null;
+  const step = totp.verifyStep(secret, code, Number(row.totp_last_step) || 0);
+  if (step !== null) {
+    // Conditional update: of two parallel requests carrying one code only the first wins.
+    return db.prepare('UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?').run(step, row.id, step).changes === 1
+      ? 'totp' : null;
+  }
+  const current = db.prepare('SELECT totp_recovery_codes FROM users WHERE id=?').get(row.id) as any;
+  let recovery: string[] = [];
+  try { recovery = JSON.parse(current?.totp_recovery_codes || '[]'); } catch { /* invalid legacy value */ }
+  const index = recovery.findIndex(hash => totp.recoveryCodeCandidates(code).includes(hash));
+  if (index < 0) return null;
+  recovery.splice(index, 1);
+  db.prepare('UPDATE users SET totp_recovery_codes=? WHERE id=?').run(JSON.stringify(recovery), row.id);
+  return 'recovery';
+}
+
 export async function login(username: string, password: string, ip?: string, code?: string,
   device?: { name?: string; type?: string; userAgent?: string }):
   Promise<{ token: string; user: User; expiresAt: string; ttlMs: number } | { needs2fa: true } | null> {
@@ -83,33 +109,30 @@ export async function login(username: string, password: string, ip?: string, cod
   // Second factor (authenticator app), only if the user enabled it.
   if (row.totp_enabled && row.totp_secret) {
     if (!code) return { needs2fa: true };
-    let secret: string;
-    try {
-      secret = unseal(row.totp_secret, `totp:${row.id}`);
-      if (!isSealed(row.totp_secret)) db.prepare('UPDATE users SET totp_secret=? WHERE id=?').run(seal(secret, `totp:${row.id}`), row.id);
-    } catch {
+    let factor: ReturnType<typeof verifySecondFactor>;
+    try { factor = verifySecondFactor(row, code); }
+    catch {
       audit(row.id, username, 'login_2fa_secret_error', undefined, ip);
       return null;
     }
-    let verified = totp.verify(secret, code);
-    if (!verified) {
-      const normalized = String(code).toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const hash = crypto.createHash('sha256').update(normalized).digest('hex');
-      let recovery: string[] = [];
-      try { recovery = JSON.parse(row.totp_recovery_codes || '[]'); } catch { /* invalid legacy value */ }
-      const index = recovery.indexOf(hash);
-      if (index >= 0) {
-        recovery.splice(index, 1);
-        db.prepare('UPDATE users SET totp_recovery_codes=? WHERE id=?').run(JSON.stringify(recovery), row.id);
-        audit(row.id, username, 'login_2fa_recovery_used', undefined, ip, { remaining: recovery.length });
-        verified = true;
-      }
+    if (factor === 'recovery') {
+      let remaining = 0;
+      try { remaining = JSON.parse((db.prepare('SELECT totp_recovery_codes FROM users WHERE id=?').get(row.id) as any)?.totp_recovery_codes || '[]').length; } catch { /* */ }
+      audit(row.id, username, 'login_2fa_recovery_used', undefined, ip, { remaining });
     }
-    if (!verified) { audit(row.id, username, 'login_2fa_failure', undefined, ip); return null; }
+    if (!factor) { audit(row.id, username, 'login_2fa_failure', undefined, ip); return null; }
   }
   const user = rowToUser(row);
   const sid = crypto.randomUUID();
   const native = ['android', 'ios', 'desktop', 'native'].includes(String(device?.type || '').toLowerCase());
+  // Security notice for a sign-in from a device/browser this account never used
+  // before (first-ever login excluded). Pushed even during quiet hours.
+  const deviceName = String(device?.name || 'Web browser').slice(0, 100);
+  const userAgent = String(device?.userAgent || '').slice(0, 500);
+  // Version numbers are ignored, so a browser update is not a "new device".
+  const uaShape = (value: string) => value.replace(/[\d._]+/g, '#');
+  const seen = db.prepare('SELECT device_name,user_agent FROM auth_sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 200').all(user.id) as any[];
+  const known = { any: seen.length > 0, same: seen.some(s => s.device_name === deviceName && uaShape(String(s.user_agent || '')) === uaShape(userAgent)) };
   const ttlMs = (native ? 30 : 7) * 864e5;
   const expires = new Date(Date.now() + ttlMs).toISOString();
   db.prepare(`INSERT INTO auth_sessions (id,user_id,device_name,device_type,ip,user_agent,expires_at)
@@ -118,6 +141,11 @@ export async function login(username: string, password: string, ip?: string, cod
   const token = jwt.sign({ id: user.id, username: user.username, role: user.role, sid }, config.jwtSecret,
     { expiresIn: native ? '30d' : '7d', audience: 'aerie-account' });
   audit(user.id, user.username, 'login_success', undefined, ip);
+  if (known?.any && !known?.same) {
+    // Lazy: keeps lib/auth importable where db.js is a narrow test double.
+    void import('./db.js').then(m => m.notify?.(user.id, 'New sign-in to your account', `${deviceName}${ip ? ` · ${ip}` : ''}. If this was not you, change your password.`,
+      'warning', '/settings?tab=devices', { category: 'account' })).catch(() => { /* never block login */ });
+  }
   return { token, user, expiresAt: expires, ttlMs };
 }
 

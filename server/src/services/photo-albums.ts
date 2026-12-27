@@ -40,6 +40,7 @@ function mapAlbum(row: any) {
     name: String(row.name),
     description: String(row.description || ''),
     coverPath: row.cover_path || null,
+    coverVersion: coverVersion(Number(row.user_id), row.cover_path),
     itemCount: Number(row.item_count || 0),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -57,7 +58,15 @@ function mapPhoto(row: any) {
     lat: row.lat ?? null,
     lon: row.lon ?? null,
     favorite: !!row.favorite,
+    mtime: Number(row.mtime || 0),
   };
+}
+
+// Thumbnail URLs are cached for a day; this changes when the cover file is replaced.
+export function coverVersion(userId: number, coverPath: unknown): string | null {
+  if (!coverPath) return null;
+  const row = db.prepare('SELECT mtime,size FROM photo_index WHERE user_id=? AND rel_path=?').get(userId, String(coverPath)) as any;
+  return row ? `${Number(row.mtime || 0)}-${Number(row.size || 0)}` : null;
 }
 
 export function listAlbums(userId: number) {

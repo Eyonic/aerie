@@ -3,17 +3,19 @@
 # static web assets, and the tools used at runtime.
 
 # ---- Stage 1: build the web application ------------------------------------
-FROM node:22-bookworm AS web-build
+FROM node:24-bookworm AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
+# The icon test proves that every server emoji has a drawn icon.
+COPY server/src/services/steprace/catalog.ts server/src/services/steprace/questgen.ts /app/server/src/services/steprace/
 COPY web/ ./
 RUN npm run typecheck \
     && npm test \
     && npm run build
 
 # ---- Stage 2: compile the TypeScript server --------------------------------
-FROM node:22-bookworm AS server-build
+FROM node:24-bookworm AS server-build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -31,9 +33,12 @@ RUN npm run check \
     && npm prune --omit=dev --no-audit --no-fund
 
 # ---- Stage 3: minimal non-root runtime -------------------------------------
-FROM node:22-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
+# UV_THREADPOOL_SIZE: image encoding must not occupy every thread that file reads
+# and DNS lookups need (Node's default is 4).
 ENV NODE_ENV=production \
     PORT=8200 \
+    UV_THREADPOOL_SIZE=8 \
     PYTHONPATH=/opt/nunif \
     NUNIF_HOME=/data/iw3-cache \
     IW3_DEBUG=1

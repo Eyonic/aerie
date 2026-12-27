@@ -15,6 +15,14 @@ export interface ProgressRow {
 
 const MIN_TICKS = 5 * 1e7;
 
+/** Credits make 95% of a film "seen", but 5% of a 20-hour book is a whole hour of
+ * story: audio only counts as finished in its last two minutes. */
+export function isFinished(media: ProgressMedia, positionTicks: number, durationTicks: number): boolean {
+  if (!(durationTicks > 0)) return false;
+  const left = durationTicks - positionTicks;
+  return left <= (media === 'audio' ? Math.min(durationTicks * 0.05, 120 * 1e7) : durationTicks * 0.05);
+}
+
 function mapRow(row: any): ProgressRow {
   return {
     userId: row.user_id,
@@ -53,21 +61,32 @@ export function report(userId: number, itemId: string, media: ProgressMedia, pos
   const dur = Math.max(0, Math.round(durationTicks || 0));
   const existing = get(userId, itemId);
   if (pos < MIN_TICKS && !existing) return;
-  const played = dur > 0 && pos >= dur * 0.95 ? 1 : 0;
+  const played = isFinished(media, pos, dur) ? 1 : 0;
   db.prepare(`
     INSERT INTO playback_progress (user_id, item_id, media, position_ticks, duration_ticks, played, series_id, updated_at)
     VALUES (?,?,?,?,?,?,?,datetime('now'))
     ON CONFLICT(user_id, item_id) DO UPDATE SET
       media=excluded.media,
       position_ticks=excluded.position_ticks,
-      duration_ticks=CASE WHEN excluded.duration_ticks > 0 THEN excluded.duration_ticks ELSE playback_progress.duration_ticks END,
+      -- A stored length the listener is already past belonged to one file of the book, not to the book.
+      duration_ticks=CASE WHEN excluded.duration_ticks > 0 THEN excluded.duration_ticks
+        WHEN excluded.media='audio' AND playback_progress.duration_ticks < excluded.position_ticks THEN 0
+        ELSE playback_progress.duration_ticks END,
       played=excluded.played,
       series_id=COALESCE(excluded.series_id, playback_progress.series_id),
       updated_at=datetime('now')
   `).run(userId, itemId, media, pos, dur, played, seriesId || null);
 }
 
-export function setPlayed(userId: number, itemId: string, media: ProgressMedia, played: boolean, durationTicks = 0) {
+/** Mark/unmark many items (every episode of a series or season) atomically. */
+export function setPlayedMany(userId: number, media: ProgressMedia, played: boolean,
+  items: { itemId: string; durationTicks?: number; seriesId?: string }[]) {
+  db.transaction(() => {
+    for (const item of items) setPlayed(userId, item.itemId, media, played, item.durationTicks || 0, item.seriesId);
+  })();
+}
+
+export function setPlayed(userId: number, itemId: string, media: ProgressMedia, played: boolean, durationTicks = 0, seriesId?: string) {
   if (!itemId) return;
   const dur = Math.max(0, Math.round(durationTicks || 0));
   const current = get(userId, itemId);
@@ -80,18 +99,23 @@ export function setPlayed(userId: number, itemId: string, media: ProgressMedia, 
       position_ticks=excluded.position_ticks,
       duration_ticks=CASE WHEN excluded.duration_ticks > 0 THEN excluded.duration_ticks ELSE playback_progress.duration_ticks END,
       played=excluded.played,
+      series_id=COALESCE(excluded.series_id, playback_progress.series_id),
       updated_at=datetime('now')
-  `).run(userId, itemId, media, pos, dur, played ? 1 : 0, current?.seriesId || null);
+  `).run(userId, itemId, media, pos, dur, played ? 1 : 0, seriesId || current?.seriesId || null);
 }
 
-export function resume(userId: number, media: ProgressMedia, limit = 20): ProgressRow[] {
+/** Podcast episodes are saved as pod_<episode id>. Lists that look an id up as a book or a song must not get them. */
+const EPISODE_PREFIX = 'pod_';
+
+export function resume(userId: number, media: ProgressMedia, limit = 20, episodes = false): ProgressRow[] {
   const rows = db.prepare(`
     SELECT * FROM playback_progress
     WHERE user_id=? AND media=? AND played=0 AND position_ticks > ?
-      AND (duration_ticks=0 OR position_ticks < duration_ticks * 0.95)
+      AND (duration_ticks=0 OR media='audio' OR position_ticks < duration_ticks * 0.95)
+      AND (substr(item_id, 1, 4) = ?) = ?
     ORDER BY updated_at DESC
     LIMIT ?
-  `).all(userId, media, MIN_TICKS, limit) as any[];
+  `).all(userId, media, MIN_TICKS, EPISODE_PREFIX, episodes ? 1 : 0, limit) as any[];
   return rows.map(mapRow);
 }
 

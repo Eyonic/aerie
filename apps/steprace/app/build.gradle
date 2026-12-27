@@ -1,0 +1,71 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Optional baked-in server defaults (same convention as apps/android).
+// Resolution order:
+//   1. Gradle project property   (-PaerieDefaultUrl=… / -PaerieLanUrl=…)
+//   2. Environment variable      (AERIE_DEFAULT_URL / AERIE_LAN_URL)
+//   3. Empty string              (generic build — the user types the server)
+def aerieUrl = { String prop, String envKey ->
+    def v = project.findProperty(prop) ?: System.getenv(envKey) ?: ''
+    return '"' + v.toString().replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+def releaseStore = System.getenv('STEPRACE_RELEASE_STORE_FILE')
+
+android {
+    namespace 'org.aerie.steprace'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "org.aerie.steprace"
+        // Android 14 is the first release with the FRAMEWORK Health Connect
+        // API (android.health.connect.*), which lets this app avoid androidx.
+        minSdk 34
+        targetSdk 35
+        versionCode 3
+        versionName "1.2.0"
+
+        buildConfigField 'String', 'DEFAULT_URL', aerieUrl('aerieDefaultUrl', 'AERIE_DEFAULT_URL')
+        buildConfigField 'String', 'LAN_URL', aerieUrl('aerieLanUrl', 'AERIE_LAN_URL')
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    signingConfigs {
+        release {
+            if (releaseStore) {
+                storeFile file(releaseStore)
+                storePassword System.getenv('STEPRACE_RELEASE_STORE_PASSWORD') ?: 'android'
+                keyAlias System.getenv('STEPRACE_RELEASE_KEY_ALIAS') ?: 'steprace'
+                keyPassword System.getenv('STEPRACE_RELEASE_KEY_PASSWORD') ?: 'android'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        // Lint findings must never block a sideloaded family build.
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    // No runtime dependencies on purpose: framework APIs only.
+    testImplementation 'junit:junit:4.13.2'
+}

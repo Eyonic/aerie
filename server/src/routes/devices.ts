@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { type AuthedRequest } from '../lib/auth.js';
 import { db, audit } from '../lib/db.js';
 import crypto from 'node:crypto';
+import { revokeTrustedDevicesForUser } from '../services/device-trust.js';
+import { closeStreams } from '../services/events.js';
 
 const r = Router();
 
@@ -37,6 +39,7 @@ r.delete('/:id', (req: AuthedRequest, res) => {
   const id = String(req.params.id);
   db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE id=? AND user_id=?").run(id, req.user!.id);
   db.prepare('DELETE FROM devices WHERE id=? AND user_id=?').run(id, req.user!.id);
+  closeStreams(req.user!.id, undefined, id);
   audit(req.user!.id, req.user!.username, 'device_revoked', id);
   res.json({ ok: true });
 });
@@ -44,6 +47,10 @@ r.delete('/:id', (req: AuthedRequest, res) => {
 r.post('/revoke-others', (req: AuthedRequest, res) => {
   db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE user_id=? AND id<>? AND revoked_at IS NULL")
     .run(req.user!.id, req.sessionId || '');
+  // Paired devices re-authenticate with their key, so they must be revoked as
+  // well or "sign out everywhere else" would not hold for them.
+  revokeTrustedDevicesForUser(req.user!.id, req.sessionId);
+  closeStreams(req.user!.id, req.sessionId);
   audit(req.user!.id, req.user!.username, 'other_sessions_revoked');
   res.json({ ok: true });
 });

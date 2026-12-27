@@ -154,6 +154,38 @@ test('Aerie Drive streams native mutations through WebDAV and the Sync journal',
   const range = await request('/dav/Sync/DriveTest/hello.txt', { headers: { Range: 'bytes=1-3' } });
   assert.equal(range.status, 206);
   assert.equal(await range.text(), 'ell');
+  const currentTag = range.headers.get('etag')!;
+  const sameResume = await request('/dav/Sync/DriveTest/hello.txt', { headers: { Range: 'bytes=1-3', 'If-Range': currentTag } });
+  assert.equal(sameResume.status, 206);
+  await sameResume.text();
+  const staleResume = await request('/dav/Sync/DriveTest/hello.txt', { headers: { Range: 'bytes=1-3', 'If-Range': '"older"' } });
+  assert.equal(staleResume.status, 200, 'a changed file must be sent from the start');
+  assert.match(await staleResume.text(), /^hell/);
+
+  const { resolveAsync } = await import('../src/services/storage.js');
+  const driveFolder = await resolveAsync(admin.username, '/Sync/DriveTest');
+  await fsp.writeFile(path.join(driveFolder, 'odd\u0001name.txt'), 'x');
+  const oddListing = await (await request('/dav/Sync/DriveTest', { method: 'PROPFIND', headers: { Depth: '1' } })).text();
+  assert.match(oddListing, /odd name\.txt/);
+  assert.equal(oddListing.includes('\u0001'), false);
+  await fsp.rm(path.join(driveFolder, 'odd\u0001name.txt'));
+
+  // A client that stops halfway must not leave the file open on the server.
+  const bigFile = path.join(driveFolder, 'big.bin');
+  await fsp.writeFile(bigFile, Buffer.alloc(32 * 1024 * 1024));
+  await new Promise<void>((resolve, reject) => {
+    const get = http.get(`${origin}/dav/Sync/DriveTest/big.bin`, { headers: { Authorization: authorization } }, response => {
+      response.once('data', () => { get.destroy(); resolve(); });
+      response.on('error', () => {});
+    });
+    get.on('error', reject);
+  });
+  await eventually(async () => {
+    const links = await Promise.all((await fsp.readdir('/proc/self/fd').catch(() => []))
+      .map(fd => fsp.readlink(`/proc/self/fd/${fd}`).catch(() => '')));
+    return !links.includes(bigFile);
+  }, 'an aborted download must close its file');
+  await fsp.rm(bigFile);
 
   const propfind = await request('/dav/Sync/DriveTest', { method: 'PROPFIND', headers: { Depth: '1' } });
   assert.equal(propfind.status, 207);

@@ -252,4 +252,26 @@ export function revokeDevice(userId: number, deviceId: string, username: string,
   audit(userId, username, 'trusted_device_revoked', deviceId, ip);
 }
 
+// Password change, "sign out others" and an admin password reset must also cut
+// off paired devices: a trusted key mints fresh sessions on its own, so revoking
+// auth_sessions alone leaves it signed in. The device behind `exceptSessionId`
+// (the caller's own, when it is a paired device) is kept. Open pairings die too.
+export function revokeTrustedDevicesForUser(userId: number, exceptSessionId?: string): number {
+  return db.transaction(() => {
+    const keep = exceptSessionId
+      ? (db.prepare('SELECT device_id FROM device_session_links WHERE session_id=?').get(exceptSessionId) as any)?.device_id || ''
+      : '';
+    const devices = db.prepare('SELECT id FROM trusted_devices WHERE user_id=? AND revoked_at IS NULL AND id<>?').all(userId, keep) as any[];
+    for (const device of devices) {
+      db.prepare("UPDATE trusted_devices SET revoked_at=datetime('now') WHERE id=?").run(device.id);
+      db.prepare(`UPDATE auth_sessions SET revoked_at=datetime('now') WHERE id IN
+        (SELECT session_id FROM device_session_links WHERE device_id=?) AND revoked_at IS NULL`).run(device.id);
+      db.prepare("UPDATE device_challenges SET consumed_at=datetime('now') WHERE device_id=? AND consumed_at IS NULL").run(device.id);
+    }
+    db.prepare(`UPDATE device_pairings SET cancelled_at=datetime('now')
+      WHERE user_id=? AND completed_at IS NULL AND cancelled_at IS NULL`).run(userId);
+    return devices.length;
+  })();
+}
+
 export { DeviceInputError };

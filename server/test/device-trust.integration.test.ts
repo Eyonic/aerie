@@ -120,3 +120,63 @@ test('rejects replayed proofs and a second key claiming the same code', () => {
   trust.completePairing({ ...claim, signature });
   assert.throws(() => trust.completePairing({ ...claim, signature }), /invalid_or_expired_challenge/);
 });
+
+test('a password change or "sign out others" also revokes paired devices, except the caller\'s own', () => {
+  sqlite.exec("UPDATE trusted_devices SET revoked_at=datetime('now') WHERE revoked_at IS NULL");
+  const pair = (name: string) => {
+    const keys = crypto.generateKeyPairSync('ed25519');
+    const publicKey = keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
+    const pairing = trust.createPairing(1, undefined, { name, type: 'desktop', capabilities: ['sync'] });
+    const claim = trust.claimPairing({ code: pairing.code, publicKey, algorithm: 'Ed25519' });
+    const signature = crypto.sign(null, Buffer.from(claim.signingPayload), keys.privateKey).toString('base64url');
+    trust.completePairing({ ...claim, signature });
+    const challenge = trust.createAuthenticationChallenge(claim.deviceId);
+    const proof = crypto.sign(null, Buffer.from(challenge.signingPayload), keys.privateKey).toString('base64url');
+    trust.authenticateDevice({ ...challenge, signature: proof });
+    const sessionId = (sqlite.prepare(`SELECT session_id FROM device_session_links WHERE device_id=?
+      ORDER BY rowid DESC LIMIT 1`).get(claim.deviceId) as any).session_id as string;
+    return { deviceId: claim.deviceId as string, sessionId };
+  };
+  const laptop = pair('Laptop');
+  const phone = pair('Phone');
+  const open = trust.createPairing(1, undefined, { name: 'Half paired', type: 'desktop', capabilities: [] });
+
+  // Called from the laptop's own device session: only the phone goes.
+  assert.equal(trust.revokeTrustedDevicesForUser(1, laptop.sessionId), 1);
+  assert.deepEqual(trust.listDevices(1).map(device => device.id), [laptop.deviceId]);
+  assert.throws(() => trust.createAuthenticationChallenge(phone.deviceId), /device_not_found/);
+  assert.ok((sqlite.prepare('SELECT revoked_at FROM auth_sessions WHERE id=?').get(phone.sessionId) as any).revoked_at);
+  assert.equal((sqlite.prepare('SELECT revoked_at FROM auth_sessions WHERE id=?').get(laptop.sessionId) as any).revoked_at, null);
+  assert.equal(trust.getPairing(1, open.id).status, 'cancelled');
+
+  // Called from a browser session (admin reset / web password change): everything goes.
+  assert.equal(trust.revokeTrustedDevicesForUser(1, 'some-browser-session'), 1);
+  assert.deepEqual(trust.listDevices(1), []);
+  assert.ok((sqlite.prepare('SELECT revoked_at FROM auth_sessions WHERE id=?').get(laptop.sessionId) as any).revoked_at);
+});
+
+test('a newer handoff replaces the one still waiting on that device', async () => {
+  const { default: router } = await import('../src/routes/device-fabric.js');
+  const { default: express } = await import('express');
+  const app = express();
+  app.use(express.json());
+  app.use((req: any, _res, next) => { req.user = { id: 1, username: 'admin' }; req.sessionId = String(req.headers['x-session']); next(); });
+  app.use(router);
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const call = async (session: string, method: string, route: string, body?: unknown) => {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as any).port}${route}`, {
+        method, headers: { 'x-session': session, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, body: await response.json() as any };
+    };
+    const { deviceId } = (await call('phone', 'POST', '/presence', { name: 'Phone' })).body;
+    const send = (kind: string, payload: unknown) => call('pc', 'POST', '/messages', { targetDeviceId: deviceId, kind, payload });
+    assert.equal((await send('mesh-control', { hello: 1 })).status, 201);
+    assert.equal((await send('handoff', { path: '/music' })).status, 201);
+    assert.equal((await send('handoff', { path: '/photos' })).status, 201);
+    const waiting = (await call('phone', 'GET', '/inbox')).body.messages;
+    assert.deepEqual(waiting.map((m: any) => m.kind + (m.payload.path || '')).sort(), ['handoff/photos', 'mesh-control']);
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});

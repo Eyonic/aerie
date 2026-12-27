@@ -11,6 +11,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -79,15 +81,22 @@ final class CarCatalogClient {
         return q;
     }
 
-    void reportProgress(String id, long positionMs, long durationMs) {
-        if (id == null || id.isEmpty()) return;
+    /** False when no server could be reached, so the caller can send it later. */
+    boolean reportProgress(String id, long positionMs, long durationMs) {
+        if (id == null || id.isEmpty()) return true;
         try {
             JSONObject body = new JSONObject();
             body.put("id", id);
             body.put("positionMs", Math.max(0, positionMs));
             body.put("durationMs", Math.max(0, durationMs));
             request("POST", "/api/car/progress", body);
-        } catch (Exception ignored) { /* playback must never stall on telemetry */ }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    /** Finds a server address that answers now and renews the access token. */
+    void reconnect() throws Exception {
+        request("GET", "/api/car/browse", null);
     }
 
     String absolute(String relativeOrAbsolute) {
@@ -154,6 +163,9 @@ final class CarCatalogClient {
             if (remaining <= 0) break;
             HttpURLConnection c = null;
             try {
+                // Away from home the LAN address is silent. Renewing the token there
+                // would use up the whole deadline before the public address is tried.
+                if (base.startsWith("http://")) requireReachable(base, (int) Math.min(2_500, remaining));
                 String accessToken = DeviceAuthClient.validToken(context, base);
                 if (accessToken == null) accessToken = "";
                 c = (HttpURLConnection) new URL(base + path).openConnection();
@@ -191,6 +203,14 @@ final class CarCatalogClient {
             }
         }
         throw last != null ? last : new IllegalStateException("aerie_server_not_configured");
+    }
+
+    private static void requireReachable(String base, int timeoutMs) throws Exception {
+        URL url = new URL(base);
+        int port = url.getPort() < 0 ? url.getDefaultPort() : url.getPort();
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(url.getHost(), port), timeoutMs);
+        }
     }
 
     private List<String> bases() {

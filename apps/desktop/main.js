@@ -1,7 +1,7 @@
 // Aerie Desktop — a native shell around the Aerie web app.
 // Loads the user's server URL in a real window with tray, deep-links open in
 // the default browser, and the server URL is configurable on first run.
-const { app, BrowserWindow, Menu, Tray, shell, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, Tray, shell, ipcMain, dialog, Notification, net } = require('electron');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -10,6 +10,7 @@ const { createNativeCredentialStore } = require('./secure-credentials');
 const { normalizeOrigin, normalizeServerUrl } = require('./server-url');
 const { readBoundedJson } = require('./bounded-json');
 const { createDesktopUpdater } = require('./desktop-updater');
+const { createDesktopNotifier } = require('./desktop-notify');
 const { aerieBuild: DESKTOP_BUILD } = require('./package.json');
 
 // Optional baked-in server default. Self-hosters can ship a build that points
@@ -45,6 +46,8 @@ let tray = null;
 let syncEngine = null;
 let nativeCredentials = null;
 let desktopUpdater = null;
+// Address of the page that could not be opened while the connect page explains it.
+let unreachableUrl = '';
 let pendingDeepLink = process.argv.find(arg => typeof arg === 'string' && arg.startsWith('aerie://')) || null;
 
 function pairingLink(argv) {
@@ -126,10 +129,48 @@ function safeExternal(url) {
   catch { return false; }
 }
 
+function focusWindow() {
+  if (!win) { createWindow(); return; }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+// Electron leaves an empty window when a page cannot be loaded. Show the
+// connect page instead; it explains the problem and keeps trying.
+function showUnreachable(url) {
+  try {
+    const configured = loadConfig().url || DEFAULT_URL || '';
+    if (!win || !configured || normalizeOrigin(url) !== normalizeOrigin(configured)) return;
+    // A failed download has no page to go back to; reopen the app itself.
+    unreachableUrl = new URL(url).pathname.startsWith('/api/') ? configured : url;
+    loadPage(CONFIG_URL);
+  } catch { /* not a server page */ }
+}
+
+// Failed loads are handled by did-fail-load, so the rejection is not news.
+function loadPage(url) {
+  win.loadURL(url).catch(() => {});
+}
+
+async function retryUnreachable() {
+  const target = unreachableUrl;
+  if (!target) return false;
+  try {
+    const response = await net.fetch(`${normalizeOrigin(target)}/api/health`, {
+      cache: 'no-store', signal: AbortSignal.timeout(5000),
+    });
+    response.body?.cancel().catch(() => {});
+    if (!response.ok || !win || unreachableUrl !== target) return false;
+  } catch { return false; }
+  loadPage(target);
+  return true;
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360, height: 880, minWidth: 900, minHeight: 600,
-    backgroundColor: '#0a0a0f',
+    backgroundColor: '#13100E',
     autoHideMenuBar: true,
     title: 'Aerie',
     icon: path.join(__dirname, 'build', 'icon.png'),
@@ -144,9 +185,18 @@ function createWindow() {
     },
   });
 
+  win.webContents.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
+    // -3 is an aborted load: a download, or a newer navigation took over.
+    if (isMainFrame && code !== -3) showUnreachable(url);
+  });
+  win.webContents.on('did-navigate', (_event, url, status) => {
+    // A proxy answers with these while Aerie itself is down or restarting.
+    if (status >= 502 && status <= 530) showUnreachable(url);
+    else if (!isConfigPage(url)) unreachableUrl = '';
+  });
+
   const cfg = loadConfig();
-  if (cfg.url) win.loadURL(cfg.url);
-  else win.loadURL(CONFIG_URL);
+  loadPage(cfg.url || CONFIG_URL);
 
   // Grant media (microphone) permission requests so in-app voice/dictation works.
   win.webContents.session.setPermissionRequestHandler((wc, permission, cb) => {
@@ -155,14 +205,14 @@ function createWindow() {
       const configured = loadConfig().url || DEFAULT_URL || '';
       trusted = !!configured && normalizeOrigin(wc.getURL()) === normalizeOrigin(configured);
     } catch { /* deny below */ }
-    cb(trusted && ['media', 'audioCapture', 'mediaKeySystem', 'fullscreen'].includes(permission));
+    cb(trusted && ['media', 'audioCapture', 'mediaKeySystem', 'fullscreen', 'clipboard-sanitized-write'].includes(permission));
   });
   try {
     win.webContents.session.setPermissionCheckHandler((wc, permission) => {
       try {
         const configured = loadConfig().url || DEFAULT_URL || '';
         return !!configured && normalizeOrigin(wc.getURL()) === normalizeOrigin(configured)
-          && ['media', 'audioCapture'].includes(permission);
+          && ['media', 'audioCapture', 'clipboard-sanitized-write'].includes(permission);
       } catch { return false; }
     });
   } catch { /* older electron */ }
@@ -188,7 +238,10 @@ function createWindow() {
 }
 
 function showConfig() {
-  if (win) win.loadURL(CONFIG_URL);
+  // Loading the page that is already open does not restart it.
+  if (!win || isConfigPage(win.webContents.getURL())) return;
+  unreachableUrl = '';
+  loadPage(CONFIG_URL);
 }
 
 function connectTo(url) {
@@ -201,7 +254,8 @@ function connectTo(url) {
   let sameOrigin = false;
   try { sameOrigin = !!previous && normalizeOrigin(previous) === normalizeOrigin(u); } catch { /* clear below */ }
   if (previous && !sameOrigin) syncEngine?.setAuth?.('', u);
-  if (win) win.loadURL(u);
+  unreachableUrl = '';
+  if (win) loadPage(u);
 }
 
 ipcMain.handle('cloudbox:setUrl', (e, url) => {
@@ -212,6 +266,22 @@ ipcMain.handle('cloudbox:getUrl', e => {
   if (!isLocalConfigIpc(e)) throw new Error('untrusted_config_ipc_origin');
   return loadConfig().url || DEFAULT_URL || '';
 });
+ipcMain.handle('cloudbox:unreachable', e => {
+  if (!isLocalConfigIpc(e)) throw new Error('untrusted_config_ipc_origin');
+  return !!unreachableUrl;
+});
+ipcMain.handle('cloudbox:retry', e => {
+  if (!isLocalConfigIpc(e)) throw new Error('untrusted_config_ipc_origin');
+  return retryUnreachable();
+});
+// Push items from the web page → native notification while the window is away.
+const desktopNotifier = createDesktopNotifier({
+  Notification,
+  getWindow: () => win,
+  createWindow: () => { createWindow(); return win; },
+  icon: path.join(__dirname, 'build', 'icon.png'),
+});
+ipcMain.handle('notify:show', (e, item) => { nativeOrigin(e); return desktopNotifier.show(item); });
 ipcMain.handle('sync:list', e => { nativeOrigin(e); return syncEngine.list(); });
 ipcMain.handle('sync:add', e => { nativeOrigin(e); return syncEngine.add(); });
 ipcMain.handle('sync:addFromServer', (e, base) => { nativeOrigin(e); return syncEngine.addFromServer(base); });
@@ -284,7 +354,7 @@ function updateProgress(progress) {
 function buildMenu() {
   const template = [
     { label: 'Aerie', submenu: [
-      { label: 'Home', click: () => { const c = loadConfig(); if (win && c.url) win.loadURL(c.url); } },
+      { label: 'Home', click: () => { const c = loadConfig(); if (win && c.url) loadPage(c.url); } },
       { label: 'Change Server…', click: showConfig },
       { type: 'separator' },
       { label: 'Reload', role: 'reload' },
@@ -308,13 +378,13 @@ function buildTray() {
     tray = new Tray(path.join(__dirname, 'build', 'icon.png'));
     tray.setToolTip('Aerie');
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Open Aerie', click: () => { if (!win) createWindow(); else win.show(); } },
+      { label: 'Open Aerie', click: focusWindow },
       { label: 'Check for Updates…', click: () => desktopUpdater?.checkAndPrompt?.(true) },
-      { label: 'Change Server…', click: () => { if (!win) createWindow(); showConfig(); } },
+      { label: 'Change Server…', click: () => { focusWindow(); showConfig(); } },
       { type: 'separator' },
       { label: 'Quit', role: 'quit' },
     ]));
-    tray.on('click', () => { if (!win) createWindow(); else win.show(); });
+    tray.on('click', focusWindow);
   } catch { /* tray optional */ }
 }
 
@@ -332,6 +402,8 @@ else {
     else if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(async () => {
+    // Windows only shows toasts for an app with an AppUserModelID (the installer's shortcut uses appId).
+    if (process.platform === 'win32') { try { app.setAppUserModelId('app.aerie.desktop'); } catch { /* best effort */ } }
     nativeCredentials = createNativeCredentialStore();
     const serverUrl = loadConfig().url || DEFAULT_URL || '';
     if (serverUrl) {

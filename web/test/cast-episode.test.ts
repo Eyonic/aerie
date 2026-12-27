@@ -4,8 +4,7 @@ import {
   episodeProgressSnapshot,
   episodeResumeSeconds,
   isFinishedCastState,
-  transitionCastEpisode,
-} from '../src/lib/cast-episode';
+  transitionCastEpisode, castTotalSeconds } from '../src/lib/cast-episode';
 
 describe('Cast episode transitions', () => {
   it('uses meaningful saved positions but restarts completed episodes', () => {
@@ -53,5 +52,13 @@ describe('Cast episode transitions', () => {
     if (result.ok === false) {
       expect(result.error).toBeInstanceOf(Error);
     }
+  });
+});
+
+describe('castTotalSeconds', () => {
+  it('never takes the starting place for the end when the device does not know the length', () => {
+    for (const unknown of [null, undefined, 0, NaN]) expect(castTotalSeconds(unknown, 1200, 7200 * 1e7)).toBe(7200);
+    expect(castTotalSeconds(6000, 1200, 7200 * 1e7)).toBe(7200);
+    expect(castTotalSeconds(5400, 0)).toBe(5400);
   });
 });

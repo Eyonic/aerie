@@ -73,6 +73,9 @@ mock.module(new URL('../src/lib/db.js', import.meta.url).href, {
     getSetting: (_key: string, fallback = '') => fallback,
   },
 });
+mock.module(new URL('../src/services/push.js', import.meta.url).href, {
+  namedExports: { startPushTicker: () => undefined, stopPushTicker: () => undefined },
+});
 mock.module(new URL('../src/services/monitoring.js', import.meta.url).href, {
   namedExports: {
     serviceStatuses: async () => {
@@ -97,6 +100,9 @@ mock.module(new URL('../src/services/jellyseerr.js', import.meta.url).href, {
 });
 mock.module(new URL('../src/services/lidarr.js', import.meta.url).href, {
   namedExports: { configured: () => false },
+});
+mock.module(new URL('../src/services/audiobookbay.js', import.meta.url).href, {
+  namedExports: { requestsConfigured: () => false },
 });
 mock.module(new URL('../src/services/ai.js', import.meta.url).href, {
   namedExports: {
@@ -145,8 +151,22 @@ mock.module(new URL('../src/services/automations.js', import.meta.url).href, {
     recordAutomationRun: (id: string) => completed.push(id),
   },
 });
+mock.module(new URL('../src/services/audiobook-catalog.js', import.meta.url).href, {
+  namedExports: { syncCatalog: async () => undefined },
+});
+const pushes: any[][] = [];
+let readySweeps = 0;
+mock.module(new URL('../src/services/ntfy.js', import.meta.url).href, {
+  namedExports: { push: async (...args: any[]) => { pushes.push(args); return true; }, configured: () => true },
+});
+mock.module(new URL('../src/services/request-ready.js', import.meta.url).href, {
+  namedExports: { notifyReadyRequests: async () => { readySweeps += 1; return 0; } },
+});
 mock.module(new URL('../src/lib/durable-schedule.js', import.meta.url).href, {
   namedExports: { createDurableScheduleStore: () => fakeScheduleStore },
+});
+mock.module(new URL('../src/services/photo-ai.js', import.meta.url).href, {
+  namedExports: { tick: () => undefined, sweepCaches: () => undefined, stop: () => undefined },
 });
 
 const { schedulerTestApi, startScheduler, stopScheduler } = await import('../src/services/scheduler.js');
@@ -163,6 +183,8 @@ function reset() {
   holdRecoveryBundle = false;
   signalRecoveryBundleStarted = null;
   rejectRecoveryBundle = null;
+  pushes.length = 0;
+  readySweeps = 0;
   schedulerTestApi.reset();
 }
 
@@ -195,7 +217,7 @@ test('enabled built-in tasks record exactly one completion after real executor w
 
   assert.equal(serviceChecks, 1);
   assert.equal(systemChecks, 1);
-  assert.equal(aiChecks, 1);
+  assert.equal(aiChecks, 0, 'the sweep no longer gates on AI: audiobook picks work without it');
   assert.equal(snapshotSweeps, 1);
   assert.equal(recoveryBundles, 1);
   assert.deepEqual(completed, [
@@ -251,3 +273,33 @@ test('graceful stop aborts a running backup and immediately releases its durable
 });
 
 test.after(() => mock.reset());
+
+test('request-ready notifications run only when enabled and record one run', async () => {
+  await schedulerTestApi.requestReadyAlerts();
+  assert.equal(readySweeps, 0);
+  enabled.add('request-ready-alerts');
+  await schedulerTestApi.requestReadyAlerts();
+  assert.equal(readySweeps, 1);
+  assert.deepEqual(completed, ['request-ready-alerts']);
+});
+
+test('admin alerts are also pushed off-app (ntfy) on an alert transition', async () => {
+  enabled.add('nightly-recovery-bundle');
+  holdRecoveryBundle = false;
+  // A failing bundle reports through notifyAdmins + ntfy.
+  const original = schedulerTestApi.maybeNightlyBackup;
+  scheduleState = null;
+  recoveryBundles = 0;
+  const failing = async () => {
+    holdRecoveryBundle = true;
+    const started = new Promise<void>(resolve => { signalRecoveryBundleStarted = resolve; });
+    const task = original(new Date(2026, 6, 22, 3, 0, 0));
+    await started;
+    rejectRecoveryBundle?.(new Error('disk_on_fire'));
+    return task;
+  };
+  assert.equal(await failing(), false);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0][0], 'Aerie: Backup failed');
+  assert.equal(pushes[0][2], 'error');
+});

@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 
 import androidx.annotation.Nullable;
@@ -28,6 +29,7 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 
@@ -40,6 +42,7 @@ import android.support.v4.media.session.PlaybackStateCompat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -59,6 +62,9 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
     private static final String CHANNEL = "aerie_car_playback";
     private static final int NOTIFICATION_ID = 8;
     private static final long PROGRESS_INTERVAL_MS = 15_000;
+    private static final long KEEP_UNSENT_PROGRESS_MS = 10 * 60_000;
+    private static final long RECOVERY_LIMIT_MS = 10 * 60_000;
+    private static final String NO_CONNECTION = "No connection. Press play to try again";
 
     private static final String ACTION_PLAY = BuildConfig.APPLICATION_ID + ".car.PLAY";
     private static final String ACTION_PAUSE = BuildConfig.APPLICATION_ID + ".car.PAUSE";
@@ -74,6 +80,14 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
     private MediaSessionCompat session;
     private DefaultHttpDataSource.Factory httpFactory;
     private boolean foreground;
+    /** Latest position per item that has not reached the server; guarded by itself. */
+    private final Map<String, long[]> unsentProgress = new LinkedHashMap<>();
+    private boolean progressFlushQueued;
+    private boolean recovering;
+    private long recoveryStartedAt;
+    private int recoveryAttempts;
+
+    private final Runnable recoveryTick = () -> io.execute(this::reconnectForRecovery);
 
     private final Runnable progressTick = new Runnable() {
         @Override public void run() {
@@ -108,6 +122,7 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
         player.setWakeMode(C.WAKE_MODE_LOCAL);
         player.addListener(new Player.Listener() {
             @Override public void onEvents(Player ignored, Player.Events events) {
+                if (player.getPlaybackState() == Player.STATE_READY || !player.getPlayWhenReady()) stopRecovery();
                 publishState();
                 renderNotification();
                 if (player.isPlaying()) {
@@ -128,7 +143,12 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
             @Override public void onPlayerError(PlaybackException error) {
                 main.removeCallbacks(progressTick);
                 reportProgress(player.getCurrentMediaItemIndex(), player.getCurrentPosition());
-                setError("Playback stopped — check Aerie's connection");
+                boolean connection = isConnectionProblem(error);
+                if (connection && player.getPlayWhenReady()) scheduleRecovery();
+                else {
+                    stopRecovery();
+                    setError(connection ? NO_CONNECTION : "This audio can't be played");
+                }
             }
         });
 
@@ -138,13 +158,8 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
                 | MediaSessionCompat.FLAG_HANDLES_QUEUE_COMMANDS);
         session.setCallback(new MediaSessionCompat.Callback() {
             @Override public void onPlay() {
-                if (player.getMediaItemCount() > 0) {
-                    if (player.getPlaybackState() == Player.STATE_ENDED) {
-                        player.seekTo(0, 0);
-                        player.prepare();
-                    }
-                    player.play();
-                } else loadDefault(true);
+                if (player.getMediaItemCount() > 0) resumePlayback();
+                else loadDefault(true);
             }
             @Override public void onPrepare() {
                 if (player.getMediaItemCount() > 0) player.prepare();
@@ -153,16 +168,16 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
             @Override public void onPause() { player.pause(); }
             @Override public void onStop() { stopPlayback(); }
             @Override public void onSeekTo(long pos) { player.seekTo(Math.max(0, pos)); }
-            @Override public void onSkipToNext() { if (player.hasNextMediaItem()) player.seekToNextMediaItem(); }
+            @Override public void onSkipToNext() { if (player.hasNextMediaItem()) skipTo(player.getNextMediaItemIndex()); }
             @Override public void onSkipToPrevious() {
-                if (player.getCurrentPosition() > 10_000) player.seekTo(0);
-                else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem();
+                boolean restart = player.getCurrentPosition() > 10_000 || !player.hasPreviousMediaItem();
+                skipTo(restart ? player.getCurrentMediaItemIndex() : player.getPreviousMediaItemIndex());
             }
             @Override public void onFastForward() { player.seekTo(player.getCurrentPosition() + 30_000); }
             @Override public void onRewind() { player.seekTo(Math.max(0, player.getCurrentPosition() - 30_000)); }
             @Override public void onSkipToQueueItem(long id) {
                 int index = (int) id;
-                if (index >= 0 && index < player.getMediaItemCount()) player.seekTo(index, 0);
+                if (index >= 0 && index < player.getMediaItemCount()) skipTo(index);
             }
             @Override public void onPlayFromMediaId(String mediaId, Bundle extras) { loadAndPlay(mediaId); }
             @Override public void onPrepareFromMediaId(String mediaId, Bundle extras) { load(mediaId, false); }
@@ -229,7 +244,7 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
                 for (CarCatalogClient.Item item : catalog.browse(parent)) items.add(browserItem(item));
             } catch (Exception e) {
                 succeeded = false;
-                setError("Can't reach your Aerie server");
+                setBrowseError("Can't reach your Aerie server");
             }
             List<MediaBrowserCompat.MediaItem> delivered = succeeded ? items : null;
             main.post(() -> result.sendResult(delivered));
@@ -251,7 +266,7 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
                 for (CarCatalogClient.Item item : catalog.search(query)) items.add(browserItem(item));
             } catch (Exception e) {
                 succeeded = false;
-                setError("Search unavailable while Aerie is offline");
+                setBrowseError("Search unavailable while Aerie is offline");
             }
             List<MediaBrowserCompat.MediaItem> delivered = succeeded ? items : null;
             main.post(() -> result.sendResult(delivered));
@@ -336,9 +351,13 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
                 List<androidx.media3.common.MediaItem> media = new ArrayList<>();
                 for (CarCatalogClient.Item item : resolved.items) media.add(playerItem(item));
                 main.post(() -> {
+                    if (io.isShutdown()) return;
                     if (media.isEmpty()) { setError("This item has no playable audio"); return; }
+                    stopRecovery();
+                    reportProgress(player.getCurrentMediaItemIndex(), player.getCurrentPosition());
+                    // Empty while the player swaps: its last position belongs to the
+                    // old queue and must not be saved as the place in the new book.
                     activeQueue.clear();
-                    activeQueue.addAll(resolved.items);
                     int start = Math.min(Math.max(0, resolved.startIndex), media.size() - 1);
                     boolean speech = "audiobook".equals(resolved.items.get(start).mediaType);
                     player.setAudioAttributes(new AudioAttributes.Builder()
@@ -346,6 +365,7 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
                             .setContentType(speech ? C.AUDIO_CONTENT_TYPE_SPEECH : C.AUDIO_CONTENT_TYPE_MUSIC)
                             .build(), true);
                     player.setMediaItems(media, start, Math.max(0, resolved.startPositionMs));
+                    activeQueue.addAll(resolved.items);
                     player.prepare();
                     publishQueue();
                     if (play) player.play();
@@ -410,7 +430,8 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
         if (player.getMediaItemCount() > 0) actions |= PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM;
         if (player.hasNextMediaItem()) actions |= PlaybackStateCompat.ACTION_SKIP_TO_NEXT;
         if (player.hasPreviousMediaItem() || player.getCurrentPosition() > 0) actions |= PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS;
-        int state = player.isPlaying() ? PlaybackStateCompat.STATE_PLAYING
+        int state = recovering ? PlaybackStateCompat.STATE_BUFFERING
+                : player.isPlaying() ? PlaybackStateCompat.STATE_PLAYING
                 : player.getPlaybackState() == Player.STATE_BUFFERING ? PlaybackStateCompat.STATE_BUFFERING
                 : player.getPlaybackState() == Player.STATE_ENDED ? PlaybackStateCompat.STATE_STOPPED
                 : player.getMediaItemCount() > 0 ? PlaybackStateCompat.STATE_PAUSED
@@ -428,6 +449,82 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
         session.setPlaybackState(playback.build());
     }
 
+    private void resumePlayback() {
+        if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0, 0);
+        player.play();
+        if (player.getPlaybackState() != Player.STATE_IDLE) return;
+        if (player.getPlayerError() == null) { player.prepare(); return; }
+        // Play after a failure is the driver's "try again": do it at once.
+        beginRecovery();
+        main.removeCallbacks(recoveryTick);
+        main.post(recoveryTick);
+        publishState();
+    }
+
+    private void skipTo(int index) {
+        player.seekTo(index, 0);
+        if (!recovering && player.getPlaybackState() == Player.STATE_IDLE) resumePlayback();
+    }
+
+    private static boolean isConnectionProblem(PlaybackException error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                int status = ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
+                return status == 401 || status == 408 || status == 429 || status >= 500;
+            }
+        }
+        return error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                || error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                || error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
+    }
+
+    private void beginRecovery() {
+        recovering = true;
+        recoveryStartedAt = SystemClock.elapsedRealtime();
+        recoveryAttempts = 0;
+    }
+
+    private void stopRecovery() {
+        recovering = false;
+        main.removeCallbacks(recoveryTick);
+    }
+
+    /** Tunnels and dead spots end by themselves: keep trying for a while instead
+     * of asking the driver to press something. */
+    private void scheduleRecovery() {
+        if (!recovering) beginRecovery();
+        if (SystemClock.elapsedRealtime() - recoveryStartedAt > RECOVERY_LIMIT_MS) {
+            stopRecovery();
+            player.pause();
+            setError(NO_CONNECTION);
+            return;
+        }
+        main.removeCallbacks(recoveryTick);
+        main.postDelayed(recoveryTick, Math.min(30_000L, 2_000L << Math.min(recoveryAttempts++, 4)));
+        publishState();
+    }
+
+    private void reconnectForRecovery() {
+        boolean reached = false;
+        try {
+            catalog.reconnect();
+            refreshStreamCredentials();
+            reached = true;
+        } catch (Exception ignored) { /* still without a connection */ }
+        final boolean online = reached;
+        main.post(() -> {
+            if (!recovering || activeQueue.isEmpty()) return;
+            if (!online) { scheduleRecovery(); return; }
+            // Built again because the address can differ now: playback that began
+            // on the home network continues over mobile data.
+            List<androidx.media3.common.MediaItem> media = new ArrayList<>();
+            for (CarCatalogClient.Item item : activeQueue) media.add(playerItem(item));
+            int index = Math.min(Math.max(0, player.getCurrentMediaItemIndex()), media.size() - 1);
+            player.setMediaItems(media, index, Math.max(0, player.getCurrentPosition()));
+            player.prepare();
+        });
+    }
+
     private void setConnecting() {
         main.post(() -> session.setPlaybackState(new PlaybackStateCompat.Builder()
                 .setActions(PlaybackStateCompat.ACTION_STOP)
@@ -435,10 +532,22 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
     }
 
     private void setError(String message) {
-        main.post(() -> session.setPlaybackState(new PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID | PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH)
-                .setErrorMessage(PlaybackStateCompat.ERROR_CODE_APP_ERROR, message)
-                .setState(PlaybackStateCompat.STATE_ERROR, 0, 0f).build()));
+        main.post(() -> {
+            session.setPlaybackState(new PlaybackStateCompat.Builder()
+                    .setActions(PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE
+                            | PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_STOP
+                            | PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID | PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH)
+                    .setErrorMessage(PlaybackStateCompat.ERROR_CODE_APP_ERROR, message)
+                    .setState(PlaybackStateCompat.STATE_ERROR, 0, 0f).build());
+            // A failed choice does not stop what was already playing: give its
+            // controls back once the message has been readable.
+            main.postDelayed(() -> { if (player.isPlaying()) publishState(); }, 5_000);
+        });
+    }
+
+    /** A list that cannot load must not take the controls away from playing audio. */
+    private void setBrowseError(String message) {
+        main.post(() -> { if (activeQueue.isEmpty()) setError(message); });
     }
 
     private void setAuthenticationRequired() {
@@ -472,10 +581,34 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
         }
         final long total = duration;
         final long position = item.progressOffsetMs + Math.max(0, itemPositionMs);
-        io.execute(() -> {
-            catalog.reportProgress(item.progressId, position, total);
-            refreshStreamCredentials();
-        });
+        if (item.progressId.isEmpty()) return;
+        synchronized (unsentProgress) {
+            unsentProgress.put(item.progressId, new long[] { position, total, SystemClock.elapsedRealtime() });
+            // One waiting job is enough: without a connection each takes seconds
+            // and a pile of them would hold up browsing.
+            if (progressFlushQueued) return;
+            progressFlushQueued = true;
+        }
+        io.execute(this::flushProgress);
+    }
+
+    private void flushProgress() {
+        Map<String, long[]> batch;
+        synchronized (unsentProgress) {
+            progressFlushQueued = false;
+            batch = new LinkedHashMap<>(unsentProgress);
+        }
+        for (Map.Entry<String, long[]> entry : batch.entrySet()) {
+            long[] row = entry.getValue();
+            // Not an old place: the member may have listened on elsewhere since.
+            boolean done = SystemClock.elapsedRealtime() - row[2] > KEEP_UNSENT_PROGRESS_MS
+                    || catalog.reportProgress(entry.getKey(), row[0], row[1]);
+            if (!done) break;
+            synchronized (unsentProgress) {
+                if (unsentProgress.get(entry.getKey()) == row) unsentProgress.remove(entry.getKey());
+            }
+        }
+        refreshStreamCredentials();
     }
 
     /** DefaultHttpDataSource shares these request properties with active data
@@ -493,7 +626,7 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
         int index = player.getCurrentMediaItemIndex();
         CarCatalogClient.Item item = index >= 0 && index < activeQueue.size() ? activeQueue.get(index) : null;
         if (item == null) return;
-        boolean playing = player.isPlaying();
+        boolean playing = player.isPlaying() || recovering;
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         b.setSmallIcon(R.drawable.ic_aerie_car)
@@ -561,8 +694,12 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
 
     private void stopPlayback() {
         reportProgress(player.getCurrentMediaItemIndex(), player.getCurrentPosition());
+        stopRecovery();
+        // Otherwise a later "prepare" from the car would start playing by itself.
+        player.pause();
         player.stop();
         activeQueue.clear();
+        player.clearMediaItems();
         session.setQueue(Collections.emptyList());
         stopForeground(STOP_FOREGROUND_REMOVE);
         getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID);
@@ -573,12 +710,13 @@ public final class CarMediaService extends MediaBrowserServiceCompat {
     @Override public void onTaskRemoved(Intent rootIntent) {
         // A car playback session is independent of the WebView and intentionally
         // survives the phone UI being swiped away. Stop only when nothing plays.
-        if (!player.isPlaying()) stopSelf();
+        if (!player.isPlaying() && !recovering) stopSelf();
         super.onTaskRemoved(rootIntent);
     }
 
     @Override public void onDestroy() {
         main.removeCallbacks(progressTick);
+        stopRecovery();
         if (player != null) {
             reportProgress(player.getCurrentMediaItemIndex(), player.getCurrentPosition());
             player.release();

@@ -112,6 +112,10 @@ function normalizeTrack(value: unknown) {
   const artUrl = normalizeContinuityMediaUrl(raw.artUrl);
   const durationSec = numberInRange(raw.durationSec);
   const startAt = numberInRange(raw.startAt);
+  // Without these the receiver takes one part of a book for the whole book.
+  const timelineOffsetSec = numberInRange(raw.timelineOffsetSec);
+  const totalDurationSec = numberInRange(raw.totalDurationSec);
+  const workTitle = text(raw.workTitle);
   const cast = normalizeCast(raw.cast);
   return {
     id, title, streamUrl, kind,
@@ -119,6 +123,9 @@ function normalizeTrack(value: unknown) {
     ...(artUrl ? { artUrl } : {}),
     ...(durationSec !== undefined ? { durationSec } : {}),
     ...(startAt !== undefined ? { startAt } : {}),
+    ...(timelineOffsetSec !== undefined ? { timelineOffsetSec } : {}),
+    ...(totalDurationSec ? { totalDurationSec } : {}),
+    ...(workTitle ? { workTitle } : {}),
     ...(cast ? { cast } : {}),
   };
 }

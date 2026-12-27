@@ -1,12 +1,12 @@
 // Central typed API client. Every page uses this — no raw fetch in pages.
 import type {
   AuthResponse, User, FileListing, FileEntry, StorageUsage, DashboardData,
-  MediaItem, NativePhoto, PhotoAlbum, PhotoAlbumShare, SharedPhotoAlbum, Book, Chapter, DocMeta, AiJob, GeneratedImage,
+  MediaItem, NativePhoto, PhotoAiStatus, PhotoPerson, PhotoSearchResult, PhotoMemories, PhotoAlbum, PhotoAlbumShare, SharedPhotoAlbum, Book, Chapter, PodcastEpisode, PodcastShow, DocMeta, AiJob, GeneratedImage, ImageJob,
   Share, AccountShare, AccountSharePermission, DocVersion,
   ServiceStatus, SystemHealth, BackupStatus, BackupConfiguration, AuditEvent, Device,
-  Automation, Notification, SearchResponse, MusicResult, MusicRequest,
-  HistoryKind, HistoryEntry, HistoryStats, HouseholdInvite, AppCapabilities, TranslationCapabilities, TranslationProvider,
-} from './model';
+  Automation, Notification, PushItem, PushPrefs, PushCategory, PushDevice, SearchResponse, MusicResult, MusicRequest, BookResult, BookRequest, BookBrowse, BookSeriesView, LibraryCheck, BookPick, AutoKind, CraftApp,
+  HistoryKind, HistoryEntry, HistoryStats, HouseholdInvite, AppCapabilities, TranslationCapabilities, TranslationProvider, BookSeries } from './model';
+import { uploadFetch, checkedUploadOffset } from './upload-retry';
 import { refreshNativeAccess } from './native-device';
 import { readAuthSyncMarker } from './auth-sync';
 import type { VideoPlaybackPlan } from './video-playback-plan';
@@ -105,6 +105,80 @@ function accountSignal(external: AbortSignal | undefined, internal: AbortSignal)
   return controller.signal;
 }
 
+// An SSE stream that is only held while the tab is visible. Browsers allow six
+// HTTP/1.1 connections per origin, so a few background tabs with two streams
+// each would starve the next tab. `onResume` runs after a hidden spell so the
+// caller can refetch whatever was pushed meanwhile. `events` lists the named
+// SSE events to deliver besides plain messages.
+function visibleEventSource(url: string, onData: (data: any, event: string) => void, onResume?: () => void, events: string[] = []): () => void {
+  let account: ReturnType<typeof captureAccountGeneration>;
+  try { account = captureAccountGeneration(); } catch { return () => {}; }
+  const doc = typeof document === 'undefined' ? null : document;
+  let es: EventSource | null = null;
+  let stopped = false;
+  const close = () => { try { es?.close(); } catch { /* */ } es = null; };
+  const stop = () => {
+    stopped = true;
+    doc?.removeEventListener('visibilitychange', onVisibility);
+    account.signal.removeEventListener('abort', stop);
+    close();
+  };
+  const open = () => {
+    if (stopped || es || doc?.visibilityState === 'hidden') return;
+    try {
+      es = new EventSource(url);
+      const deliver = (event: string) => (message: { data: string }) => {
+        try { assertAccountGeneration(account.generation); onData(JSON.parse(message.data), event); }
+        catch (error) { if (error instanceof ApiAccountChangedError) stop(); }
+      };
+      es.onmessage = deliver('message');
+      for (const name of events) es.addEventListener(name, deliver(name) as (message: MessageEvent) => void);
+    } catch { /* browser without SSE */ }
+  };
+  function onVisibility() {
+    if (doc!.visibilityState === 'hidden') return close();
+    if (stopped || es) return;
+    open();
+    try { onResume?.(); } catch { /* caller refresh is best effort */ }
+  }
+  doc?.addEventListener('visibilitychange', onVisibility);
+  account.signal.addEventListener('abort', stop, { once: true });
+  open();
+  return stop;
+}
+
+// Notifications and device-fabric events share ONE stream per tab
+// (/api/events/stream, told apart by SSE event name): with a stream each, three
+// visible tabs used up all six HTTP/1.1 connections and the fourth never loaded.
+// If the stream cannot open (204 at the per-user cap, proxy error) nothing is
+// delivered and callers keep working from their regular polling.
+type LiveKind = 'notification' | 'device-fabric';
+const LIVE_KINDS: LiveKind[] = ['notification', 'device-fabric'];
+let liveStream: { generation: number; stop: () => void; listeners: Record<LiveKind, Set<(data: any) => void>>; resume: Set<() => void> } | null = null;
+
+function subscribeLive(kind: LiveKind, onData: (data: any) => void, onResume?: () => void): () => void {
+  // A stream from before an account switch stopped itself; never hand its leftovers to the new account.
+  if (liveStream && liveStream.generation !== ACCOUNT_GENERATION) { liveStream.stop(); liveStream = null; }
+  if (!liveStream) {
+    const stream = { generation: ACCOUNT_GENERATION, stop: () => {}, listeners: { notification: new Set(), 'device-fabric': new Set() } as Record<LiveKind, Set<(data: any) => void>>, resume: new Set<() => void>() };
+    stream.stop = visibleEventSource('/api/events/stream', (data, event) => {
+      const listeners = stream.listeners[event as LiveKind];
+      if (listeners) for (const listener of [...listeners]) { try { listener(data); } catch { /* one consumer must not starve the other */ } }
+    }, () => { for (const resume of [...stream.resume]) { try { resume(); } catch { /* best effort */ } } }, LIVE_KINDS);
+    liveStream = stream;
+  }
+  const stream = liveStream;
+  stream.listeners[kind].add(onData);
+  if (onResume) stream.resume.add(onResume);
+  return () => {
+    stream.listeners[kind].delete(onData);
+    if (onResume) stream.resume.delete(onResume);
+    if (LIVE_KINDS.some(item => stream.listeners[item].size)) return;
+    stream.stop();
+    if (liveStream === stream) liveStream = null;
+  };
+}
+
 export function setApiAccountScope(userId: number | null) {
   const next = Number.isSafeInteger(userId) && Number(userId) > 0 ? `user-${userId}` : 'locked';
   if (next !== ACCOUNT_SCOPE) {
@@ -120,13 +194,33 @@ export function setApiAccountScope(userId: number | null) {
     }
   } catch { /* storage can be disabled */ }
 }
+// Set while this app is signed in through its device pairing (the token names
+// the device). Only then may a new start renew by itself: after a sign-out, or
+// a password sign-in on a shared device, that would open the account of
+// whoever paired it.
+const DEVICE_SESSION_KEY = 'aerie_device_session';
+function isDeviceSession() {
+  try { return localStorage.getItem(DEVICE_SESSION_KEY) === '1'; } catch { return false; }
+}
+function isDeviceToken(t: string | null) {
+  try { return !!JSON.parse(atob(t!.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).did; } catch { return false; }
+}
 export function setToken(t: string | null) {
+  try {
+    if (isDeviceToken(t)) localStorage.setItem(DEVICE_SESSION_KEY, '1');
+    else localStorage.removeItem(DEVICE_SESSION_KEY);
+  } catch { /* storage can be disabled */ }
   // Mirror to the native app so it can restore the session across an origin hop.
   try { (window as any).CloudBoxNative?.authToken?.(t || ''); } catch { /* not in app */ }
   try { (window as any).aerieSync?.setAuth?.(t || ''); } catch { /* not in desktop */ }
   TOKEN = t;
 }
 export function getToken() { return TOKEN; }
+/** The sign-in page, carrying the current page so that signing in returns there. */
+export function signInUrl() {
+  const from = `${location.pathname}${location.search || ''}${location.hash || ''}`;
+  return from === '/' ? '/login' : `/login?from=${encodeURIComponent(from)}`;
+}
 
 async function blobSha256(blob: Blob): Promise<string | null> {
   try {
@@ -138,7 +232,7 @@ async function blobSha256(blob: Blob): Promise<string | null> {
 }
 
 class ApiError extends Error {
-  constructor(public status: number, message: string, public requestId?: string) { super(message); }
+  constructor(public status: number, message: string, public requestId?: string, public retryAfterSeconds?: number) { super(message); }
 }
 
 type AdminUserParams = Partial<Pick<User, 'username' | 'displayName' | 'email' | 'role' | 'storageQuotaBytes' | 'aiMode' | 'features'>> & { password?: string };
@@ -156,10 +250,12 @@ async function req<T>(method: string, path: string, body?: any, opts: {
   let payload: any;
   if (opts.form) { payload = opts.form; }
   else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
-  const signal = account ? accountSignal(opts.signal, account.signal) : opts.signal;
+  let signal = account ? accountSignal(opts.signal, account.signal) : opts.signal;
+  if (method === 'GET') signal = accountSignal(signal, AbortSignal.timeout(30_000));
   const res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin', signal, keepalive: opts.keepalive });
   if (account) assertAccountGeneration(account.generation);
-  if (res.status === 401 && !path.includes('/auth/')) {
+  const sessionPath = !path.includes('/auth/');
+  if (res.status === 401 && (sessionPath || (path === '/api/auth/me' && isDeviceSession()))) {
     // Paired native clients use short-lived, proof-bound sessions. Renew once
     // with the hardware/OS key before treating a 401 as a real sign-out.
     if (nativeRetry) {
@@ -170,24 +266,29 @@ async function req<T>(method: string, path: string, body?: any, opts: {
         return req<T>(method, path, body, opts, false);
       }
     }
+  }
+  if (res.status === 401 && sessionPath) {
+    const signIn = signInUrl();
     setToken(null);
     invalidateApiAccountScope();
     emitWindowEvent('aerie:auth-invalidated');
-    if (!location.pathname.startsWith('/login')) location.href = '/login';
+    if (!location.pathname.startsWith('/login')) location.href = signIn;
     throw new ApiError(401, 'unauthorized');
   }
   if (!res.ok) {
     let msg = res.statusText;
     let requestId: string | undefined;
+    let retryAfterSeconds: number | undefined;
     try {
       const j = await res.json();
       msg = j.error || msg;
       requestId = typeof j.requestId === 'string' ? j.requestId : undefined;
+      retryAfterSeconds = Number.isFinite(j.retryAfterSeconds) ? Number(j.retryAfterSeconds) : undefined;
     } catch { /* */ }
     if (res.status >= 500 && requestId) {
       msg = `${msg === 'server_error' ? 'Server error' : msg} (reference ${requestId.slice(0, 8)})`;
     }
-    throw new ApiError(res.status, msg, requestId);
+    throw new ApiError(res.status, msg, requestId, retryAfterSeconds);
   }
   if (opts.raw) return res as any;
   const ct = res.headers.get('content-type') || '';
@@ -203,12 +304,39 @@ const tokMedia = <T extends { posterUrl?: string; backdropUrl?: string; thumbUrl
   ({ ...it, posterUrl: tokUrl(it.posterUrl), backdropUrl: tokUrl(it.backdropUrl), thumbUrl: tokUrl(it.thumbUrl) });
 const tokMediaList = (arr: MediaItem[]) => (arr || []).map(tokMedia);
 export type Paged<T> = { items: T[]; total: number; offset: number; limit: number; hasMore: boolean };
-const pageQuery = (offset = 0, limit = 50, opts: { q?: string; genre?: string; sort?: string } = {}) => {
+export type BrowseOpts = { q?: string; genre?: string; sort?: string; person?: string; studio?: string; year?: string; letter?: string; unwatched?: boolean; favorites?: boolean };
+export type MediaPerson = { id: string; name: string; role?: string; type?: string; imageUrl?: string };
+export type MediaVersion = {
+  name: string; resolution?: string; videoCodec?: string; container?: string; sizeBytes?: number; path?: string;
+  audio: { lang?: string; codec?: string; channels?: number; title?: string }[]; subs: { lang?: string; codec?: string; title?: string }[];
+};
+export type MediaDetailExtras = {
+  people: MediaPerson[]; studios: { id: string; name: string }[]; officialRating?: string; tagline?: string; premiereDate?: string;
+  trailerUrl?: string; versions: MediaVersion[]; favorite: boolean; collection: { id: string; name: string; items: MediaItem[] } | null;
+};
+const pageQuery = (offset = 0, limit = 50, opts: BrowseOpts = {}) => {
   const p = new URLSearchParams({ paged: '1', offset: String(offset), limit: String(limit) });
   if (opts.q) p.set('q', opts.q); if (opts.genre && opts.genre !== 'all') p.set('genre', opts.genre); if (opts.sort) p.set('sort', opts.sort);
+  if (opts.person) p.set('person', opts.person); if (opts.studio) p.set('studio', opts.studio); if (opts.year) p.set('year', opts.year);
+  if (opts.letter) p.set('letter', opts.letter); if (opts.unwatched) p.set('unwatched', '1'); if (opts.favorites) p.set('favorites', '1');
   return p.toString();
 };
 const tokPage = (p: Paged<MediaItem>) => ({ ...p, items: tokMediaList(p.items) });
+
+// ---- Cast devices on the network of this phone (Android app only, lib/local-cast.ts) ----
+/** The subtitles the viewer has on. The server finds the same language in another episode. */
+export type CastSubtitle = { index: number; lang?: string; forced?: boolean };
+export type CastSourceRequest = { positionSec: number } & (
+  | { kind: 'video'; itemId: string; stereoId?: string; subtitle?: CastSubtitle }
+  | { kind: 'audio'; source: 'jellyfin' | 'audiobookshelf'; itemId: string; fileId?: string });
+export type CastSource = {
+  url: string; contentType: string; title: string; subtitle?: string; imageUrl?: string;
+  startTime: number; canSeek: boolean; offset: number; durationSec?: number; token: string;
+  captions?: { url: string; name: string; lang?: string };
+};
+type CastTarget = { ip: string; name: string; kind?: 'tv' | 'speaker' };
+const localCast = () => import('./local-cast').then(module => module.localCast);
+const isLocalCast = (ip: string) => ip.startsWith('local:');
 
 export const api = {
   // Protected media uses the same-origin HttpOnly session cookie.
@@ -221,6 +349,8 @@ export const api = {
   },
 
   jobs: {
+    retry: (id: string) => req('POST', `/api/jobs/${encodeURIComponent(id)}/retry`),
+    acknowledge: (id: string) => req('POST', `/api/jobs/${encodeURIComponent(id)}/acknowledge`),
     list: (limit = 100) => req<{ items: { id: string; type: string; status: string; prompt?: string; progress: number; error?: string; createdAt: string; finishedAt?: string; result?: any }[]; active: number }>('GET', `/api/jobs?limit=${limit}`),
   },
 
@@ -249,13 +379,13 @@ export const api = {
   },
 
   // ---- dashboard ----
-  dashboard: () => req<DashboardData>('GET', '/api/dashboard')
+  dashboard: () => req<DashboardData>('GET', '/api/dashboard?summary=1')
     .then(d => d ? { ...d, continueWatching: tokMediaList(d.continueWatching) } : d),
   capabilities: () => req<AppCapabilities>('GET', '/api/capabilities'),
 
   // ---- history ----
   history: {
-    beat: (params: { kind: HistoryKind; itemId: string; title: string; subtitle?: string; imageUrl?: string; positionSec?: number; durationSec?: number }) =>
+    beat: (params: { kind: HistoryKind; itemId: string; title: string; subtitle?: string; imageUrl?: string; positionSec?: number; durationSec?: number; playedSec?: number }) =>
       req<{ ok: boolean }>('POST', '/api/history/beat', params),
     list: (kind?: string) => req<{ entries: HistoryEntry[] }>('GET', `/api/history${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`),
     stats: () => req<HistoryStats>('GET', '/api/history/stats'),
@@ -263,12 +393,13 @@ export const api = {
 
   // ---- files ----
   files: {
-    list: (path = '/', sort = 'name', dir = 'asc') => req<FileListing>('GET', `/api/files/list?path=${encodeURIComponent(path)}&sort=${sort}&dir=${dir}`),
+    entry: (path: string) => req<FileEntry>('GET', `/api/files/entry?path=${encodeURIComponent(path)}`),
+    list: (path = '/', sort = 'name', dir = 'asc', page?: { offset: number; limit: number; query?: string }) => req<FileListing>('GET', `/api/files/list?path=${encodeURIComponent(path)}&sort=${sort}&dir=${dir}${page ? `&offset=${page.offset}&limit=${page.limit}&q=${encodeURIComponent(page.query || '')}` : ''}`),
     recent: (limit = 24) => req<FileEntry[]>('GET', `/api/files/recent?limit=${limit}`),
     starred: () => req<FileEntry[]>('GET', '/api/files/starred'),
     star: (path: string, starred: boolean) => req('POST', '/api/files/star', { path, starred }),
     usage: () => req<StorageUsage>('GET', '/api/files/usage'),
-    mkdir: (path: string, name: string) => req('POST', '/api/files/mkdir', { path, name }),
+    mkdir: (path: string, name: string, opts?: { existOk?: boolean }) => req('POST', '/api/files/mkdir', { path, name, ...(opts?.existOk ? { existOk: true } : {}) }),
     rename: (path: string, newName: string) => req<{ path: string }>('POST', '/api/files/rename', { path, newName }),
     move: (paths: string[], toDir: string) => req('POST', '/api/files/move', { paths, toDir }),
     copy: (paths: string[], toDir: string) => req('POST', '/api/files/copy', { paths, toDir }),
@@ -281,6 +412,10 @@ export const api = {
     saveContent: (path: string, content: string, revision?: string) => req<{ ok: boolean; revision: string; versionId?: string }>('POST', '/api/files/content', { path, content, revision }),
     create: (path: string, name: string, content = '') => req<{ path: string }>('POST', '/api/files/create', { path, name, content }),
     rawUrl: (path: string, download = false) => api.url(`/api/files/raw?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`),
+    downloadLink: (path: string) => req<{ url: string; filename: string; sizeBytes: number; expiresInSec: number }>('POST', '/api/files/download-link', { path }),
+    downloadCopy: (name: string, blob: Blob) => req<{ url: string; filename: string; sizeBytes: number }>('POST', `/api/files/download-copy?name=${encodeURIComponent(name)}`, undefined,
+      // Neutral type: the server must not parse an exported .json as a request body.
+      { form: new Blob([blob], { type: 'application/octet-stream' }) as any }),
     thumbUrl: (path: string) => api.url(`/api/files/thumb?path=${encodeURIComponent(path)}`),
     videoThumbUrl: (path: string) => api.url(`/api/files/thumb?path=${encodeURIComponent(path)}&videoFrame=1`),
     versions: (path: string) => req<any[]>('GET', `/api/files/versions?path=${encodeURIComponent(path)}`),
@@ -300,6 +435,7 @@ export const api = {
           assertAccountGeneration(uploadAccount.generation);
           localStorage.setItem(resumeKey, init.uploadId); let offset = init.offset;
           try {
+            let stalls = 0;
             const chunkSize = 8 * 1024 * 1024;
             while (offset < file.size) {
               const chunk = file.slice(offset, Math.min(file.size, offset + chunkSize));
@@ -308,18 +444,24 @@ export const api = {
               assertAccountGeneration(uploadAccount.generation);
               if (chunkHash) headers['X-Chunk-SHA256'] = chunkHash;
               if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
-              const response = await fetch(`/api/files/upload-resumable/${init.uploadId}`, { method: 'PATCH', headers, body: chunk, signal: uploadSignal, credentials: 'same-origin' });
+              const response = await uploadFetch(`/api/files/upload-resumable/${init.uploadId}`, { method: 'PATCH', headers, body: chunk, credentials: 'same-origin' }, uploadSignal);
               assertAccountGeneration(uploadAccount.generation);
               if (response.status === 409) {
                 const state = await response.json();
                 assertAccountGeneration(uploadAccount.generation);
-                offset = Number(state.offset) || 0;
+                const next = checkedUploadOffset(state.offset, offset, file.size);
+                stalls = next === offset ? stalls + 1 : 0;
+                if (stalls >= 3) throw new Error('Upload is not advancing. Retry to reconcile the upload.');
+                offset = next;
                 continue;
               }
               if (!response.ok) throw new Error(`upload_failed_${response.status}`);
               const state = await response.json();
               assertAccountGeneration(uploadAccount.generation);
-              offset = Number(state.offset) || offset + chunk.size;
+              const next = checkedUploadOffset(state.offset, offset, file.size);
+              stalls = next === offset ? stalls + 1 : 0;
+              if (stalls >= 3) throw new Error('Upload is not advancing. Retry to reconcile the upload.');
+              offset = next;
               onProgress?.(Math.round(((finished + offset) / total) * 100));
             }
             const done = await req<{ saved: string[] }>('POST', `/api/files/upload-resumable/${init.uploadId}/complete`, undefined, { signal: uploadSignal });
@@ -389,16 +531,25 @@ export const api = {
     albums: (limit?: number) => req<MediaItem[]>('GET', `/api/media/music/albums${limit ? `?limit=${limit}` : ''}`).then(tokMediaList),
     artists: (limit?: number) => req<MediaItem[]>('GET', `/api/media/music/artists${limit ? `?limit=${limit}` : ''}`).then(tokMediaList),
     songs: (limit?: number) => req<MediaItem[]>('GET', `/api/media/music/songs${limit ? `?limit=${limit}` : ''}`).then(tokMediaList),
-    moviesPage: (offset = 0, limit = 50, opts: { q?: string; genre?: string; sort?: string } = {}) => req<Paged<MediaItem>>('GET', `/api/media/movies?${pageQuery(offset, limit, opts)}`).then(tokPage),
-    seriesPage: (offset = 0, limit = 50, opts: { q?: string; genre?: string; sort?: string } = {}) => req<Paged<MediaItem>>('GET', `/api/media/series?${pageQuery(offset, limit, opts)}`).then(tokPage),
+    moviesPage: (offset = 0, limit = 50, opts: BrowseOpts = {}) => req<Paged<MediaItem>>('GET', `/api/media/movies?${pageQuery(offset, limit, opts)}`).then(tokPage),
+    seriesPage: (offset = 0, limit = 50, opts: BrowseOpts = {}) => req<Paged<MediaItem>>('GET', `/api/media/series?${pageQuery(offset, limit, opts)}`).then(tokPage),
     albumsPage: (offset = 0, limit = 50, q = '') => req<Paged<MediaItem>>('GET', `/api/media/music/albums?${pageQuery(offset, limit, { q })}`).then(tokPage),
     artistsPage: (offset = 0, limit = 50, q = '') => req<Paged<MediaItem>>('GET', `/api/media/music/artists?${pageQuery(offset, limit, { q })}`).then(tokPage),
     songsPage: (offset = 0, limit = 50, q = '') => req<Paged<MediaItem>>('GET', `/api/media/music/songs?${pageQuery(offset, limit, { q })}`).then(tokPage),
+    songsByIds: (ids: string[]) => req<{ items: MediaItem[] }>('POST', '/api/media/music/songs/by-ids', { ids }).then(r => tokMediaList(r.items)),
+    recent: (kind: 'movies' | 'series' | 'albums') => req<MediaItem[]>('GET', `/api/media/recent/${kind}`).then(tokMediaList),
+    artistItems: (id: string) => req<{ albums: MediaItem[]; songs: MediaItem[] }>('GET', `/api/media/music/artists/${encodeURIComponent(id)}/items`)
+      .then(r => ({ albums: tokMediaList(r.albums), songs: tokMediaList(r.songs) })),
     genres: (type: 'movies' | 'series') => req<{ genres: string[] }>('GET', `/api/media/genres/${type}`),
     resumeVideo: () => req<MediaItem[]>('GET', '/api/media/resume/video').then(tokMediaList),
     resumeAudio: () => req<MediaItem[]>('GET', '/api/media/resume/audio').then(tokMediaList),
     item: (id: string) => req<MediaItem>('GET', `/api/media/item/${id}`).then(tokMedia),
     children: (id: string) => req<MediaItem[]>('GET', `/api/media/item/${id}/children`).then(tokMediaList),
+    detail: (id: string) => req<MediaDetailExtras>('GET', `/api/media/item/${encodeURIComponent(id)}/detail`)
+      .then(d => ({ ...d, collection: d.collection ? { ...d.collection, items: tokMediaList(d.collection.items) } : null })),
+    favorites: (limit?: number) => req<{ items: MediaItem[] }>('GET', `/api/media/favorites${limit ? `?limit=${limit}` : ''}`).then(r => tokMediaList(r.items)),
+    favoriteIds: () => req<{ ids: string[] }>('GET', '/api/media/favorites/ids').then(r => r.ids || []),
+    setFavorite: (id: string, favorite: boolean) => req<{ ok: boolean; favorite: boolean }>(favorite ? 'PUT' : 'DELETE', `/api/media/favorites/${encodeURIComponent(id)}`),
     episodes: (seriesId: string) => req<MediaItem[]>('GET', `/api/media/series/${seriesId}/episodes`).then(tokMediaList),
     streams: (id: string, sourceId?: string) => req<{ audio: any[]; subtitles: any[]; chapters?: { name: string; startSec: number; endSec?: number }[] }>(
       'GET', `/api/media/streams/${id}${sourceId ? `?source=${encodeURIComponent(sourceId)}` : ''}`,
@@ -419,14 +570,15 @@ export const api = {
     search: (q: string) => req<MediaItem[]>('GET', `/api/media/search?q=${encodeURIComponent(q)}`).then(tokMediaList),
     streamUrl: (id: string, audio = false) => api.url(`/api/media/stream/${id}${audio ? '?audio=1' : ''}`),
     offlineUrl: (id: string) => api.url(`/api/media/offline/${id}`),
-    previewUrl: (id: string, sec: number, width = 240) => api.url(`/api/media/preview/${id}?t=${Math.max(0, Math.round(sec))}&w=${width}`),
+    previewUrl: (id: string, sec: number, width = 240) => api.url(`/api/media/preview/${id}?t=${Math.max(0, Math.round(sec / 10) * 10)}&w=${width}`),
     imageUrl: (id: string, type = 'Primary') => api.url(`/api/media/image/${id}/${type}`),
     progress: (id: string, positionTicks: number, durationTicks?: number, seriesId?: string) =>
       req('POST', '/api/media/progress', { id, positionTicks, durationTicks, seriesId }),
-    setPlayed: (id: string, played: boolean, durationTicks?: number) => req('POST', '/api/media/played', { id, played, durationTicks }),
+    setPlayed: (id: string, played: boolean, durationTicks?: number, seriesId?: string) => req('POST', '/api/media/played', { id, played, durationTicks, seriesId }),
     recommendations: () => req<{ nextUp: MediaItem[]; suggestions: MediaItem[]; recentlyAdded: MediaItem[] }>('GET', '/api/media/recommendations')
       .then(r => ({ nextUp: tokMediaList(r.nextUp), suggestions: tokMediaList(r.suggestions), recentlyAdded: tokMediaList(r.recentlyAdded) })),
     similar: (id: string) => req<MediaItem[]>('GET', `/api/media/similar/${id}`).then(tokMediaList),
+    similarSongs: (id: string) => req<MediaItem[]>('GET', `/api/media/similar/${encodeURIComponent(id)}/songs`).then(tokMediaList),
     segments: (id: string) => req<{ segments: { kind: 'intro' | 'credits'; startSec: number; endSec: number; source: string }[] }>('GET', `/api/media/item/${id}/segments`),
     saveSegments: (id: string, segments: any[]) => req('PUT', `/api/media/item/${id}/segments`, { segments }),
     scanStatus: () => req<any>('GET', '/api/media/library-scan'),
@@ -478,11 +630,14 @@ export const api = {
   photos: {
     status: () => req<{ configured: boolean; native: boolean }>('GET', '/api/photos/status'),
     native: {
-      status: () => req<{ enabled: true; count: number; lastScan: string | null }>('GET', '/api/photos/native/status'),
+      item: (path: string) => req<NativePhoto>('GET', `/api/photos/native/item?path=${encodeURIComponent(path)}`),
+      status: () => req<{ enabled: true; count: number; videos?: number; lastScan: string | null }>('GET', '/api/photos/native/status'),
       scan: () => req<{ count: number }>('POST', '/api/photos/native/scan'),
       timeline: (cursor?: string, limit = 200) => req<{ items: NativePhoto[]; nextCursor: string | null }>('GET', `/api/photos/native/timeline?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
       months: () => req<{ month: string; count: number }[]>('GET', '/api/photos/native/months'),
-      geo: () => req<{ path: string; lat: number; lon: number; takenAt: string | null }[]>('GET', '/api/photos/native/geo'),
+      /** `date` is the viewer's LOCAL today (YYYY-MM-DD): the server may sit in another zone. */
+      memories: (date: string, limit = 60) => req<PhotoMemories>('GET', `/api/photos/native/memories?date=${encodeURIComponent(date)}&limit=${limit}`),
+      geo: () => req<{ path: string; lat: number; lon: number; takenAt: string | null; width?: number | null; height?: number | null; size?: number; camera?: string | null; favorite?: boolean }[]>('GET', '/api/photos/native/geo'),
       favorites: (limit = 1000) => req<{ items: NativePhoto[] }>('GET', `/api/photos/native/favorites?limit=${limit}`),
       favorite: (path: string, favorite: boolean) => req<{ path: string; favorite: boolean }>('POST', '/api/photos/native/favorite', { path, favorite }),
       albums: () => req<{ items: PhotoAlbum[] }>('GET', '/api/photos/native/albums'),
@@ -529,11 +684,27 @@ export const api = {
           xhr.send(form);
         });
       },
-      thumbUrl: (path: string) => api.url(`/api/photos/native/thumb?path=${encodeURIComponent(path)}`),
+      // Thumbnails are browser-cached for a day, so every URL carries a `v` that changes when the file is replaced.
+      version: (photo: { mtime?: number; size?: number; takenAt?: string | null }) =>
+        encodeURIComponent(photo.mtime ? `${photo.mtime}-${photo.size || 0}` : `${photo.size || 0}-${photo.takenAt || ''}`),
+      thumbUrl: (path: string, version?: string | null) => api.url(`/api/photos/native/thumb?path=${encodeURIComponent(path)}${version ? `&v=${version}` : ''}`),
       fileUrl: (path: string) => api.url(`/api/photos/native/file?path=${encodeURIComponent(path)}`),
-      sharedThumbUrl: (shareId: string, path: string) => api.url(`/api/photos/native/albums/shared/${encodeURIComponent(shareId)}/thumb?path=${encodeURIComponent(path)}`),
+      sharedThumbUrl: (shareId: string, path: string, version?: string | null) => api.url(`/api/photos/native/albums/shared/${encodeURIComponent(shareId)}/thumb?path=${encodeURIComponent(path)}${version ? `&v=${version}` : ''}`),
       sharedFileUrl: (shareId: string, path: string) => api.url(`/api/photos/native/albums/shared/${encodeURIComponent(shareId)}/file?path=${encodeURIComponent(path)}`),
       remove: (paths: string[]) => req<{ ok: true }>('DELETE', '/api/photos/native', { paths }),
+      // Content search + People (self-hosted ML; per account).
+      aiStatus: () => req<PhotoAiStatus>('GET', '/api/photos/native/ai/status'),
+      aiSettings: (patch: { search?: boolean; faces?: boolean; facesPromptDismissed?: boolean }) => req<PhotoAiStatus>('PUT', '/api/photos/native/ai/settings', patch),
+      search: (q: string, offset = 0, limit = 60, lang = '') => req<PhotoSearchResult>('GET', `/api/photos/native/search?q=${encodeURIComponent(q)}&offset=${offset}&limit=${limit}${lang ? `&lang=${encodeURIComponent(lang)}` : ''}`),
+      people: (hidden = false) => req<{ items: PhotoPerson[] }>('GET', `/api/photos/native/people${hidden ? '?hidden=1' : ''}`),
+      personPhotos: (id: string) => req<{ items: NativePhoto[] }>('GET', `/api/photos/native/people/${encodeURIComponent(id)}/photos`),
+      updatePerson: (id: string, patch: { name?: string; hidden?: boolean; coverFaceId?: number }) => req<PhotoPerson>('PATCH', `/api/photos/native/people/${encodeURIComponent(id)}`, patch),
+      mergePeople: (intoId: string, from: string[]) => req<{ moved: number }>('POST', `/api/photos/native/people/${encodeURIComponent(intoId)}/merge`, { from }),
+      removeFromPerson: (id: string, paths: string[]) => req<{ removed: number }>('POST', `/api/photos/native/people/${encodeURIComponent(id)}/remove`, { paths }),
+      photoFaces: (path: string) => req<{ items: { id: number; personId: string | null; name: string; hidden: boolean }[] }>('GET', `/api/photos/native/photo-faces?path=${encodeURIComponent(path)}`),
+      faceUrl: (faceId: number) => api.url(`/api/photos/native/faces/${faceId}/crop`),
+      videoThumbUrl: (path: string, version?: string | null) => api.url(`/api/photos/native/video-thumb?path=${encodeURIComponent(path)}${version ? `&v=${version}` : ''}`),
+      videoUrl: (path: string) => api.url(`/api/photos/native/video?path=${encodeURIComponent(path)}`),
     },
   },
 
@@ -542,13 +713,20 @@ export const api = {
     status: () => req<{ configured: boolean }>('GET', '/api/books/status'),
     audiobooks: (limit?: number) => req<Book[]>('GET', `/api/books/audiobooks${limit ? `?limit=${limit}` : ''}`),
     audiobooksPage: (offset = 0, limit = 50, q = '') => req<Paged<Book>>('GET', `/api/books/audiobooks?${pageQuery(offset, limit, { q })}`),
-    podcasts: () => req<Book[]>('GET', '/api/books/podcasts'),
-    item: (id: string) => req<Book & { chapters: Chapter[]; overview?: string }>('GET', `/api/books/item/${id}`),
+    series: (offset = 0, limit = 48, sort: 'recent' | 'name' | 'books' = 'recent') =>
+      req<{ items: BookSeries[]; total: number; seriesCount: number }>('GET', `/api/books/series?offset=${offset}&limit=${limit}&sort=${sort}`),
+    podcasts: () => req<PodcastShow[]>('GET', '/api/books/podcasts'),
+    resume: () => req<Book[]>('GET', '/api/books/resume'),
+    recent: (limit = 24) => req<Book[]>('GET', `/api/books/recent?limit=${limit}`),
+    item: (id: string) => req<Book & { chapters: Chapter[]; overview?: string; episodes?: PodcastEpisode[] }>('GET', `/api/books/item/${id}`),
     tracks: (id: string) => req<{ ino: string; index: number; title: string; durationSec: number; mimeType: string; streamUrl: string }[]>('GET', `/api/books/tracks/${id}`),
     streamUrl: (id: string) => api.url(`/api/books/stream/${id}`),
+    fileUrl: (id: string, ino: string) => api.url(`/api/books/file/${id}/${ino}`),
     trackUrl: (streamUrl: string) => api.url(streamUrl),
     coverUrl: (url: string) => api.url(url),
     progress: (id: string, currentTime: number, duration: number) => req('POST', '/api/books/progress', { id, currentTime, duration }),
+    // A short-lived link the device's own download manager can fetch: the whole book as a real file.
+    downloadLink: (id: string) => req<{ url: string; filename: string; files: number; combined: boolean; reencoded: boolean; sizeBytes: number; expiresInSec: number }>('POST', `/api/books/download-link/${encodeURIComponent(id)}`),
   },
 
   // ---- documents / spreadsheets ----
@@ -650,7 +828,8 @@ export const api = {
   // ---- ai images ----
   images: {
     status: () => req<{ available: boolean }>('GET', '/api/images/status'),
-    gallery: () => req<GeneratedImage[]>('GET', '/api/images/gallery'),
+    gallery: (offset = 0) => req<GeneratedImage[]>('GET', `/api/images/gallery${offset ? `?offset=${offset}` : ''}`),
+    active: () => req<ImageJob[]>('GET', '/api/images/active'),
     generate: (params: any) => req<{ images: GeneratedImage[] }>('POST', '/api/images/generate', params),
     edit: (params: any) => req<{ images: GeneratedImage[] }>('POST', '/api/images/edit', params),
     remove: (id: string) => req('DELETE', `/api/images/${id}`),
@@ -668,11 +847,12 @@ export const api = {
 
   // ---- requests (jellyseerr) ----
   requests: {
-    status: () => req<{ configured: boolean; online: boolean; music?: { configured: boolean; online: boolean } }>('GET', '/api/requests/status'),
+    status: () => req<{ configured: boolean; online: boolean; music?: { configured: boolean; online: boolean };
+      books?: { configured: boolean; online: boolean; live?: boolean; requests: boolean } }>('GET', '/api/requests/status'),
     list: () => req<any[]>('GET', '/api/requests'),
     search: (q: string) => req<any[]>('GET', `/api/requests/search?q=${encodeURIComponent(q)}`),
     trending: () => req<any[]>('GET', '/api/requests/trending'),
-    create: (mediaType: 'movie' | 'tv', mediaId: number, seasons?: string) => req<{ ok: boolean }>('POST', '/api/requests', { mediaType, mediaId, seasons }),
+    create: (mediaType: 'movie' | 'tv', mediaId: number, seasons?: string) => req<{ ok: boolean; already?: boolean }>('POST', '/api/requests', { mediaType, mediaId, seasons }),
     imageUrl: (posterUrl: string) => api.url(posterUrl),
     // Music requests via Lidarr
     musicSearch: (q: string) => req<MusicResult[]>('GET', `/api/requests/music/search?q=${encodeURIComponent(q)}`),
@@ -681,38 +861,82 @@ export const api = {
     // Search results carry a MusicBrainz id; trending chart entries only a name —
     // the server resolves names via Lidarr's lookup.
     requestMusic: (artist: { foreignArtistId?: string; name?: string }) => req<{ ok: boolean; name?: string; already?: boolean }>('POST', '/api/requests/music', artist),
+    // Audiobook requests via AudioBook Bay + bookarr
+    booksFeed: () => req<BookResult[]>('GET', '/api/requests/books/feed'),
+    booksSearch: (q: string) => req<BookResult[]>('GET', `/api/requests/books/search?q=${encodeURIComponent(q)}`),
+    booksBrowse: (o: { category?: string; language?: string; sort?: string; offset?: number; limit?: number } = {}) => {
+      const p = new URLSearchParams();
+      for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== '') p.set(k, String(v));
+      return req<BookBrowse>('GET', `/api/requests/books/browse?${p}`);
+    },
+    booksLibraryCheck: () => req<LibraryCheck>('GET', '/api/requests/books/library-check'),
+    booksSeries: (id: string) => req<BookSeriesView>('GET', `/api/requests/books/series/${encodeURIComponent(id)}`),
+    booksMine: () => req<BookRequest[]>('GET', '/api/requests/books/mine'),
+    requestBook: (book: Pick<BookResult, 'id' | 'title' | 'author' | 'coverUrl'>) =>
+      req<{ ok: boolean; already?: boolean; infoHash: string }>('POST', '/api/requests/books', book),
+  },
+
+  // Installed Craft creative apps (served sandboxed at /craft/<id>/)
+  craft: {
+    apps: () => req<CraftApp[]>('GET', '/api/craft/apps'),
+    state: (app: string) => req<{ data: Record<string, string> }>('GET', `/api/craft/state/${encodeURIComponent(app)}`),
+    saveState: (app: string, data: Record<string, string>) => req<{ ok: true }>('PUT', `/api/craft/state/${encodeURIComponent(app)}`, { data }),
   },
 
   autorequest: {
-    suggestions: () => req<{
+    suggestions: (signal?: AbortSignal) => req<{
       movies: any[];
       tv: any[];
       artists: { name: string; why?: string }[];
       reason?: string;
       profile?: { topGenres: string[]; topArtists: string[] };
-    }>('GET', '/api/autorequest/suggestions'),
-    run: () => req<{ requested?: { kind: string; title: string; why?: string }; capped?: boolean; none?: boolean; noHistory?: boolean }>('POST', '/api/autorequest/run'),
-    status: () => req<{ enabled: boolean; thisWeek: number; cap: number; recent: { title: string; ts: string; meta: any }[] }>('GET', '/api/autorequest/status'),
+    }>('GET', '/api/autorequest/suggestions', undefined, { signal }),
+    run: (kinds?: AutoKind[]) => req<{ requested?: { kind: string; title: string; why?: string }; capped?: boolean; none?: boolean; noHistory?: boolean }>('POST', '/api/autorequest/run', kinds ? { kinds } : undefined),
+    status: () => req<{ enabled: boolean; thisWeek: number; cap: number; kinds?: Record<AutoKind, { thisWeek: number; cap: number }>; recent: { title: string; ts: string; meta: any }[] }>('GET', '/api/autorequest/status'),
+    books: () => req<{ picks: BookPick[]; reason?: string }>('GET', '/api/autorequest/books'),
     setEnabled: (enabled: boolean) => req<{ enabled: boolean }>('POST', '/api/autorequest/enabled', { enabled }),
   },
 
-  // ---- Cast to TV (server-side Google Cast — works from the app too) ----
+  // ---- Cast to TV: devices at the server's home, and in the Android app also those on the phone's own network ----
   cast: {
-    devices: (refresh = false) => req<{ ip: string; name: string }[]>('GET', `/api/cast/devices${refresh ? '?refresh=1' : ''}`),
-    play: (ip: string, itemId: string, positionSec = 0, controllerGeneration?: string, stereoId?: string) =>
-      req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>('POST', '/api/cast/play', {
-        ip, itemId, positionSec, ...(controllerGeneration ? { controllerGeneration } : {}), ...(stereoId ? { stereoId } : {}),
+    devices: async (refresh = false): Promise<CastTarget[]> => {
+      const server = req<CastTarget[]>('GET', `/api/cast/devices${refresh ? '?refresh=1' : ''}`);
+      if (!window.CloudBoxNative?.castDiscover) return server;
+      const here = localCast().then(cast => cast.devices(refresh)).catch((): CastTarget[] => []);
+      let home: CastTarget[];
+      try { home = await server || []; }
+      catch (error) {
+        const local = error instanceof ApiAccountChangedError ? [] : await here;
+        if (!local.length) throw error;
+        return local;
+      }
+      // Only at home the server gives a list, and then it is the one that counts: do not hold it
+      // back for the search of the phone. What that finds later is there the next time.
+      const local = await (home.length ? Promise.race([here, new Promise<CastTarget[]>(resolve => { setTimeout(resolve, 500, []); })]) : here);
+      // At home both find the same device.
+      const same = (device: CastTarget) => `${device.kind || 'tv'} ${device.name.trim()}`;
+      const known = new Set(home.map(same));
+      return [...home, ...local.filter(device => !known.has(same(device)))];
+    },
+    source: (request: CastSourceRequest) => req<CastSource>('POST', '/api/cast/source', request, { signal: AbortSignal.timeout(30_000) }),
+    endSource: (token: string) => req<{ ok: boolean }>('POST', '/api/cast/source/end', { token }, { keepalive: true }),
+    play: async (ip: string, itemId: string, positionSec = 0, controllerGeneration?: string, stereoId?: string, subtitle?: CastSubtitle) =>
+      isLocalCast(ip) ? (await localCast()).play(ip, itemId, positionSec, controllerGeneration, stereoId, subtitle) : req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>('POST', '/api/cast/play', {
+        ip, itemId, positionSec, ...(controllerGeneration ? { controllerGeneration } : {}), ...(stereoId ? { stereoId } : {}), ...(subtitle ? { subtitle } : {}),
       }),
-    playAudio: (ip: string, track: { source: 'jellyfin' | 'audiobookshelf'; itemId: string; fileId?: string }, positionSec = 0,
-      controllerGeneration?: string) => req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>(
+    playAudio: async (ip: string, track: { source: 'jellyfin' | 'audiobookshelf'; itemId: string; fileId?: string }, positionSec = 0,
+      controllerGeneration?: string) => isLocalCast(ip) ? (await localCast()).playAudio(ip, track, positionSec, controllerGeneration) : req<{ ok: boolean; canSeek: boolean; offset: number; controllerGeneration: string }>(
       'POST', '/api/cast/play-audio', { ip, ...track, positionSec, ...(controllerGeneration ? { controllerGeneration } : {}) },
     ),
-    control: (ip: string, action: 'play' | 'pause' | 'stop' | 'seek' | 'quit', value?: number, controllerGeneration?: string) =>
-      req<{ ok: boolean }>('POST', '/api/cast/control', { ip, action, value, ...(controllerGeneration ? { controllerGeneration } : {}) }),
-    status: (ip: string, controllerGeneration?: string) => req<{
+    control: async (ip: string, action: 'play' | 'pause' | 'stop' | 'seek' | 'quit', value?: number, controllerGeneration?: string) =>
+      isLocalCast(ip) ? (await localCast()).control(ip, action, value, controllerGeneration) : req<{ ok: boolean }>('POST', '/api/cast/control', { ip, action, value, ...(controllerGeneration ? { controllerGeneration } : {}) }),
+    status: async (ip: string, controllerGeneration?: string) => isLocalCast(ip) ? (await localCast()).status(ip, controllerGeneration) : req<{
       active: boolean; playerState?: string; idleReason?: string; currentTime?: number; duration?: number; controllerGeneration?: string;
     }>('GET', `/api/cast/status?ip=${encodeURIComponent(ip)}${controllerGeneration ? `&controllerGeneration=${encodeURIComponent(controllerGeneration)}` : ''}`),
   },
+
+  // ---- Room speakers (lib/speakers.ts owns the typed surface) ----
+  speakers: <T = any>(method: string, path: string, body?: unknown) => req<T>(method, `/api/speakers${path}`, body),
 
   // ---- AI music generation (ace-step) ----
   musicGen: {
@@ -724,8 +948,8 @@ export const api = {
   },
 
   // ---- search ----
-  search: (q: string, kind = 'all', modified = 'any') => req<SearchResponse>('GET',
-    `/api/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&modified=${encodeURIComponent(modified)}`)
+  search: (q: string, kind = 'all', modified = 'any', signal?: AbortSignal) => req<SearchResponse>('GET',
+    `/api/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&modified=${encodeURIComponent(modified)}`, undefined, { signal })
     .then(r => ({ ...r, groups: (r.groups || []).map(g => ({ ...g, results: g.results.map(x => ({ ...x, thumbUrl: tokUrl(x.thumbUrl) })) })) })),
 
   // ---- shares ----
@@ -752,6 +976,7 @@ export const api = {
     leave: (id: string) => req<{ ok: true }>('DELETE', `/api/shares/account/${id}/leave`),
     list: (id: string, path = '', sort = 'name', dir: 'asc' | 'desc' = 'asc') =>
       req<FileListing>('GET', `/api/shares/account/${id}/list?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(sort)}&dir=${dir}`),
+    downloadLink: (id: string, path: string) => req<{ url: string; filename: string; sizeBytes: number }>('POST', `/api/shares/account/${id}/download-link`, { path }),
     rawUrl: (id: string, path = '', download = false) =>
       `/api/shares/account/${id}/raw?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`,
     thumbUrl: (id: string, path = '') =>
@@ -823,6 +1048,7 @@ export const api = {
     updateUser: (id: number, params: AdminUserParams) => req<User>('PATCH', `/api/admin/users/${id}`, params),
     deactivateUser: (id: number) => req<{ ok: boolean; disabledAt: string }>('DELETE', `/api/admin/users/${id}`),
     restoreUser: (id: number) => req<User>('POST', `/api/admin/users/${id}/restore`),
+    resetTwoFactor: (id: number) => req<User>('POST', `/api/admin/users/${id}/reset-2fa`),
     settings: () => req<any>('GET', '/api/admin/settings'),
     saveSettings: (params: any) => req('POST', '/api/admin/settings', params),
   },
@@ -842,7 +1068,7 @@ export const api = {
     services: () => req<ServiceStatus[]>('GET', '/api/monitoring/services'),
     transcoding: () => req<any>('GET', '/api/monitoring/transcoding'),
     alerts: () => req<any>('GET', '/api/monitoring/alerts'),
-    saveAlerts: (settings: { enabled: boolean; storagePct: number; cpuPct: number; memoryPct: number }) => req('POST', '/api/monitoring/alerts/settings', settings),
+    saveAlerts: (settings: Partial<{ enabled: boolean; storagePct: number; cpuPct: number; memoryPct: number }>) => req('POST', '/api/monitoring/alerts/settings', settings),
   },
   backups: {
     list: () => req<BackupStatus[]>('GET', '/api/backups'),
@@ -850,6 +1076,8 @@ export const api = {
     history: () => req<any[]>('GET', '/api/backups/history'),
     run: () => req('POST', '/api/backups/run'),
     restore: (name: string) => req<{ ok: boolean; note: string }>('POST', '/api/backups/restore', { name }),
+    pendingRestore: () => req<{ pending: { artifact: string | null; requestedAt: string | null; kind: string | null; invalid: boolean } | null }>('GET', '/api/backups/restore/pending'),
+    cancelRestore: () => req<{ ok: boolean; cancelled: string | null }>('DELETE', '/api/backups/restore/pending'),
   },
   activity: (limit = 100) => req<AuditEvent[]>('GET', `/api/activity?limit=${limit}`),
   automations: {
@@ -872,6 +1100,8 @@ export const api = {
   },
   deviceFabric: {
     presence: (params: any) => req<any>('POST', '/api/device-fabric/presence', params),
+    // keepalive: sent from pagehide, it has to outlive the closing tab.
+    offline: () => req<{ ok: boolean }>('POST', '/api/device-fabric/presence/offline', {}, { keepalive: true }),
     devices: () => req<{ currentDeviceId: string; devices: any[] }>('GET', '/api/device-fabric/devices'),
     inbox: () => req<{ deviceId: string; messages: any[] }>('GET', '/api/device-fabric/inbox'),
     send: (targetDeviceId: string, kind: string, payload: any) =>
@@ -879,21 +1109,10 @@ export const api = {
     ack: (id: string) => req('POST', `/api/device-fabric/messages/${id}/ack`),
     meshTicket: (sourceDeviceId: string, resource: any) =>
       req<any>('POST', '/api/device-fabric/mesh/tickets', { sourceDeviceId, resource }),
-    subscribe: (onEvent: (event: any) => void): (() => void) => {
-      let account: ReturnType<typeof captureAccountGeneration>;
-      try { account = captureAccountGeneration(); } catch { return () => {}; }
-      let es: EventSource | null = null;
-      const close = () => { try { es?.close(); } catch { /* */ } };
-      try {
-        es = new EventSource('/api/device-fabric/events');
-        es.onmessage = message => {
-          try { assertAccountGeneration(account.generation); onEvent(JSON.parse(message.data)); }
-          catch (error) { if (error instanceof ApiAccountChangedError) close(); }
-        };
-        account.signal.addEventListener('abort', close, { once: true });
-      } catch { /* browser without SSE */ }
-      return () => { account.signal.removeEventListener('abort', close); close(); };
-    },
+    // The server replays this device's pending messages on every (re)connect,
+    // so nothing sent while the tab was hidden is lost.
+    subscribe: (onEvent: (event: any) => void): (() => void) =>
+      subscribeLive('device-fabric', onEvent),
   },
   drive: {
     credentials: () => req<{ items: any[]; mountUrl: string; username: string }>('GET', '/api/drive/credentials'),
@@ -913,26 +1132,25 @@ export const api = {
   },
   notifications: {
     list: () => req<Notification[]>('GET', '/api/notifications'),
-    read: (id?: string) => req('POST', '/api/notifications/read', { id }),
-    // Live push via SSE. onEvent gets {type:'notification',...}. Returns unsubscribe.
-    subscribe: (onEvent: (e: any) => void): (() => void) => {
-      let account: ReturnType<typeof captureAccountGeneration>;
-      try { account = captureAccountGeneration(); } catch { return () => {}; }
-      let es: EventSource | null = null;
-      const close = () => { try { es?.close(); } catch { /* */ } };
-      try {
-        es = new EventSource('/api/notifications/stream');
-        es.onmessage = (m) => {
-          try {
-            assertAccountGeneration(account.generation);
-            const d = JSON.parse(m.data);
-            if (d.type === 'notification') onEvent(d);
-          } catch (error) { if (error instanceof ApiAccountChangedError) close(); }
-        };
-        account.signal.addEventListener('abort', close, { once: true });
-      } catch { /* */ }
-      return () => { account.signal.removeEventListener('abort', close); close(); };
-    },
+    read: (id?: string | string[]) => req('POST', '/api/notifications/read', Array.isArray(id) ? { ids: id } : { id }),
+    // Live push via SSE. onEvent gets {type:'notification',...}; onResume fires when
+    // the stream reopens after the tab was hidden. Returns unsubscribe.
+    subscribe: (onEvent: (e: any) => void, onResume?: () => void): (() => void) =>
+      subscribeLive('notification', d => { if (d.type === 'notification') onEvent(d); }, onResume),
+    // Off-app push (Settings → Notifications, desktop app, Android bridge).
+    subscribePush: (onItem: (item: PushItem) => void): (() => void) =>
+      subscribeLive('notification', d => { if (d.type === 'push' && d.item) onItem(d.item); }),
+    prefs: () => req<{ prefs: PushPrefs; categories: PushCategory[]; isAdmin: boolean }>('GET', '/api/notifications/prefs'),
+    savePrefs: (patch: Partial<PushPrefs>) => req<{ prefs: PushPrefs }>('PUT', '/api/notifications/prefs', patch),
+    active: () => req<{ ok: boolean }>('POST', '/api/notifications/active', {}),
+    devices: () => req<{ devices: PushDevice[] }>('GET', '/api/notifications/devices'),
+    registerDevice: (params: { kind: PushDevice['kind']; name?: string; deviceId?: string; subscription?: any }) =>
+      req<{ device: PushDevice; cursor: number }>('POST', '/api/notifications/devices', params),
+    removeDevice: (id: string) => req<{ ok: boolean }>('DELETE', `/api/notifications/devices/${encodeURIComponent(id)}`),
+    poll: (device: string, since: number) =>
+      req<{ items: PushItem[]; cursor: number; pollAfterSec: number }>('GET', `/api/notifications/push?device=${encodeURIComponent(device)}&since=${since}`),
+    test: () => req<{ ok: boolean; deliveredTo: number }>('POST', '/api/notifications/test', {}),
+    webPushKey: () => req<{ publicKey: string }>('GET', '/api/notifications/webpush/key'),
   },
   settings: {
     get: () => req<{ user: User; preferences: any; translationCapabilities: TranslationCapabilities }>('GET', '/api/settings'),
@@ -945,9 +1163,9 @@ export const api = {
     preferences: (params: any) => req<{ preferences: any }>('PATCH', '/api/settings/preferences', params),
     twoFa: {
       status: () => req<{ enabled: boolean; recoveryCodesRemaining: number }>('GET', '/api/settings/2fa'),
-      setup: (password: string) => req<{ secret: string; otpauth: string }>('POST', '/api/settings/2fa/setup', { password }),
+      setup: (password: string, code?: string) => req<{ secret: string; otpauth: string }>('POST', '/api/settings/2fa/setup', { password, code }),
       enable: (code: string) => req<{ ok: boolean; enabled: boolean; recoveryCodes: string[] }>('POST', '/api/settings/2fa/enable', { code }),
-      disable: (password: string) => req<{ ok: boolean }>('POST', '/api/settings/2fa/disable', { password }),
+      disable: (password: string, code?: string) => req<{ ok: boolean }>('POST', '/api/settings/2fa/disable', { password, code }),
     },
   },
 };

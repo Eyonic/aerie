@@ -184,8 +184,8 @@ export async function writeReleaseSidecars({
       minServerVersion: String(server.version),
       publishedAt,
       notes: isAndroid
-        ? 'Verified in-app updates, Share to Aerie, resumable sync, and more reliable Android Auto playback.'
-        : 'Adaptive Direct Play video with quality, 5.1, chapters and remembered captions; cross-season episode navigation; and a controllable low-gap music queue with safe loudness normalization.',
+        ? 'The back button works on the newest Android, and you can pick several files or photos at once.'
+        : 'Folder sync is safer: files stay on the server when a drive is unplugged.',
     };
     const output = signRelease ? signRelease(release) : release;
     await writeSidecar(artifact.file, output);

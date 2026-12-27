@@ -60,6 +60,8 @@ async function resolveEngine(): Promise<'krea' | 'flux' | null> {
 export interface TxtImgParams {
   prompt: string; negativePrompt?: string; width?: number; height?: number;
   steps?: number; cfgScale?: number; seed?: number; batch?: number;
+  /** Called when the GPU is free and this picture's turn has come. */
+  onStart?: () => void;
 }
 
 function randSeed() { return Math.floor(Math.random() * 2 ** 31); }
@@ -165,6 +167,7 @@ export async function txt2img(p: TxtImgParams): Promise<string[]> {
   const seed = p.seed && p.seed > 0 ? p.seed : randSeed();
   const graph = eng === 'krea' ? kreaTxt2Img(p, seed) : fluxTxt2Img(p, seed);
   return gpu.run('image', async () => {
+    p.onStart?.();
     const id = await submit(graph);
     return Promise.all((await waitForImages(id)).map(fetchImage));
   });
@@ -177,7 +180,7 @@ export async function img2img(initB64: string, p: TxtImgParams & { denoising?: n
   const seed = p.seed && p.seed > 0 ? p.seed : randSeed();
   const initName = await uploadImage(clean(initB64), `cbx_init_${Date.now()}.png`);
   const maskName = p.maskB64 ? await uploadImage(clean(p.maskB64), `cbx_mask_${Date.now()}.png`) : undefined;
-  return gpu.run('image', () => img2imgInner(eng, p, seed, initName, maskName));
+  return gpu.run('image', () => { p.onStart?.(); return img2imgInner(eng, p, seed, initName, maskName); });
 }
 
 async function img2imgInner(eng: 'krea' | 'flux', p: any, seed: number, initName: string, maskName?: string): Promise<string[]> {

@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -82,6 +83,8 @@ public class MainActivity extends Activity {
     // configured server (any page in the WebView can call the JS interface).
     private volatile String currentOrigin;
 
+    private CastBridge cast;
+
     private static String originOf(String url) {
         try {
             Uri u = Uri.parse(url);
@@ -122,6 +125,54 @@ public class MainActivity extends Activity {
                         (arg.isEmpty() ? "" : ", " + arg) + ")", null));
     }
 
+    /** True while an activity with a live WebView (the audio engine) exists. */
+    static boolean webAlive() {
+        MainActivity a = current.get();
+        return a != null && a.web != null && !a.isFinishing() && !a.isDestroyed();
+    }
+
+    // ---- Home-screen widget launches ----
+
+    /** "play" (resume the restored queue) or "expand" (open Now Playing). */
+    private String pendingWidgetCommand;
+    private int widgetCommandAttempts;
+    private final Runnable widgetCommandTick = this::deliverWidgetCommand;
+
+    /** Accept only our own widget's PendingIntents: MainActivity is exported,
+     *  so the extras alone are not proof — the per-install secret is. */
+    private void takeWidgetIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        boolean resume = AerieWidgetProvider.ACT_RESUME.equals(action);
+        boolean open = AerieWidgetProvider.ACT_OPEN_PLAYER.equals(action);
+        if (!resume && !open) return;
+        String secret = intent.getStringExtra(AerieWidgetProvider.EXTRA_SECRET);
+        intent.removeExtra(AerieWidgetProvider.EXTRA_SECRET);
+        if (!WidgetStore.validSecret(this, secret)) return;
+        pendingWidgetCommand = resume ? "play" : "expand";
+        widgetCommandAttempts = 0;
+        main.removeCallbacks(widgetCommandTick);
+        main.postDelayed(widgetCommandTick, 300);
+    }
+
+    /** The web player installs window.__cbMediaControl only once it holds a
+     *  queue (restored from the account's saved session on cold start), so poll
+     *  for it briefly, then give up silently — never a long-lived loop. */
+    private void deliverWidgetCommand() {
+        final String cmd = pendingWidgetCommand;
+        if (cmd == null) return;
+        if (++widgetCommandAttempts > 40) { pendingWidgetCommand = null; return; }  // ~30 s
+        if (web == null || !pageTrusted()) { main.postDelayed(widgetCommandTick, 750); return; }
+        web.evaluateJavascript("(function(c){var f=window.__cbMediaControl;"
+                + "if(typeof f!=='function')return false;f(c);return true})('" + cmd + "')", value -> {
+            if ("true".equals(value)) {
+                if (cmd.equals(pendingWidgetCommand)) pendingWidgetCommand = null;
+            } else if (pendingWidgetCommand != null) {
+                main.postDelayed(widgetCommandTick, 750);
+            }
+        });
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -134,6 +185,8 @@ public class MainActivity extends Activity {
         // after an app update, force-stop recovery, or OEM job cleanup.
         SyncEngine.schedule(this);
         UpdateManager.schedule(this);
+        PushManager.schedule(this);
+        pendingPushLink = pushLinkFrom(getIntent());
         new Thread(() -> ShareBatch.pruneStale(getApplicationContext()), "aerie-share-prune").start();
 
         // Migration: older builds persisted the auto-selected origin into the
@@ -145,20 +198,36 @@ public class MainActivity extends Activity {
             prefs.edit().remove("url").apply();
         }
 
+        cast = new CastBridge(this, js -> {
+            if (web != null && pageTrusted()) web.evaluateJavascript(js, null);
+        });
         createWebView();
         if (!openPairingIntent(getIntent())) startupNavigate();
         watchNetwork();
+        // A restored activity (or one relaunched from Recents) still carries its
+        // original launch intent — replaying "resume" then would be a surprise.
+        if (savedInstanceState == null
+                && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            takeWidgetIntent(getIntent());
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        PushManager.appInForeground = true;
         UpdateManager.Release release = UpdateManager.readyForReview(this);
         if (release == null || release.build == offeredUpdateBuild || isFinishing()) return;
         // Opening Aerie is the user gesture. The app may present its review here,
         // but Android's installer still opens only after an explicit Continue tap.
         offeredUpdateBuild = release.build;
         startActivity(new Intent(this, UpdateInstallActivity.class));
+    }
+
+    @Override
+    protected void onPause() {
+        PushManager.appInForeground = false;
+        super.onPause();
     }
 
     @Override
@@ -171,8 +240,72 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        openPairingIntent(intent);
+        if (openPairingIntent(intent)) return;
+        takeWidgetIntent(intent);
+        String link = pushLinkFrom(intent);
+        if (link == null) return;
+        if (web != null && activeBase != null) openInternal(link);
+        else pendingPushLink = link;
     }
+
+    // ---- Push notification taps ----
+
+    /** Internal route carried by a push notification tap, or null. */
+    private volatile String pendingPushLink;
+
+    private static String pushLinkFrom(Intent intent) {
+        if (intent == null) return null;
+        String link = intent.getStringExtra(PushManager.EXTRA_LINK);
+        intent.removeExtra(PushManager.EXTRA_LINK);
+        return PushPolicy.validLink(link) ? link : null;
+    }
+
+    /** Navigate the already-loaded app without a reload (keeps audio playing). */
+    private void openInternal(String link) {
+        if (web == null || !PushPolicy.validLink(link)) return;
+        String quoted = JSONObject.quote(link);
+        web.evaluateJavascript("(function(l){if(window.__aerieNavigate){window.__aerieNavigate(l)}"
+                + "else{location.assign(l)}})(" + quoted + ")", null);
+    }
+
+    private boolean pageTrusted() {
+        String cur = currentOrigin;
+        if (cur == null) return false;
+        for (String base : candidates()) {
+            String o = originOf(base);
+            if (o != null && o.equals(cur)) return true;
+        }
+        return false;
+    }
+
+    private void reportPushStatus(boolean canAskAgain) {
+        final String status = PushManager.statusJson(this, canAskAgain);
+        main.post(() -> {
+            if (web == null || !pageTrusted()) return;
+            web.evaluateJavascript("window.__aeriePushStatus && window.__aeriePushStatus(" + status + ")", null);
+        });
+    }
+
+    private void registerPushInBackground() {
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            if (PushManager.osAllows(app)) PushManager.pollOnce(app);
+            PushManager.schedule(app);
+            reportPushStatus(false);
+        }, "aerie-push-enable").start();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != PUSH_PERMISSION_REQUEST) return;
+        boolean again = Build.VERSION.SDK_INT >= 33
+                && shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS);
+        if (PushManager.osAllows(this)) registerPushInBackground();
+        else reportPushStatus(again);
+    }
+
+    private static final int PUSH_PERMISSION_REQUEST = 44;
 
     /** Consume an aerie://pair QR only after its server proves it is Aerie. */
     private boolean openPairingIntent(Intent intent) {
@@ -348,13 +481,17 @@ public class MainActivity extends Activity {
                         try {
                             org.json.JSONObject o = new org.json.JSONObject();
                             o.put("token", tok);
-                            o.put("path", "/");
+                            String pushTarget = pendingPushLink;
+                            o.put("path", pushTarget != null ? pushTarget : "/");
                             frag = "#cbho=" + Base64.encodeToString(
                                     o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
                                     Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
                         } catch (Exception ignored) { }
                     }
-                    web.loadUrl(chosen + "/" + frag);
+                    String target = pendingPushLink;
+                    pendingPushLink = null;
+                    if (frag.isEmpty() && target != null) web.loadUrl(chosen + target);
+                    else web.loadUrl(chosen + "/" + frag);
                 } else if (urlDialog == null) {
                     // Nothing reachable — only now is the manual prompt useful.
                     // The watchdog keeps probing and dismisses it on recovery.
@@ -445,8 +582,8 @@ public class MainActivity extends Activity {
         // behind transparent bars while its padding gives the web viewport a
         // genuinely safe layout rectangle on every rotation and cutout shape.
         FrameLayout content = new FrameLayout(this);
-        content.setBackgroundColor(Color.rgb(10, 10, 15));
-        web.setBackgroundColor(Color.rgb(10, 10, 15));
+        content.setBackgroundColor(Color.rgb(19, 16, 14));
+        web.setBackgroundColor(Color.rgb(19, 16, 14));
         content.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(content);
@@ -479,11 +616,14 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                // Not called for navigation inside the app, only for a new document.
+                cast.closeAll();
                 currentOrigin = originOf(url);
             }
 
             @Override
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                cast.closeAll();
                 // A custom server the user typed is unreachable: let them fix it.
                 // (Compare origins — loadUrl appends "/" so equals() never matches.)
                 String saved = prefs.getString("url", null);
@@ -499,6 +639,7 @@ public class MainActivity extends Activity {
                 // WebView (its audio died with the renderer) and rebuild.
                 MediaService svc = MediaService.instance;
                 if (svc != null) svc.stopPlayback();
+                cast.closeAll();
                 if (view.getParent() instanceof ViewGroup)
                     ((ViewGroup) view.getParent()).removeView(view);
                 view.destroy();
@@ -621,6 +762,8 @@ public class MainActivity extends Activity {
                         // Never carry them to a manually entered, unrelated host.
                         DocumentGrantScope.invalidate(MainActivity.this);
                         SecureCredentialStore.clear(MainActivity.this);
+                        WidgetStore.clear(MainActivity.this);
+                        AerieWidgetProvider.refresh(getApplicationContext());
                         prefs.edit().remove("trusted_device_id").remove("trusted_device_fingerprint")
                                 .remove("device_auth_suspended").apply();
                     }
@@ -643,7 +786,7 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == FILECHOOSER_RESULT) {
             if (filePathCallback != null) {
-                filePathCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+                filePathCallback.onReceiveValue(pickedFiles(resultCode, data));
                 filePathCallback = null;
             }
         } else if (requestCode == SYNC_TREE_RESULT) {
@@ -670,6 +813,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** parseResult() reads only getData(); a multiple selection arrives as ClipData. */
+    private static Uri[] pickedFiles(int resultCode, Intent data) {
+        ClipData clip = resultCode == RESULT_OK && data != null ? data.getClipData() : null;
+        if (clip == null) return WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+        java.util.LinkedHashSet<Uri> uris = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            Uri uri = clip.getItemAt(i).getUri();
+            if (uri != null) uris.add(uri);
+        }
+        if (uris.isEmpty()) return WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+        return uris.toArray(new Uri[0]);
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) {
@@ -689,6 +845,7 @@ public class MainActivity extends Activity {
             netCallback = null;
         }
         main.removeCallbacksAndMessages(null);
+        cast.destroy();
         if (current.get() == this) current = new WeakReference<>(null);
         MediaService svc = MediaService.instance;
         if (svc != null) svc.stopPlayback();
@@ -724,6 +881,7 @@ public class MainActivity extends Activity {
                 String title = o.optString("title", "");
                 String artist = o.optString("artist", "");
                 String artUrl = o.optString("artUrl", "");
+                String kind = o.optString("kind", "");
                 boolean playing = o.optBoolean("playing", false);
                 if (playing) requestNotificationPermissionIfNeeded();
                 long position = o.optLong("position", 0);
@@ -732,7 +890,7 @@ public class MainActivity extends Activity {
                 MediaService svc = MediaService.instance;
                 if (svc != null) {
                     // Direct call: startService() would throw once the app is backgrounded.
-                    svc.update(title, artist, artUrl, playing, position, duration, hasQueue);
+                    svc.update(title, artist, artUrl, playing, position, duration, hasQueue, kind);
                 } else if (playing) {
                     // First start always happens while the user is in the app (they
                     // pressed play), so a foreground-service start is permitted. A
@@ -742,7 +900,7 @@ public class MainActivity extends Activity {
                             .putExtra("title", title).putExtra("artist", artist)
                             .putExtra("artUrl", artUrl).putExtra("playing", playing)
                             .putExtra("position", position).putExtra("duration", duration)
-                            .putExtra("hasQueue", hasQueue);
+                            .putExtra("hasQueue", hasQueue).putExtra("kind", kind);
                     if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
                     else startService(i);
                 }
@@ -887,6 +1045,82 @@ public class MainActivity extends Activity {
         public String syncStatus() {
             if (!trusted()) return "{\"running\":false,\"folders\":[]}";
             return SyncEngine.statusJson(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String pushStatus() {
+            if (!trusted()) return "{}";
+            boolean again = Build.VERSION.SDK_INT >= 33
+                    && shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS);
+            return PushManager.statusJson(MainActivity.this, again);
+        }
+
+        /** Explicit user choice (Settings or the one-time in-app prompt). */
+        @JavascriptInterface
+        public void pushEnable() {
+            if (!trusted()) return;
+            PushManager.setEnabledByUser(MainActivity.this);
+            if (PushManager.osAllows(MainActivity.this)) { registerPushInBackground(); return; }
+            runOnUiThread(() -> {
+                boolean again = Build.VERSION.SDK_INT >= 33
+                        && shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS);
+                boolean requested = prefs.getBoolean(PushManager.K_REQUESTED, false);
+                if (Build.VERSION.SDK_INT >= 33 && !PushManager.permissionGranted(MainActivity.this)
+                        && (!requested || again)) {
+                    PushManager.markPermissionRequested(MainActivity.this);
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, PUSH_PERMISSION_REQUEST);
+                    return;
+                }
+                // Denied permanently or switched off in Android settings: only
+                // the system screen can turn them back on.
+                try {
+                    Intent settings = Build.VERSION.SDK_INT >= 26
+                            ? new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())
+                            : new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:" + getPackageName()));
+                    startActivity(settings);
+                } catch (Exception ignored) { }
+                reportPushStatus(false);
+            });
+        }
+
+        @JavascriptInterface
+        public void pushDisable() {
+            if (!trusted()) return;
+            final android.content.Context app = getApplicationContext();
+            new Thread(() -> {
+                PushManager.disable(app);
+                reportPushStatus(false);
+            }, "aerie-push-disable").start();
+        }
+
+        @JavascriptInterface
+        public void pushPromptDismissed() {
+            if (!trusted()) return;
+            PushManager.promptDismissed(MainActivity.this);
+        }
+
+        // ---- Casting on the phone's own Wi-Fi (see CastBridge) ----
+
+        @JavascriptInterface
+        public void castDiscover() {
+            if (trusted()) cast.discover();
+        }
+
+        @JavascriptInterface
+        public int castOpen(String deviceId) {
+            return trusted() ? cast.open(deviceId) : -1;
+        }
+
+        @JavascriptInterface
+        public boolean castSend(int conn, String base64) {
+            return trusted() && cast.send(conn, base64);
+        }
+
+        @JavascriptInterface
+        public void castClose(int conn) {
+            if (trusted()) cast.close(conn);
         }
 
         @JavascriptInterface

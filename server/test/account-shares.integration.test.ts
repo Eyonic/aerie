@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import bcrypt from 'bcryptjs';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -64,6 +65,7 @@ test('Household Shared Spaces enforce inherited roles, owner storage, versions, 
 
   const app = express();
   app.use(express.json({ limit: '35mb' }));
+  app.use('/api/files/dl', (await import('../src/routes/file-download.js')).default);
   app.use('/shares', sharesRouter);
   app.use((error: any, _req: any, res: any, _next: any) =>
     res.status(error?.status || 500).json({ error: error?.message || 'server_error' }));
@@ -128,6 +130,16 @@ test('Household Shared Spaces enforce inherited roles, owner storage, versions, 
   const viewerRaw = await fetch(`${origin}/account/${viewerGrant.id}/raw?path=note.txt`, { headers: auth(viewerId, false) });
   assert.equal(viewerRaw.status, 200);
   assert.equal(await viewerRaw.text(), 'before');
+  const phoneLinkResponse = await fetch(`${origin}/account/${viewerGrant.id}/download-link`, {
+    method: 'POST', headers: auth(viewerId), body: JSON.stringify({ path: 'note.txt' }) });
+  assert.equal(phoneLinkResponse.status, 200);
+  const phoneLink = new URL((await phoneLinkResponse.json() as any).url, origin).toString();
+  const phoneFile = await fetch(phoneLink);
+  assert.equal(phoneFile.status, 200);
+  assert.match(phoneFile.headers.get('content-disposition') || '', /^attachment; filename="note.txt"/);
+  assert.equal(await phoneFile.text(), 'before');
+  assert.equal((await fetch(`${origin}/account/${viewerGrant.id}/download-link`, {
+    method: 'POST', headers: auth(strangerId), body: JSON.stringify({ path: 'note.txt' }) })).status, 404);
   for (const escaped of ['../secret.txt', '/secret.txt', 'Projects/../../secret.txt']) {
     const response = await fetch(`${origin}/account/${viewerGrant.id}/raw?path=${encodeURIComponent(escaped)}`,
       { headers: auth(viewerId, false) });
@@ -229,6 +241,7 @@ test('Household Shared Spaces enforce inherited roles, owner storage, versions, 
 
   const revoked = await fetch(`${origin}/account/${viewerGrant.id}`, { method: 'DELETE', headers: auth(ownerId, false) });
   assert.equal(revoked.status, 200);
+  assert.equal((await fetch(phoneLink)).status, 404, 'withdrawing a share ends its download links');
   assert.equal((await fetch(`${origin}/account/${viewerGrant.id}/list`, { headers: auth(viewerId, false) })).status, 404);
   assert.ok((db.prepare('SELECT revoked_at FROM account_shares WHERE id=?').get(viewerGrant.id) as any).revoked_at,
     'revocation is retained for audit instead of erasing the grant');
@@ -241,4 +254,37 @@ test('Household Shared Spaces enforce inherited roles, owner storage, versions, 
     'shared_item_deleted', 'shared_upload', 'account_share_revoked']) assert.ok(actions.includes(action), action);
   assert.ok((db.prepare("SELECT 1 FROM audit WHERE user_id=? AND action='account_share_left'")
     .get(strangerId)), 'leaving a share is auditable');
+
+  // A public link with a password tells nothing about the file before the password is given.
+  const lockedId = `sh_${'L'.repeat(32)}`;
+  db.prepare(`INSERT INTO shares (id,user_id,path,name,type,permission,password_hash)
+    VALUES (?,?,?,?,?,?,?)`).run(lockedId, ownerId, '/Family/note.txt', 'note.txt', 'link', 'view',
+    await bcrypt.hash('open-sesame', 4));
+  const locked = await (await fetch(`${origin}/public/${lockedId}`)).json() as any;
+  assert.equal(locked.hasPassword, true);
+  assert.equal(locked.name, '');
+  assert.equal(locked.sizeBytes, null);
+  assert.equal((await fetch(`${origin}/public/${lockedId}/download`)).status, 401);
+  const opened = await fetch(`${origin}/public/${lockedId}/open`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'open-sesame' }),
+  });
+  assert.equal((await opened.json() as any).name, 'note.txt');
+
+  // One film watched in pieces is one download in the log.
+  const downloads = () => Number((db.prepare(`SELECT COUNT(*) count FROM audit
+    WHERE action='share_downloaded' AND target=?`).get(publicId) as any).count);
+  for (const range of ['bytes=1-2', 'bytes=0-1', 'bytes=2-']) {
+    const part = await fetch(`${origin}/public/${publicId}/download`, { headers: { Range: range } });
+    assert.equal(part.status, 206);
+    await part.arrayBuffer();
+  }
+  assert.equal(downloads(), 1);
+
+  db.prepare("UPDATE shares SET expires_at=? WHERE id=?").run(new Date(Date.now() - 1000).toISOString(), lockedId);
+  for (const suffix of ['', '/list', '/download']) {
+    assert.equal((await fetch(`${origin}/public/${lockedId}${suffix}`)).status, 410, `expired link${suffix}`);
+  }
+  db.prepare('UPDATE users SET features=? WHERE id=?').run(JSON.stringify({ files: false }), ownerId);
+  assert.equal((await fetch(`${origin}/public/${publicId}`)).status, 404, 'links stop when the owner has no Files access');
+  assert.equal((await fetch(`${origin}/public/${publicId}/download`)).status, 404);
 });

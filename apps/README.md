@@ -3,6 +3,7 @@
 Native clients around the Aerie web app and shared server APIs:
 
 - `desktop/` — hardened Electron app, trusted-device identity, signed self-updates, two-way Sync Fabric and encrypted LAN Mesh (Linux AppImage/deb, Windows installer)
+- `steprace/` — small Android app for the StepRace walking game; reads steps from Health Connect (`build-steprace.sh`)
 - `android/` — WebView UI plus native two-way sync, Android Auto audio, Android DocumentsProvider and OS-keystore identity (update-signed release APK)
 
 Both are generic out of the box: they ship with **no server address** and ask the
@@ -135,7 +136,7 @@ last, so neither a partial upload nor stale output can become downloadable:
 
 ```sh
 downloads=/path/to/aerie/downloads
-desktop_version=1.8.3
+desktop_version=1.26.0
 
 publish_pair() {
   source_file=$1
@@ -151,7 +152,7 @@ publish_pair "desktop/release/Aerie-$desktop_version.AppImage" "Aerie-$desktop_v
 publish_pair "desktop/release/aerie_${desktop_version}_amd64.deb" "aerie_${desktop_version}_amd64.deb"
 publish_pair "desktop/release/Aerie-Setup-$desktop_version.exe" "Aerie-Setup-$desktop_version.exe"
 
-android_version=1.8.0
+android_version=1.26.0
 publish_pair "android/app/build/outputs/apk/release/app-release.apk" "Aerie-$android_version.apk"
 ```
 

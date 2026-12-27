@@ -19,6 +19,8 @@ function jsonResponse(value: unknown, status = 200) {
   });
 }
 
+const jwt = (payload: object) => `h.${btoa(JSON.stringify(payload))}.s`;
+
 describe('API account-generation boundary', () => {
   const refreshNativeAccess = vi.fn();
 
@@ -177,5 +179,42 @@ describe('API account-generation boundary', () => {
     expect(refreshNativeAccess).toHaveBeenCalledOnce();
     expect(setAuth).toHaveBeenLastCalledWith('renewed-native-token');
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer renewed-native-token');
+  });
+
+  it('renews a paired device when the app starts with an expired session', async () => {
+    refreshNativeAccess.mockResolvedValue({ token: 'renewed-native-token', expiresAt: '2026-08-01T00:00:00Z' });
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'invalid_token' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ user: { id: 7 } })));
+    const { api, setToken } = await import('../src/lib/api');
+    setToken(jwt({ id: 7, did: 'device_a' }));
+    vi.resetModules();
+    const restarted = await import('../src/lib/api');
+    await expect(restarted.api.me()).resolves.toEqual({ user: { id: 7 } });
+    expect(refreshNativeAccess).toHaveBeenCalledOnce();
+    expect(api).not.toBe(restarted.api);
+  });
+
+  it.each([
+    ['a sign-out', null],
+    ['a password sign-in by another member', { id: 8, sid: 'session' }],
+  ])('does not open the account that paired the device after %s', async (_what, next) => {
+    refreshNativeAccess.mockResolvedValue({ token: jwt({ id: 7, did: 'device_a' }), expiresAt: '2026-08-01T00:00:00Z' });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ error: 'session_revoked' }, 401)));
+    const { api, setToken } = await import('../src/lib/api');
+    setToken(jwt({ id: 7, did: 'device_a' }));
+    setToken(next && jwt(next));
+    await expect(api.me()).rejects.toMatchObject({ status: 401 });
+    expect(refreshNativeAccess).not.toHaveBeenCalled();
+  });
+
+  it('remembers the page when the session ends', async () => {
+    refreshNativeAccess.mockResolvedValue(null);
+    const place = { pathname: '/music', search: '?tab=albums', hash: '', href: '/music?tab=albums', origin: 'https://aerie.test' };
+    vi.stubGlobal('location', place);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ error: 'session_revoked' }, 401)));
+    const { api } = await import('../src/lib/api');
+    await expect(api.dashboard()).rejects.toMatchObject({ status: 401 });
+    expect(place.href).toBe('/login?from=%2Fmusic%3Ftab%3Dalbums');
   });
 });

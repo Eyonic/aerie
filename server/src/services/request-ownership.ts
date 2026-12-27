@@ -22,7 +22,7 @@ export type RequestAuditRow = {
 const LEGACY_MATCH_WINDOW_MS = 2 * 60_000;
 const EXACT_TARGET = /^jellyseerr-request:([1-9]\d*)$/;
 const LEGACY_TARGET = /^(movie|tv):([1-9]\d*)$/;
-export const MAX_REQUEST_OWNERSHIP_ITEMS = 40;
+export const MAX_REQUEST_OWNERSHIP_ITEMS = 120;
 export const MAX_REQUEST_OWNERSHIP_AUDIT_TARGETS = MAX_REQUEST_OWNERSHIP_ITEMS * 2;
 export const MAX_REQUEST_OWNERSHIP_AUDIT_ROWS = 1_000;
 
@@ -154,7 +154,7 @@ function parseAudit(row: RequestAuditRow, index: number): OwnershipAudit | null 
   };
 }
 
-// Jellyseerr currently returns at most 40 rows. Derive only the two indexed
+// listRequests returns at most MAX_REQUEST_OWNERSHIP_ITEMS rows. Derive only the two indexed
 // audit identities that can own each row and keep the SQL placeholder count
 // fixed even if a broken or hostile upstream ignores its requested page size.
 export function requestOwnershipAuditTargets(requests: unknown): string[] {
@@ -233,4 +233,19 @@ export function requestsOwnedByUser(
     owned.push(safe);
   }
   return owned;
+}
+
+/** Jellyseerr request id → owning Aerie user (only unambiguous owners). */
+export function requestOwners(requests: unknown, auditRows: RequestAuditRow[]): Map<number, number> {
+  const owners = new Map<number, number>();
+  if (!Array.isArray(requests) || !Array.isArray(auditRows) || auditRows.length > MAX_REQUEST_OWNERSHIP_AUDIT_ROWS) return owners;
+  const audits = auditRows.map(parseAudit).filter((row): row is OwnershipAudit => !!row);
+  for (const raw of requests.slice(0, MAX_REQUEST_OWNERSHIP_ITEMS)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const request = raw as Record<string, unknown>;
+    const id = positiveSafeInteger(request.id);
+    const owner = id ? ownerFor(request, audits) : null;
+    if (id && owner) owners.set(id, owner);
+  }
+  return owners;
 }

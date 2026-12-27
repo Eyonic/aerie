@@ -1,13 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams, useNavigate, useLocation } from 'react-router-dom';
 import { api } from '../lib/api';
+import { useScrollRestore } from '../lib/scroll-restore';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
 import { cx } from '../lib/utils';
 import { toast } from '../lib/store';
-import { EmptyState, Modal, Badge, Menu, Spinner } from '../components/ui';
+import { EmptyState, Modal, Menu, PageHeader, Spinner } from '../components/ui';
+import { MediaPageSkeleton, MediaToolbar, SectionHead } from '../components/MediaLayout';
+import { PriorityImages } from '../lib/image-priority';
 import { PosterCard, VideoPlayer } from '../components/media';
 import type { MediaItem } from '../lib/model';
+import { patchPlaybackProgress, patchResumeRail, withPlaybackProgress, type PlaybackCloseProgress } from '../lib/playback-progress';
 import { imageSrcSet } from '../lib/images';
+import { browseOpts, DEFAULT_FILTERS, isFiltering, useBrowseFilters, useGenreChoices, type BrowseSort } from '../lib/browse-filters';
+import { CastRail, ClickableChips, CollectionRail, FavoriteButton, MediaFacts, SimilarRail, useMediaDetail, useSimilar } from '../components/MediaDetailExtras';
 
 function runtimeLabel(min?: number) {
   if (!min) return '';
@@ -22,7 +29,7 @@ function CheckPoster({ item, aspect = 'portrait', watched, onClick }: { item: Me
     <div className="relative">
       <PosterCard item={item} aspect={aspect} onClick={onClick} />
       {watched && (
-        <div className="absolute top-2 left-2 w-6 h-6 rounded-full bg-brand-500 text-white grid place-items-center shadow-float ring-2 ring-black/40 pointer-events-none">
+        <div className="absolute top-2 left-2 w-6 h-6 rounded-full bg-brand-500 text-ink-950 grid place-items-center ring-2 ring-ink-950 pointer-events-none">
           <Icon.Check size={14} />
         </div>
       )}
@@ -31,18 +38,16 @@ function CheckPoster({ item, aspect = 'portrait', watched, onClick }: { item: Me
 }
 
 // A horizontal rail that shows watched badges (mirrors the shared Rail).
-function PosterRail({ title, subtitle, items, aspect, isWatched, onOpen }: { title: string; subtitle?: string; items: MediaItem[]; aspect?: 'portrait' | 'landscape'; isWatched: (i: MediaItem) => boolean; onOpen: (i: MediaItem) => void }) {
+function PosterRail({ title, subtitle, items, aspect, isWatched, onOpen, eager = 0 }: { title: string; subtitle?: string; items: MediaItem[]; aspect?: 'portrait' | 'landscape'; isWatched: (i: MediaItem) => boolean; onOpen: (i: MediaItem) => void;
+  /** How many leading posters load at once (the rails on screen first). */ eager?: number }) {
   if (!items.length) return null;
   return (
     <div className="mb-8">
-      <div className="mb-3">
-        <h2 className="section-title">{title}</h2>
-        {subtitle && <p className="muted text-xs mt-0.5">{subtitle}</p>}
-      </div>
-      <div className="flex gap-4 overflow-x-auto pb-2 -mx-1 px-1 snap-x">
-        {items.map(it => (
+      <SectionHead title={title} subtitle={subtitle} />
+      <div className="flex gap-4 overflow-x-auto py-2 -mt-2 -mx-2 px-2 scroll-px-2 snap-x">
+        {items.map((it, i) => (
           <div key={it.id} className={cx('snap-start shrink-0', aspect === 'landscape' ? 'w-64' : 'w-36')}>
-            <CheckPoster item={it} aspect={aspect} watched={isWatched(it)} onClick={() => onOpen(it)} />
+            <PriorityImages when={i < eager}><CheckPoster item={it} aspect={aspect} watched={isWatched(it)} onClick={() => onOpen(it)} /></PriorityImages>
           </div>
         ))}
       </div>
@@ -50,92 +55,110 @@ function PosterRail({ title, subtitle, items, aspect, isWatched, onOpen }: { tit
   );
 }
 
-type SortKey = 'recent' | 'title' | 'rating' | 'year';
+type SortKey = BrowseSort;
 const SORT_LABELS: Record<SortKey, string> = {
   recent: 'Recently added',
   title: 'Title (A–Z)',
   rating: 'Top rated',
   year: 'Newest first',
+  release: 'Release date',
+  runtime: 'Longest first',
 };
-
-// ---- Skeletons ----
-function RailSkeleton({ wide = false }: { wide?: boolean }) {
-  return (
-    <div className="mb-8">
-      <div className="h-4 w-40 rounded bg-white/[0.06] mb-4 animate-pulse" />
-      <div className="flex gap-4 overflow-hidden">
-        {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className={cx('shrink-0', wide ? 'w-64' : 'w-36')}>
-            <div className={cx('rounded-xl bg-white/[0.05] animate-pulse', wide ? 'aspect-video' : 'aspect-[2/3]')} />
-            <div className="h-3 w-3/4 rounded bg-white/[0.05] mt-2 animate-pulse" />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function LoadingSkeleton() {
-  return (
-    <div className="animate-fade-in">
-      <div className="relative h-[42vh] min-h-[300px] sm:h-[52vh] rounded-3xl overflow-hidden bg-ink-850 mb-8">
-        <div className="absolute inset-0 animate-pulse bg-gradient-to-br from-white/[0.04] to-transparent" />
-        <div className="absolute bottom-0 left-0 p-6 sm:p-8 space-y-4 w-full max-w-xl">
-          <div className="h-10 w-2/3 rounded-lg bg-white/[0.08] animate-pulse" />
-          <div className="h-3 w-full rounded bg-white/[0.05] animate-pulse" />
-          <div className="h-3 w-4/5 rounded bg-white/[0.05] animate-pulse" />
-          <div className="flex gap-3 pt-2">
-            <div className="h-11 w-32 rounded-xl bg-white/[0.08] animate-pulse" />
-            <div className="h-11 w-32 rounded-xl bg-white/[0.05] animate-pulse" />
-          </div>
-        </div>
-      </div>
-      <RailSkeleton wide />
-      <RailSkeleton />
-      <RailSkeleton />
-    </div>
-  );
-}
+const JUMP_LETTERS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
 
 export default function Movies() {
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [movies, setMovies] = useState<MediaItem[]>([]);
   const [total, setTotal] = useState(0);
   const [genres, setGenres] = useState<string[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [resume, setResume] = useState<MediaItem[]>([]);
   const [recs, setRecs] = useState<MediaItem[]>([]);
-  const [selected, setSelected] = useState<MediaItem | null>(null);
+  const [selected, setSelectedState] = useState<MediaItem | null>(null);
   const [playing, setPlaying] = useState<MediaItem | null>(null);
-  const [similar, setSimilar] = useState<MediaItem[] | null>(null);
+  const { items: similar, setItems: setSimilar, failed: similarFailed, slow: similarSlow, retry: retrySimilar } = useSimilar(selected?.id);
   const [watchedIds, setWatchedIds] = useState<Set<string>>(new Set());
   const [unwatchedIds, setUnwatchedIds] = useState<Set<string>>(new Set());
-  const [query, setQuery] = useState('');
-  const [genre, setGenre] = useState<string>('all');
-  const [sort, setSort] = useState<SortKey>('recent');
+  // Grid filters live in the URL (Back / refresh restore them); see browse-filters.
+  const { filters, setFilters } = useBrowseFilters();
+  const { query, genre, sort } = filters;
+  const setQuery = (value: string) => setFilters({ query: value });
+  const setGenre = (value: string) => setFilters({ genre: value });
+  const setSort = (value: SortKey) => setFilters({ sort: value });
+  const filterKey = JSON.stringify(browseOpts(filters));
+  const filterKeyRef = useRef(filterKey);
+  filterKeyRef.current = filterKey;
+  // The filters the shown list belongs to, and the ones that could not be loaded.
+  const [loadedKey, setLoadedKey] = useState(filterKey);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [filterAttempt, setFilterAttempt] = useState(0);
+  const [moreFailed, setMoreFailed] = useState(false);
+  const stale = loadedKey !== filterKey;
+  const updateFailed = stale && failedKey === filterKey;
+  const { choices: genreChips, noteResult } = useGenreChoices(genres, genre);
+  const [myList, setMyList] = useState<MediaItem[]>([]);
   const [visibleCount, setVisibleCount] = useState(50);
   const loadMoreRef = useRef<HTMLButtonElement>(null);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
 
-  // ---- Deep-link reader: /movies?item=<id> opens that title's detail modal ----
+  // ---- The open detail lives in the URL: /movies?item=<id> ----
+  // Opening pushes an entry, so browser/phone Back closes the detail instead of
+  // leaving the page, and refresh / a shared link reopen it. Every other search
+  // param (the grid filters) passes through untouched. The URL is read LIVE here:
+  // a caller may have navigated in this same tick (filterFromDetail drops ?item=
+  // together with its filter change, then calls setSelected(null)).
+  const itemParam = searchParams.get('item');
+  const known = useRef(new Map<string, MediaItem>());
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const setSelected = (next: MediaItem | null | ((previous: MediaItem | null) => MediaItem | null)) => {
+    if (typeof next === 'function') { setSelectedState(next); return; } // in-place patch, not a navigation
+    const params = new URLSearchParams(window.location.search);
+    const current = params.get('item');
+    setSelectedState(next);
+    if (next) {
+      known.current.set(next.id, next);
+      if (current === next.id) return;
+      params.set('item', next.id);
+      // Another title from inside the open detail swaps in place: Close stays one step back.
+      navigate({ search: params.toString() }, current ? { replace: true, state: location.state } : { state: { aerieDetail: true } });
+    } else if (current) {
+      // We pushed the entry → pop it; a pasted/refreshed link has nothing of ours behind it.
+      if ((window.history.state as { usr?: { aerieDetail?: boolean } } | null)?.usr?.aerieDetail) navigate(-1);
+      else { params.delete('item'); navigate({ search: params.toString() }, { replace: true }); }
+    }
+  };
   useEffect(() => {
-    const itemId = searchParams.get('item');
-    if (!itemId) return;
+    if (!itemParam) { setSelectedState(null); return; }
+    if (selectedRef.current?.id === itemParam) return;
+    const cached = known.current.get(itemParam);
+    if (cached) { setSelectedState(cached); return; }
     let alive = true;
-    api.media.item(itemId)
-      .then(it => { if (alive && it) setSelected(it); })
-      .catch(() => { if (alive) toast('Could not open that title', 'error'); })
-      .finally(() => { if (alive) navigate(location.pathname, { replace: true }); });
+    const dropParam = () => {
+      const params = new URLSearchParams(window.location.search);
+      params.delete('item');
+      navigate({ search: params.toString() }, { replace: true });
+    };
+    api.media.item(itemParam)
+      .then(it => {
+        if (!alive || !it) return;
+        // Episodes/shows belong to the TV page, which opens them in series context.
+        if (it.type === 'Series' || it.type === 'Season' || it.type === 'Episode') navigate(`/tv?item=${encodeURIComponent(it.id)}`, { replace: true });
+        else setSelectedState(it);
+      })
+      .catch(() => { if (alive) { toast('Could not open that title', 'error'); dropParam(); } });
     return () => { alive = false; };
-  }, [searchParams]);
+  }, [itemParam]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      setLoading(true);
+      setLoading(true); setLoadError(null);
       try {
         const status = await api.media.status();
         if (cancelled) return;
@@ -145,44 +168,63 @@ export default function Movies() {
           return;
         }
         setConfigured(true);
+        api.media.favorites(40).then(list => { if (!cancelled) setMyList(list.filter(m => m.type === 'Movie')); }).catch(() => {});
         const [mv, rv, rec] = await Promise.all([
-          api.media.moviesPage().catch(() => ({ items: [] as MediaItem[], total: 0, offset: 0, limit: 50, hasMore: false })),
+          // A restored/deep-linked URL may already carry filters (e.g. ?person= from search).
+          api.media.moviesPage(0, 50, browseOpts(filters)),
           api.media.resumeVideo().catch(() => [] as MediaItem[]),
           api.media.recommendations().catch(() => ({ nextUp: [], suggestions: [], recentlyAdded: [] })),
         ]);
         if (cancelled) return;
-        setMovies(mv.items || []);
-        setTotal(mv.total || 0);
+        if (filterKeyRef.current === filterKey) { // else the filter effect loads the newer choice
+          setMovies(mv.items || []);
+          setTotal(mv.total || 0);
+          setLoadedKey(filterKey);
+          noteResult(browseOpts(filters), mv);
+        } else setLoadedKey('');
         api.media.genres('movies').then(g => { if (!cancelled) setGenres(g.genres || []); }).catch(() => {});
-        // Prefer true movies in the resume rail, but fall back to whatever resume returns.
-        const movieIds = new Set((mv.items || []).map(m => m.id));
-        const resumeMovies = (rv || []).filter(r => r.type === 'Movie' || movieIds.has(r.id));
-        setResume(resumeMovies.length ? resumeMovies : (rv || []));
+        // Episodes and home videos continue on their own pages; here they would open as if they were a film.
+        const resumeMovies = (rv || []).filter(r => r.type === 'Movie');
+        setResume(resumeMovies);
         // Recommendations, restricted to movies for this page.
-        const resumeIds = new Set((resumeMovies.length ? resumeMovies : (rv || [])).map(r => r.id));
+        const resumeIds = new Set(resumeMovies.map(r => r.id));
         setRecs((rec?.suggestions || []).filter(s => s.type === 'Movie' && !resumeIds.has(s.id)).slice(0, 18));
       } catch (e: any) {
         if (!cancelled) {
-          setConfigured(false);
-          toast('Could not load movies', 'error', e?.message);
+          setLoadError(e instanceof TypeError ? 'No connection. Check your internet and try again.' : e?.message || 'Please try again.');
         }
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
     return () => { cancelled = true; };
-  }, []);
-
-  // Load "more like this" whenever the detail modal opens on a new title.
+  }, [loadAttempt]);
   useEffect(() => {
-    if (!selected) { setSimilar(null); return; }
-    let alive = true;
-    setSimilar(null);
-    api.media.similar(selected.id)
-      .then(list => { if (alive) setSimilar((list || []).filter(s => s.id !== selected.id).slice(0, 18)); })
-      .catch(() => { if (alive) setSimilar([]); });
-    return () => { alive = false; };
-  }, [selected?.id]);
+    if (!loadError && !updateFailed) return;
+    const retry = () => loadError ? setLoadAttempt(n => n + 1) : setFilterAttempt(n => n + 1);
+    window.addEventListener('online', retry);
+    return () => window.removeEventListener('online', retry);
+  }, [loadError, updateFailed]);
+
+  // The cached items predate playback: patch them with the player's final
+  // position so "Play" again resumes (and reads "Resume") without a refetch.
+  const closePlayer = (progress?: PlaybackCloseProgress) => {
+    const closed = playing;
+    setPlaying(null);
+    if (!progress) return;
+    setSelected(prev => prev ? withPlaybackProgress(prev, progress) : prev);
+    setMovies(prev => patchPlaybackProgress(prev, progress));
+    setRecs(prev => patchPlaybackProgress(prev, progress));
+    setMyList(prev => patchPlaybackProgress(prev, progress));
+    setRecentServer(prev => prev && patchPlaybackProgress(prev, progress));
+    setSimilar(prev => prev ? patchPlaybackProgress(prev, progress) : prev);
+    setResume(prev => patchResumeRail(prev, closed, progress));
+    // Watched to the end counts, whatever was marked by hand before.
+    if (closed && withPlaybackProgress(closed, progress).played) {
+      setWatchedIds(prev => new Set(prev).add(progress.itemId));
+      setUnwatchedIds(prev => { const s = new Set(prev); s.delete(progress.itemId); return s; });
+    }
+  };
 
   const isWatched = (item: MediaItem) => {
     if (unwatchedIds.has(item.id)) return false;
@@ -196,6 +238,12 @@ export default function Movies() {
     setUnwatchedIds(prev => { const s = new Set(prev); next ? s.delete(item.id) : s.add(item.id); return s; });
     try {
       await api.media.setPlayed(item.id, next, item.runtimeTicks);
+      // The server drops the saved position too: no "Resume" at 40% on a film that is marked.
+      const marked = (m: MediaItem) => m.id === item.id ? { ...m, positionTicks: 0, progressPct: next ? 100 : 0, playedPct: next ? 100 : 0, played: next } : m;
+      setSelected(prev => prev && marked(prev));
+      setMovies(prev => prev.map(marked)); setRecs(prev => prev.map(marked)); setMyList(prev => prev.map(marked));
+      setRecentServer(prev => prev && prev.map(marked)); setSimilar(prev => prev && prev.map(marked));
+      setResume(prev => prev.filter(m => m.id !== item.id));
       toast(next ? 'Marked as watched' : 'Marked as unwatched', 'success', item.name);
     } catch (e: any) {
       // revert on failure
@@ -205,13 +253,18 @@ export default function Movies() {
     }
   };
 
-  const recentlyAdded = useMemo(() => movies.slice(0, 18), [movies]);
-
-  const allGenres = genres;
+  // Newest by date added, independent of how the grid below is sorted.
+  const [recentServer, setRecentServer] = useState<MediaItem[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api.media.recent('movies').then(r => { if (alive) setRecentServer(r); }).catch(() => { if (alive) setRecentServer([]); });
+    return () => { alive = false; };
+  }, []);
+  const recentlyAdded = useMemo(() => (recentServer && recentServer.length ? recentServer : movies.slice(0, 18)), [recentServer, movies]);
 
   const genreRails = useMemo(() => {
     const map = new Map<string, MediaItem[]>();
-    for (const m of movies) {
+    for (const m of movies.slice(0, 50)) { // the first page only: the rails must not reshuffle while the grid below loads more
       for (const g of m.genres || []) {
         if (!map.has(g)) map.set(g, []);
         map.get(g)!.push(m);
@@ -224,7 +277,7 @@ export default function Movies() {
       .map(([genre, list]) => ({ genre, list: list.slice(0, 18) }));
   }, [movies]);
 
-  const filtering = query.trim() !== '' || genre !== 'all' || sort !== 'recent';
+  const filtering = isFiltering(filters) && (query.trim() !== '' || isFiltering({ ...filters, query: '' }));
 
   const filtered = movies;
 
@@ -232,57 +285,93 @@ export default function Movies() {
   useEffect(() => {
     if (firstFilter.current) { firstFilter.current = false; return; }
     let alive = true;
+    // The toolbar is sticky, so a filter can be picked deep in the grid: show the new list from its start.
+    const scroller = document.getElementById('main-content');
+    if (scroller?.scrollTop) scroller.scrollTop = 0;
+    setFailedKey(null); setMoreFailed(false);
+    if (loadedKey === filterKey) return; // typed and undone: the list on screen is the right one
     const timer = setTimeout(() => {
-      setLoadingMore(true);
-      api.media.moviesPage(0, 50, { q: query.trim(), genre, sort }).then(page => {
+      api.media.moviesPage(0, 50, browseOpts(filters)).then(page => {
         if (!alive) return;
-        setMovies(page.items); setTotal(page.total); setVisibleCount(page.items.length);
-      }).catch(() => { if (alive) toast('Could not update movies', 'error'); })
-        .finally(() => { if (alive) setLoadingMore(false); });
+        setMovies(page.items); setTotal(page.total); setVisibleCount(page.items.length); setLoadedKey(filterKey);
+        noteResult(browseOpts(filters), page);
+      }).catch(() => { if (alive) setFailedKey(filterKey); });
     }, 250);
     return () => { alive = false; clearTimeout(timer); };
-  }, [query, genre, sort]);
+  }, [filterKey, filterAttempt]);
 
+  // Rejects when the page could not be loaded: every caller handles that.
   const loadMore = async () => {
-    if (loadingMore || movies.length >= total) return;
-    setLoadingMore(true);
+    if (loadingMore || stale || movies.length >= total) return;
+    setLoadingMore(true); setMoreFailed(false);
     try {
-      const page = await api.media.moviesPage(movies.length, 50, { q: query.trim(), genre, sort });
+      const page = await api.media.moviesPage(movies.length, 50, browseOpts(filters));
+      if (filterKeyRef.current !== filterKey) return; // belongs to the previous filters
       setMovies(prev => [...prev, ...page.items.filter(x => !prev.some(p => p.id === x.id))]);
       setTotal(page.total); setVisibleCount(n => n + page.items.length);
+    } catch (e) {
+      if (filterKeyRef.current === filterKey) setMoreFailed(true);
+      throw e;
     } finally { setLoadingMore(false); }
   };
+  const tryLoadMore = () => { loadMore().catch(() => { /* the button says so */ }); };
   useEffect(() => {
     const node = loadMoreRef.current;
-    if (!node || movies.length >= total || typeof IntersectionObserver === 'undefined') return;
+    if (!node || moreFailed || movies.length >= total || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) loadMore();
+      if (entries.some(entry => entry.isIntersecting)) tryLoadMore();
     }, { rootMargin: '600px 0px' });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [movies.length, total, loadingMore, query, genre, sort]);
+  }, [movies.length, total, loadingMore, moreFailed, stale, filterKey]);
+
+  // ---- Rich detail (cast, studios, trailer, versions, box set, My list) ----
+  const detail = useMediaDetail(selected?.id);
+  // Another title in the open detail ("More like this" sits at the very bottom) starts at its own top.
+  const detailRef = useRef<HTMLDivElement>(null);
+  const shownId = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const swapped = !!shownId.current && !!selected && shownId.current !== selected.id;
+    shownId.current = selected?.id;
+    if (!swapped) return;
+    if (detailRef.current?.parentElement) detailRef.current.parentElement.scrollTop = 0;
+    detailRef.current?.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
+  }, [selected?.id]);
+  // A chip / cast click answers "show me more of this": leave the detail and
+  // filter the grid in ONE navigation (also dropping a lingering ?item=).
+  const filterFromDetail = (patch: Parameters<typeof setFilters>[0]) => {
+    setFilters({ query: '', letter: '', ...patch }, ['item']);
+    setSelected(null);
+    document.getElementById('main-content')?.scrollTo?.({ top: 0 });
+  };
+  const onFavoriteChange = (item: MediaItem, favorite: boolean) => {
+    setMyList(prev => favorite ? [item, ...prev.filter(m => m.id !== item.id)] : prev.filter(m => m.id !== item.id));
+    // While the grid IS "My list", a removal must leave it too.
+    if (filters.mine && !favorite && movies.some(m => m.id === item.id)) {
+      setMovies(prev => prev.filter(m => m.id !== item.id)); setTotal(n => Math.max(0, n - 1));
+      noteResult(browseOpts(filters), { items: movies.filter(m => m.id !== item.id), total: total - 1 });
+    }
+  };
 
   const hero = useMemo<MediaItem | null>(() => {
     const withBackdrop = (arr: MediaItem[]) => arr.find(m => m.backdropUrl || m.posterUrl);
     return withBackdrop(resume) || withBackdrop(movies) || movies[0] || null;
   }, [resume, movies]);
 
-  if (loading) return <LoadingSkeleton />;
+  // Back from another page: reload as many pages as were showing, then the scroll position.
+  useScrollRestore({ ready: !loading && !loadError, count: movies.length, canLoadMore: movies.length < total, busy: loadingMore || stale, loadMore });
 
-  if (!configured || (!filtering && total === 0)) {
+  if (loading) return <MediaPageSkeleton title="Movies" icon={<Icon.Movie size={22} />} />;
+  if (loadError) return <div className="card p-6" role="alert"><h1 className="section-title">Could not load movies</h1><p className="muted my-3">{loadError}</p><button className="btn-primary" onClick={() => setLoadAttempt(n => n + 1)}>Retry</button></div>;
+
+  if (!configured || (!filtering && !stale && total === 0)) {
     return (
       <div className="animate-fade-in">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-xl grid place-items-center bg-brand-500/15 text-brand-400"><Icon.Movie size={22} /></div>
-          <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">Movies</h1>
-            <p className="muted text-sm">Your cinematic library</p>
-          </div>
-        </div>
+        <PageHeader title="Movies" subtitle="Your cinematic library" icon={<NavIcon.Movie size={26} />} />
         <EmptyState
           icon={<Icon.Movie size={30} />}
           title={configured ? 'No movies found' : 'Movies engine not connected'}
-          subtitle={configured ? 'Add movies to your library, or request new titles to be added automatically.' : 'Connect a media server in Settings to stream your movie collection in-app.'}
+          subtitle={configured ? 'Add movies to your library, or request new titles to be added automatically.' : 'An administrator can connect the media server under Integrations.'}
           action={<Link to="/requests" className="btn-primary gap-2"><Icon.Plus size={18} /> Request a movie</Link>}
         />
       </div>
@@ -291,32 +380,15 @@ export default function Movies() {
 
   const heroBg = hero?.backdropUrl || hero?.posterUrl;
 
-  // ---- Search / filter toolbar (shared) ----
-  const toolbar = (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative flex-1 min-w-[180px]">
-          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none"><Icon.Search size={16} /></span>
-          <input
-            className="input !pl-9 w-full"
-            placeholder="Search movies…"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-          />
-          {query && (
-            <button
-              className="absolute right-2 top-1/2 -translate-y-1/2 icon-btn !w-7 !h-7"
-              onClick={() => setQuery('')}
-              aria-label="Clear search"
-            ><Icon.Close size={14} /></button>
-          )}
-        </div>
+  // ---- Search / filter toolbar (MediaToolbar: same place on every media page) ----
+  const controls = (
+    <>
         <Menu
           trigger={
-            <span className="btn-secondary gap-2 whitespace-nowrap">
+            <button type="button" aria-label={`Sort: ${SORT_LABELS[sort]}`} className="btn-secondary gap-2 whitespace-nowrap">
               <Icon.Filter size={16} /> <span className="hidden sm:inline">{SORT_LABELS[sort]}</span><span className="sm:hidden">Sort</span>
               <Icon.ChevronDown size={14} />
-            </span>
+            </button>
           }
           items={(Object.keys(SORT_LABELS) as SortKey[]).map(k => ({
             label: SORT_LABELS[k],
@@ -324,79 +396,81 @@ export default function Movies() {
             onClick: () => setSort(k),
           }))}
         />
-        <Link to="/requests" className="btn-primary gap-2 whitespace-nowrap">
-          <Icon.Plus size={16} /> <span className="hidden sm:inline">Request more</span><span className="sm:hidden">Request</span>
-        </Link>
-      </div>
+        <button type="button" aria-label="Unwatched only" aria-pressed={filters.unwatched} onClick={() => setFilters({ unwatched: !filters.unwatched })}
+          className={cx('gap-2 whitespace-nowrap', filters.unwatched ? 'btn-primary' : 'btn-secondary')} title="Only movies you have not watched">
+          <Icon.Eye size={16} /> <span className="hidden sm:inline">Unwatched</span>
+        </button>
+        <button type="button" aria-label="My list only" aria-pressed={filters.mine} onClick={() => setFilters({ mine: !filters.mine })}
+          className={cx('gap-2 whitespace-nowrap', filters.mine ? 'btn-primary' : 'btn-secondary')} title="Only titles on My list">
+          <Icon.Heart size={16} /> <span className="hidden sm:inline">My list</span>
+        </button>
+    </>
+  );
+  const below = (
+    <>
+      {(filters.person || filters.studio || filters.year) && (
+        <div className="flex flex-wrap gap-2">
+          {([
+            filters.person ? ['person', `With: ${filters.personName || 'this person'}`, { person: '', personName: '' }] : null,
+            filters.studio ? ['studio', `Studio: ${filters.studioName || 'selected'}`, { studio: '', studioName: '' }] : null,
+            filters.year ? ['year', `Year: ${filters.year}`, { year: '' }] : null,
+          ].filter(Boolean) as [string, string, Parameters<typeof setFilters>[0]][]).map(([key, text, clear]) => (
+            <span key={key} className="chip !bg-brand-500/20 !text-brand-100 !border-brand-500/30 gap-1.5 !pr-1">
+              {text}
+              <button type="button" className="icon-btn !w-8 !h-8 -my-1.5" aria-label={`Remove filter ${text}`} onClick={() => setFilters(clear)}><Icon.Close size={12} /></button>
+            </span>
+          ))}
+        </div>
+      )}
 
-      {allGenres.length > 0 && (
-        <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1 snap-x">
+      {sort === 'title' && (
+        <div className="flex gap-1 overflow-x-auto py-2 -mt-2 -mb-1 -mx-2 px-2 scroll-px-2" role="group" aria-label="Jump to letter">
+          {JUMP_LETTERS.map(l => (
+            <button key={l} type="button" aria-pressed={filters.letter === l} onClick={() => setFilters({ letter: filters.letter === l ? '' : l })}
+              className={cx('shrink-0 w-9 h-9 sm:w-7 sm:h-7 rounded-lg text-xs font-semibold transition-colors', filters.letter === l ? 'bg-white text-ink-950' : 'text-slate-400 hover:bg-ink-700 hover:text-white')}
+            >{l}</button>
+          ))}
+        </div>
+      )}
+
+      {genreChips.length > 0 && (
+        <div className="flex gap-2 overflow-x-auto py-2 -mt-2 -mb-1 -mx-2 px-2 scroll-px-2 snap-x">
           <button
             onClick={() => setGenre('all')}
-            className={cx('chip shrink-0 whitespace-nowrap transition-colors', genre === 'all' ? '!bg-brand-500 !text-white !border-brand-500' : 'hover:!bg-white/[0.08]')}
+            className={cx('chip shrink-0 whitespace-nowrap transition-colors', genre === 'all' && 'chip-on')}
           >All</button>
-          {allGenres.map(g => (
+          {genreChips.map(g => (
             <button
               key={g}
               onClick={() => setGenre(g)}
-              className={cx('chip shrink-0 whitespace-nowrap transition-colors', genre === g ? '!bg-brand-500 !text-white !border-brand-500' : 'hover:!bg-white/[0.08]')}
+              className={cx('chip shrink-0 whitespace-nowrap transition-colors', genre === g && 'chip-on')}
             >{g}</button>
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 
   return (
     <div className="animate-fade-in">
-      {/* ---- Search / sort / genre toolbar (sticky near the top, always visible) ---- */}
-      <div className="sticky top-0 z-20 -mx-4 lg:-mx-8 px-4 lg:px-8 pt-1 pb-3 mb-5 bg-ink-950/85 backdrop-blur-xl border-b border-white/[0.05]">
-        {toolbar}
-      </div>
-
-      {/* ---- Hero banner (hidden while actively filtering to focus results) ---- */}
-      {hero && !filtering && (
-        <div className="relative h-[44vh] min-h-[320px] sm:h-[54vh] sm:min-h-[400px] rounded-3xl overflow-hidden mb-8 shadow-float">
-          {heroBg
-            ? <img src={heroBg} srcSet={imageSrcSet(heroBg, [640, 960, 1280])} sizes="100vw" decoding="async" fetchPriority="high" className="absolute inset-0 w-full h-full object-cover scale-105" />
-            : <div className="absolute inset-0 bg-gradient-to-br from-brand-900 to-ink-950" />}
-          <div className="absolute inset-0 bg-gradient-to-t from-ink-950 via-ink-950/60 to-transparent" />
-          <div className="absolute inset-0 bg-gradient-to-r from-ink-950/90 via-ink-950/30 to-transparent" />
-
-          <div className="relative h-full flex flex-col justify-end p-5 sm:p-10 max-w-2xl">
-            {resume.some(r => r.id === hero.id) && (
-              <span className="chip w-fit mb-3 bg-brand-500/20 text-brand-200 border-brand-500/30">Continue watching</span>
-            )}
-            <h1 className="text-2xl sm:text-5xl font-bold text-white tracking-tight drop-shadow-lg line-clamp-2">{hero.name}</h1>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-3 text-sm text-slate-300">
-              {hero.year && <span>{hero.year}</span>}
-              {hero.runtimeMinutes ? <><span className="text-slate-600">•</span><span>{runtimeLabel(hero.runtimeMinutes)}</span></> : null}
-              {hero.communityRating ? <><span className="text-slate-600">•</span><span className="text-accent-amber">★ {hero.communityRating.toFixed(1)}</span></> : null}
-              {(hero.genres || []).slice(0, 2).map(g => <span key={g} className="chip !py-0.5 !px-2 text-[11px]">{g}</span>)}
-            </div>
-            {hero.overview && <p className="text-slate-300 mt-4 line-clamp-3 max-w-xl leading-relaxed hidden sm:block">{hero.overview}</p>}
-            {typeof hero.progressPct === 'number' && hero.progressPct > 0 && hero.progressPct < 99 && (
-              <div className="mt-4 max-w-sm">
-                <div className="h-1 rounded-full bg-white/15 overflow-hidden"><div className="h-full bg-brand-500" style={{ width: `${hero.progressPct}%` }} /></div>
-              </div>
-            )}
-            <div className="flex flex-wrap gap-2 sm:gap-3 mt-6">
-              <button className="btn-primary !px-5 sm:!px-6 !py-3 text-base gap-2" onClick={() => setPlaying(hero)}>
-                <Icon.Play size={20} /> {typeof hero.progressPct === 'number' && hero.progressPct > 0 && hero.progressPct < 99 ? 'Resume' : 'Play'}
-              </button>
-              <button className="btn-secondary !px-5 sm:!px-6 !py-3 text-base gap-2" onClick={() => setSelected(hero)}>
-                <Icon.Info size={20} /> More info
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <PageHeader
+        title="Movies"
+        subtitle={total && !updateFailed ? `${total} movie${total === 1 ? '' : 's'}${filtering ? ' match' : ' in your library'}` : 'Your cinematic library'}
+        icon={<NavIcon.Movie size={26} />}
+        actions={
+          <Link to="/requests" className="btn-primary gap-2 whitespace-nowrap">
+            <Icon.Plus size={16} /> <span className="hidden sm:inline">Request more</span><span className="sm:hidden">Request</span>
+          </Link>
+        }
+      />
+      <MediaToolbar query={query} onQuery={setQuery} placeholder="Search movies…" controls={controls} below={below} />
 
       {/* ---- Rails (hidden while filtering) ---- */}
       {!filtering && (
         <>
-          {resume.length > 0 && <PosterRail title="Continue watching" items={resume} aspect="landscape" isWatched={isWatched} onOpen={setSelected} />}
-          {recs.length > 0 && <PosterRail title="Recommended for you" subtitle="Picked from what you love" items={recs} aspect="portrait" isWatched={isWatched} onOpen={setSelected} />}
+          {resume.length > 0 && <PosterRail title="Continue watching" items={resume} aspect="landscape" isWatched={isWatched} onOpen={setSelected} eager={5} />}
+          {myList.length > 0 && <PosterRail title="My list" items={myList} aspect="portrait" isWatched={isWatched} onOpen={setSelected} />}
+          {recs.length > 0 && <PosterRail title="Recommended for you" subtitle="Picked from what you love" items={recs} aspect="portrait" isWatched={isWatched} onOpen={setSelected} eager={resume.length ? 0 : 8} />}
           <PosterRail title="Recently added" items={recentlyAdded} aspect="portrait" isWatched={isWatched} onOpen={setSelected} />
           {genreRails.map(({ genre, list }) => (
             <PosterRail key={genre} title={genre} items={list} aspect="portrait" isWatched={isWatched} onOpen={setSelected} />
@@ -406,26 +480,36 @@ export default function Movies() {
 
       {/* ---- Full library grid ---- */}
       <div className="mt-4">
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="section-title">{filtering ? 'Results' : 'All movies'}</h2>
-          <span className="muted text-sm">{total} title{total === 1 ? '' : 's'}</span>
-        </div>
-        {filtered.length === 0 ? (
+        <SectionHead title={filtering ? 'Results' : 'All movies'} count={total && !updateFailed ? `${total} title${total === 1 ? '' : 's'}` : undefined} className="mb-4" />
+        {updateFailed ? (
+          <div className="card p-6" role="alert">
+            <p className="text-slate-200 mb-3">Could not load these movies. Check your connection and try again.</p>
+            <button type="button" className="btn-primary" onClick={() => setFilterAttempt(n => n + 1)}>Try again</button>
+          </div>
+        ) : filtered.length === 0 && stale ? (
+          <div className="grid place-items-center py-20" role="status" aria-label="Loading movies"><Spinner size={26} /></div>
+        ) : filtered.length === 0 ? (
           <EmptyState
             icon={<Icon.Search size={28} />}
-            title="No matches"
-            subtitle="No movies match your filters. Try a different search, or request the title to be added."
-            action={<Link to="/requests" className="btn-primary gap-2"><Icon.Plus size={18} /> Request it</Link>}
+            title={filters.mine ? 'Nothing on your list here' : 'No matches'}
+            subtitle={filters.mine ? 'Add a movie with the heart button in its details, or turn off "My list" to see everything.' : 'No movies match your filters. Try a different search, or request the title to be added.'}
+            action={(
+              <div className="flex flex-wrap justify-center gap-3">
+                {!filters.mine && <Link to="/requests" className="btn-primary gap-2"><Icon.Plus size={18} /> Request it</Link>}
+                <button type="button" className="btn-secondary" onClick={() => setFilters({ ...DEFAULT_FILTERS, sort })}>Show all movies</button>
+              </div>
+            )}
           />
         ) : (
           <>
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-3 sm:gap-4">
+            <div aria-busy={stale} className={cx('transition-opacity', stale && 'opacity-50', 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-3 sm:gap-4')}>
               {filtered.slice(0, visibleCount).map(m => <CheckPoster key={m.id} item={m} aspect="portrait" watched={isWatched(m)} onClick={() => setSelected(m)} />)}
             </div>
-            {movies.length < total && (
-              <button ref={loadMoreRef} type="button" onClick={loadMore} disabled={loadingMore}
-                className="btn-secondary mx-auto mt-6">
-                {loadingMore ? 'Loading…' : 'Show more'} <span className="muted text-xs">({total - movies.length} remaining)</span>
+            {moreFailed && <p className="muted text-sm text-center mt-6" role="alert">Could not load more movies.</p>}
+            {movies.length < total && !stale && (
+              <button ref={loadMoreRef} type="button" onClick={tryLoadMore} disabled={loadingMore}
+                className={cx('btn-secondary flex w-fit mx-auto', moreFailed ? 'mt-3' : 'mt-6')}>
+                {loadingMore ? 'Loading…' : moreFailed ? 'Try again' : 'Show more'} <span className="muted text-xs">({total - movies.length} remaining)</span>
               </button>
             )}
           </>
@@ -433,88 +517,82 @@ export default function Movies() {
       </div>
 
       {/* ---- Detail modal ---- */}
-      <Modal open={!!selected} onClose={() => setSelected(null)} size="xl" motion="fade">
+      {/* backCloses off: this detail is already in the URL (?item=), so Back closes it through the router. */}
+      <Modal open={!!selected} onClose={() => setSelected(null)} size="xl" motion="fade" bleed ariaLabel={selected?.name || 'Movie details'} backCloses={false}>
         {selected && (
-          <div className="-m-5 w-[calc(100vw-2rem)] sm:w-auto overflow-x-hidden">
+          <div ref={detailRef} className="-m-5 w-[calc(100vw-2rem)] sm:w-auto overflow-x-hidden">
             <div className="relative h-52 sm:h-72 overflow-hidden rounded-t-2xl">
               {(selected.backdropUrl || selected.posterUrl)
-                ? <img src={selected.backdropUrl || selected.posterUrl} srcSet={imageSrcSet(selected.backdropUrl || selected.posterUrl, [640, 960, 1280])} sizes="(max-width: 640px) 100vw, 896px" decoding="async" className="w-full h-full object-cover" />
-                : <div className="w-full h-full bg-gradient-to-br from-brand-900 to-ink-900" />}
-              <div className="absolute inset-0 bg-gradient-to-t from-ink-900 via-ink-900/40 to-transparent" />
+                ? <img src={selected.backdropUrl || selected.posterUrl} srcSet={imageSrcSet(selected.backdropUrl || selected.posterUrl, [640, 960, 1280])} sizes="(max-width: 640px) 100vw, 896px" alt="" decoding="async" className="w-full h-full object-cover" />
+                : <div className="w-full h-full bg-ink-700" />}
               <button
-                className="absolute top-3 right-3 icon-btn bg-black/40 text-white hover:bg-black/60 backdrop-blur-sm"
+                className="absolute top-3 right-3 icon-btn !w-11 !h-11 bg-ink-950 text-white"
                 onClick={() => setSelected(null)}
                 aria-label="Close"
               ><Icon.Close size={18} /></button>
             </div>
             <div className="px-5 sm:px-8 pb-7 -mt-20 sm:-mt-24 relative flex flex-col sm:flex-row gap-5 sm:gap-6">
-              <div className="w-28 sm:w-44 shrink-0 self-start rounded-xl overflow-hidden shadow-float bg-ink-800 aspect-[2/3]">
+              <div className="w-28 sm:w-44 shrink-0 self-start rounded-xl overflow-hidden ring-[5px] ring-ink-850 bg-ink-700 aspect-[2/3]">
                 {(selected.posterUrl || selected.thumbUrl)
-                  ? <img src={selected.posterUrl || selected.thumbUrl} srcSet={imageSrcSet(selected.posterUrl || selected.thumbUrl, [240, 480])} sizes="(max-width: 640px) 112px, 176px" decoding="async" className="block w-full h-full object-cover" />
+                  ? <img src={selected.posterUrl || selected.thumbUrl} srcSet={imageSrcSet(selected.posterUrl || selected.thumbUrl, [240, 480])} sizes="(max-width: 640px) 112px, 176px" alt={`${selected.name} poster`} decoding="async" className="block w-full h-full object-cover" />
                   : <div className="w-full h-full grid place-items-center text-slate-600"><Icon.Movie size={32} /></div>}
               </div>
-              <div className="flex-1 min-w-0 sm:pt-24">
-                <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">{selected.name}</h2>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-sm text-slate-300">
+              {/* Phones: Play/Resume comes right under the title (CSS order), like the
+                  series detail — it used to sit below the overview, off-screen. */}
+              <div className="flex-1 min-w-0 sm:pt-28 flex flex-col">
+                <h2 className="order-1 sm:order-none text-3xl sm:text-[2.625rem] leading-[1.08] font-bold text-white">{selected.name}</h2>
+                <div className="order-2 sm:order-none flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-sm text-slate-300">
                   {selected.year && <span>{selected.year}</span>}
                   {selected.runtimeMinutes ? <><span className="text-slate-600">•</span><span>{runtimeLabel(selected.runtimeMinutes)}</span></> : null}
-                  {selected.communityRating ? <Badge color="amber">★ {selected.communityRating.toFixed(1)}</Badge> : null}
+                  {selected.communityRating ? <><span className="text-slate-600">•</span><span className="inline-flex items-center gap-1.5 font-bold text-white"><Icon.Star size={13} filled /> {selected.communityRating.toFixed(1)}</span></> : null}
                 </div>
-                {(selected.genres || []).length > 0 && (
-                  <div className="flex flex-wrap gap-2 mt-3">
-                    {selected.genres!.map(g => <span key={g} className="chip !py-0.5 !px-2.5 text-[11px]">{g}</span>)}
-                  </div>
-                )}
-                {selected.overview && <p className="text-slate-300 mt-4 leading-relaxed text-sm max-w-2xl">{selected.overview}</p>}
+                <div className="order-4 sm:order-none">
+                  <ClickableChips genres={selected.genres} year={selected.year} studios={detail?.studios}
+                    onGenre={g => filterFromDetail({ genre: g })} onYear={y => filterFromDetail({ year: y })}
+                    onStudio={s => filterFromDetail({ studio: s.id, studioName: s.name })} />
+                  <MediaFacts detail={detail} onPerson={p => filterFromDetail({ person: p.id, personName: p.name })}
+                    onStudio={s => filterFromDetail({ studio: s.id, studioName: s.name })} />
+                </div>
+                {selected.overview && <p className="order-4 sm:order-none text-slate-300 mt-4 leading-relaxed text-sm max-w-2xl">{selected.overview}</p>}
                 {typeof selected.progressPct === 'number' && selected.progressPct > 0 && selected.progressPct < 99 && (
-                  <div className="mt-4 max-w-xs">
+                  <div className="order-3 sm:order-none mt-3 sm:mt-4 max-w-xs">
                     <div className="flex justify-between text-xs muted mb-1"><span>Watched</span><span>{Math.round(selected.progressPct)}%</span></div>
-                    <div className="h-1.5 rounded-full bg-white/10 overflow-hidden"><div className="h-full bg-brand-500" style={{ width: `${selected.progressPct}%` }} /></div>
+                    <div className="h-[5px] rounded-full bg-ink-600 overflow-hidden"><div className="h-full bg-brand-500" style={{ width: `${selected.progressPct}%` }} /></div>
                   </div>
                 )}
-                <div className="flex flex-wrap gap-3 mt-6">
+                <div className="order-3 sm:order-none flex flex-wrap gap-3 mt-4 sm:mt-6">
                   <button className="btn-primary !px-6 !py-3 text-base gap-2" onClick={() => setPlaying(selected)}>
                     <Icon.Play size={20} /> {typeof selected.progressPct === 'number' && selected.progressPct > 0 && selected.progressPct < 99 ? 'Resume' : 'Play'}
                   </button>
+                  {typeof selected.progressPct === 'number' && selected.progressPct > 0 && selected.progressPct < 99 && (
+                    <button className="btn-secondary !px-5 !py-3 gap-2" onClick={() => setPlaying({ ...selected, positionTicks: 0, progressPct: 0, _fromStart: true } as typeof selected)}>
+                      <Icon.Refresh size={18} /> From beginning
+                    </button>
+                  )}
                   <button
-                    className={cx('!px-5 !py-3 gap-2', isWatched(selected) ? 'btn-primary !bg-brand-600/80' : 'btn-secondary')}
+                    className={cx('!px-5 !py-3 gap-2', isWatched(selected) ? 'btn-secondary !text-brand-400 !border-brand-500' : 'btn-secondary')}
                     onClick={() => toggleWatched(selected)}
                   >
                     <Icon.Check size={18} /> {isWatched(selected) ? 'Watched' : 'Mark watched'}
                   </button>
-                  <button className="btn-secondary !px-5 !py-3" onClick={() => setSelected(null)}>Close</button>
+                  <FavoriteButton itemId={selected.id} favorite={detail?.favorite} className="!px-5 !py-3" onChange={fav => onFavoriteChange(selected, fav)} />
+                  {/* Phones close with the X on the artwork (or Back); this would just push Play down. */}
+                  <button className="btn-secondary !px-5 !py-3 hidden sm:inline-flex" onClick={() => setSelected(null)}>Close</button>
                 </div>
               </div>
             </div>
 
-            {/* ---- More like this ---- */}
-            <div className="px-5 sm:px-8 pb-8">
-              <h3 className="section-title mb-3">More like this</h3>
-              {/* Reserve the loaded row's height for every state so the modal
-                  opens at its settled size instead of growing (and re-centering)
-                  when the results arrive a beat later. */}
-              <div className="min-h-[13.5rem] sm:min-h-[15.25rem] grid">
-                {similar === null ? (
-                  <div className="place-self-center"><Spinner size={26} /></div>
-                ) : similar.length === 0 ? (
-                  <p className="muted text-sm py-2">No similar titles found yet.</p>
-                ) : (
-                  <div className="self-start w-full min-w-0 flex gap-3 sm:gap-4 overflow-x-auto pb-2 -mx-1 px-1 snap-x">
-                    {similar.map(s => (
-                      <div key={s.id} className="snap-start shrink-0 w-28 sm:w-32">
-                        <CheckPoster item={s} aspect="portrait" watched={isWatched(s)} onClick={() => setSelected(s)} />
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            <CastRail people={detail?.people || []} onPerson={p => filterFromDetail({ person: p.id, personName: p.name })} />
+            <CollectionRail collection={detail?.collection} currentId={selected.id} isWatched={isWatched} onOpen={setSelected} />
+
+            <SimilarRail items={similar} failed={similarFailed} slow={similarSlow} onRetry={retrySimilar} className="px-5 sm:px-8 pb-8"
+              renderItem={s => <CheckPoster item={s} aspect="portrait" watched={isWatched(s)} onClick={() => setSelected(s)} />} />
           </div>
         )}
       </Modal>
 
       {/* ---- Fullscreen player ---- */}
-      {playing && <VideoPlayer item={playing} onClose={() => setPlaying(null)} />}
+      {playing && <VideoPlayer item={playing} onClose={closePlayer} />}
     </div>
   );
 }

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 
 let loginCalls = 0;
+let loginGate: Promise<void> = Promise.resolve();
 mock.module(new URL('../src/lib/auth.js', import.meta.url).href, {
   namedExports: {
-    login: async () => { loginCalls++; return null; },
+    login: async () => { loginCalls++; await loginGate; return null; },
     authMiddleware: (_req: any, _res: any, next: () => void) => next(),
     csrfProtection: (_req: any, _res: any, next: () => void) => next(),
     findUserById: () => undefined,
@@ -121,4 +122,34 @@ test('one IP cannot bypass throttling by spraying distinct usernames', async () 
   assert.equal(loginCalls - before, 25, 'blocked requests must not perform another password hash');
 });
 
+test('a parallel burst cannot out-run the limiter while password hashes are still in flight', async () => {
+  const ip = '198.51.100.40';
+  const before = loginCalls;
+  let release!: () => void;
+  loginGate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const burst = Array.from({ length: 20 }, () => attempt(ip, 'burst-account'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(loginCalls - before, 5, 'only as many guesses as failures remain may reach the password hash');
+    release();
+    const statuses = (await Promise.all(burst)).map(result => result.status);
+    assert.equal(statuses.filter(status => status === 401).length, 5);
+    assert.equal(statuses.filter(status => status === 429).length, 15);
+  } finally { release(); loginGate = Promise.resolve(); }
+  assert.equal((await attempt(ip, 'burst-account')).status, 429);
+});
+
 test.after(() => mock.reset());
+
+test('signing out clears the cookie and the pictures the browser kept', () => {
+  const handler = router.stack.find((layer: any) => layer.route?.path === '/logout').route.stack.at(-1).handle;
+  const headers = new Map<string, string>();
+  let cleared = '';
+  handler({ headers: {}, get: () => undefined }, {
+    clearCookie(name: string) { cleared = name; },
+    setHeader(name: string, value: string) { headers.set(name.toLowerCase(), value); },
+    json() {},
+  });
+  assert.equal(cleared, 'cb_token');
+  assert.equal(headers.get('clear-site-data'), '"cache"', 'never "storage": that would delete offline downloads');
+});

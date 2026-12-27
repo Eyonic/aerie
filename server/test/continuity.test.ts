@@ -101,3 +101,16 @@ test('video state is reduced to safe scalar fields', () => {
     video: { itemId: 'movie-1', position: 123.25, paused: true },
   });
 });
+
+test('a part of a book keeps its place in the whole book', () => {
+  const track = {
+    id: 'book:11', title: 'Part 2', kind: 'audiobook', streamUrl: '/api/books/file/book/11',
+    timelineOffsetSec: 3600, totalDurationSec: 7200, workTitle: 'The Book',
+  };
+  const handoff = (extra = {}) => (normalizeHandoffPayload({
+    path: '/audiobooks', audio: { index: 0, position: 5, playing: true, queue: [{ ...track, ...extra }] },
+  }) as any).audio.queue[0];
+  assert.deepEqual(handoff(), track);
+  assert.equal(handoff({ timelineOffsetSec: 0 }).timelineOffsetSec, 0, 'the first part starts at 0, which is not "unknown"');
+  assert.equal('timelineOffsetSec' in handoff({ timelineOffsetSec: -1 }), false);
+});

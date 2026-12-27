@@ -42,6 +42,7 @@ r.post('/transcribe', async (req: AuthedRequest, res, next) => {
   try {
     const { pcm, lang } = req.body || {};
     if (!pcm) return res.status(400).json({ error: 'no_audio' });
+    if (typeof pcm !== 'string') return res.status(400).json({ error: 'invalid_audio' });
     const buf = Buffer.from(pcm, 'base64');
     const text = await whisper.transcribe(buf, lang || 'en');
     audit(req.user!.id, req.user!.username, 'transcribe', `${buf.length} bytes`);
@@ -66,7 +67,7 @@ r.post('/voice-command', async (req: AuthedRequest, res, next) => {
 });
 
 // Agentic assistant: Ollama tool-calling loop. Streams NDJSON events:
-//   {type:'tool', name, args} | {type:'tool_result', name, result} | {type:'text', content} | {type:'done'}
+//   {type:'tool', name, args} | {type:'tool_result', name, result} | {type:'text', content} | {type:'error', error} | {type:'done'}
 r.post('/agent', async (req: AuthedRequest, res, next) => {
   try {
     const { messages } = req.body || {};
@@ -87,37 +88,43 @@ r.post('/agent', async (req: AuthedRequest, res, next) => {
     audit(req.user!.id, req.user!.username, 'ai_request', 'agent', req.ip,
       { provider: decision.provider, external: decision.external });
 
-    let lastContent = '';
+    let answer = '';
+    let failed = false;
     for (let step = 0; step < 6; step++) {
       let turn;
       try { turn = await ai.chatWithTools(convo, tools, { temperature: 0.3, provider: provider(req), signal: controller.signal }); }
-      catch (e) { send({ type: 'text', content: 'The AI is unavailable right now.' }); break; }
-      lastContent = turn.content;
-      if (turn.toolCalls.length) {
-        convo.push(turn.rawMessage);
-        for (const c of turn.toolCalls) {
-          send({ type: 'tool', name: c.name, args: c.args });
-          const result = await execTool(c.name, c.args || {}, { username: req.user!.username, userId: req.user!.id, user: req.user! }).catch((e) => ({ error: String(e) }));
-          send({ type: 'tool_result', name: c.name, result });
-          convo.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: JSON.stringify(result).slice(0, 8000) });
-        }
-        continue; // let the model use the results
+      catch { failed = true; break; }
+      answer = turn.content.trim() ? turn.content : '';
+      if (!turn.toolCalls.length) break;
+      answer = '';
+      convo.push(turn.rawMessage);
+      for (const c of turn.toolCalls) {
+        // Stop must also stop the work: no image or playlist after the member pressed it.
+        if (controller.signal.aborted) return;
+        send({ type: 'tool', name: c.name, args: c.args });
+        const result = await execTool(c.name, c.args || {}, { username: req.user!.username, userId: req.user!.id, user: req.user! }).catch((e) => ({ error: String(e?.message || e) }));
+        send({ type: 'tool_result', name: c.name, result });
+        convo.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: JSON.stringify(result).slice(0, 8000) });
       }
-      // No tool calls -> the tool-decision pass (chatWithTools) already produced the full
-      // answer in `lastContent`. Emit THAT progressively instead of re-running the model via
-      // chatStream. The old code double-generated the reply (one silent full pass here, then a
-      // second streamed pass), which is why plain-text answers sat on bouncing dots for several
-      // seconds and could even differ between the two passes.
-      if (lastContent.trim()) {
-        const parts = lastContent.match(/\S+\s*/g) || [lastContent];
-        for (const p of parts) send({ type: 'text', content: p });
-      } else {
-        // Nothing was generated -> fall back to a single fresh streamed answer.
-        const finalMsgs = [...convo, { role: 'user', content: 'Answer now based on everything above. Do not call tools.' }];
-        try { for await (const chunk of ai.chatStream(finalMsgs, { provider: provider(req), signal: controller.signal })) send({ type: 'text', content: chunk }); } catch { /* */ }
-      }
-      break;
     }
+    if (controller.signal.aborted) return;
+    if (answer) {
+      // The tool-decision pass already wrote the whole answer: send that one, do not run the model twice.
+      for (const part of answer.match(/\S+\s*/g) || [answer]) send({ type: 'text', content: part });
+    } else if (!failed) {
+      // Nothing written yet, or every step went to tools: ask once more for the answer itself.
+      const finalMsgs = [...convo, { role: 'user', content: 'Answer now based on everything above. Do not call tools.' }];
+      let wrote = false;
+      try {
+        for await (const chunk of ai.chatStream(finalMsgs, { provider: provider(req), signal: controller.signal })) {
+          if (chunk.trim()) wrote = true;
+          send({ type: 'text', content: chunk });
+        }
+      } catch { failed = true; }
+      if (!wrote) failed = true;
+    }
+    if (controller.signal.aborted) return;
+    if (failed) send({ type: 'error', error: 'ai_unavailable' });
     send({ type: 'done' });
     res.end();
   } catch (e) {
@@ -191,7 +198,8 @@ r.post('/doc-action', async (req: AuthedRequest, res, next) => {
       const result = await ai.instruct(instruction, source, 0.1, { provider: selectedProvider });
       return res.json({ action, original: text, suggestion: result.trim(), provider: selectedProvider, targetLanguage: target });
     }
-    const instruction = DOC_ACTIONS[action];
+    // hasOwn: "constructor"/"toString" must not resolve to Object.prototype members.
+    const instruction = typeof action === 'string' && Object.hasOwn(DOC_ACTIONS, action) ? DOC_ACTIONS[action] : '';
     if (!instruction) return res.status(400).json({ error: 'unknown_action' });
     audit(req.user!.id, req.user!.username, 'ai_request', `doc:${action}`);
     const result = await ai.instruct(instruction, source, 0.4, { provider: provider(req) });
@@ -203,6 +211,7 @@ r.post('/doc-action', async (req: AuthedRequest, res, next) => {
 r.post('/sheet-action', async (req: AuthedRequest, res, next) => {
   try {
     const { action, grid } = req.body || {};
+    if (!Array.isArray(grid)) return res.status(400).json({ error: 'grid_required' });
     const gridText = JSON.stringify(grid).slice(0, 12000);
     const prompts: Record<string, string> = {
       explain: 'Explain what this spreadsheet contains and its structure.',
@@ -215,8 +224,9 @@ r.post('/sheet-action', async (req: AuthedRequest, res, next) => {
       charts: 'Suggest which charts would best visualize this data and why.',
       clean: 'Suggest how to clean and normalize this messy data.',
     };
-    const instruction = prompts[action] || prompts.explain;
-    audit(req.user!.id, req.user!.username, 'ai_request', `sheet:${action}`);
+    const known = typeof action === 'string' && Object.hasOwn(prompts, action) ? action : 'explain';
+    const instruction = prompts[known];
+    audit(req.user!.id, req.user!.username, 'ai_request', `sheet:${known}`);
     const result = await ai.instruct(
       'You are a spreadsheet analysis assistant. Data is a 2D JSON array (rows of cells).',
       `${instruction}\n\nData:\n${gridText}`, 0.3, { provider: provider(req) });

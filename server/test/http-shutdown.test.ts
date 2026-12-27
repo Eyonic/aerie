@@ -6,7 +6,7 @@ import {
   connectionCount,
   subscribe,
 } from '../src/services/events.js';
-import { beginHttpDrain } from '../src/services/http-shutdown.js';
+import { beginHttpDrain, tuneHttpServer } from '../src/services/http-shutdown.js';
 
 async function bounded<T>(promise: Promise<T>, milliseconds = 2_000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -106,4 +106,60 @@ test('HTTP drain releases a real SSE keep-alive connection without the stop time
   await bounded(Promise.all([result.drained, responseEnded]));
   assert.equal(connectionCount(), 0);
   assert.equal(server.listening, false);
+});
+
+test('a slow upload is not cut off by the request time limit', async t => {
+  const upload = async (tuned: boolean) => {
+    // Node's own 5 minutes, scaled down.
+    const server = http.createServer({ requestTimeout: 100, headersTimeout: 100, connectionsCheckingInterval: 25 }, (request, response) => {
+      request.resume();
+      request.on('end', () => response.end('ok'));
+    });
+    if (tuned) tuneHttpServer(server);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    return bounded(new Promise<number>(resolve => {
+      const request = http.request({ host: '127.0.0.1', port: (server.address() as any).port, method: 'POST' }, response => {
+        response.resume(); resolve(response.statusCode!);
+      });
+      request.on('error', () => resolve(0));
+      request.write('first part');
+      setTimeout(() => request.end('last part'), 500);
+    }));
+  };
+  assert.notEqual(await upload(false), 200);
+  assert.equal(await upload(true), 200);
+});
+
+test('a connection that only becomes idle during the drain does not hold up the stop', async t => {
+  const agent = new http.Agent({ keepAlive: true });
+  const server = http.createServer((_request, response) => { setTimeout(() => response.end('done'), 200); });
+  tuneHttpServer(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { agent.destroy(); server.closeAllConnections(); });
+  const answered = new Promise<void>(resolve => {
+    http.get({ host: '127.0.0.1', port: (server.address() as any).port, agent }, response => { response.resume(); response.on('end', resolve); });
+  });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await bounded(Promise.all([beginHttpDrain(server, []).drained, answered]));
+});
+
+test('an upload that stops moving is dropped; a slow answer is not', async t => {
+  const server = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => setTimeout(() => response.end('ok'), 600));
+  });
+  tuneHttpServer(server, 200);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const post = (finish: boolean) => bounded(new Promise<number>(resolve => {
+    const request = http.request({ host: '127.0.0.1', port: (server.address() as any).port, method: 'POST' }, response => {
+      response.resume(); resolve(response.statusCode!);
+    });
+    request.on('error', () => resolve(0));
+    request.write('first part');
+    if (finish) request.end('last part');
+  }));
+  assert.equal(await post(true), 200);
+  assert.equal(await post(false), 0);
 });

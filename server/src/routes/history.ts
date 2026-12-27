@@ -3,11 +3,14 @@ import { db } from '../lib/db.js';
 
 const r = Router();
 const KINDS = new Set(['movie', 'episode', 'video', 'music', 'audiobook', 'podcast']);
+const MAX_SECONDS = 10 * 365 * 24 * 60 * 60;
 
 function cleanImageUrl(u?: string | null) {
   if (!u) return null;
   try {
     const url = new URL(u, 'http://aerie.local');
+    // data:, blob:, javascript: … have no place in a stored artwork path.
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     url.searchParams.delete('token');
     return `${url.pathname}${url.search}${url.hash}`;
   } catch {
@@ -21,9 +24,18 @@ const rowFields = `
 `;
 
 r.post('/beat', (req: any, res) => {
-  const { kind, itemId, title, subtitle, imageUrl, positionSec, durationSec } = req.body || {};
+  const body = req.body || {};
+  const { kind, positionSec, durationSec, playedSec } = body;
   if (!KINDS.has(kind)) return res.status(400).json({ error: 'invalid_kind' });
-  if (!itemId || !title) return res.status(400).json({ error: 'missing_fields' });
+  // Everything below is stored verbatim per user, so bound it here.
+  const itemId = typeof body.itemId === 'number' ? String(body.itemId) : body.itemId;
+  if (typeof itemId !== 'string' || typeof body.title !== 'string' || !itemId || !body.title) {
+    return res.status(400).json({ error: 'missing_fields' });
+  }
+  if (itemId.length > 128) return res.status(400).json({ error: 'invalid_item_id' });
+  const title = body.title.slice(0, 300);
+  const subtitle = typeof body.subtitle === 'string' && body.subtitle ? body.subtitle.slice(0, 300) : null;
+  const imageUrl = typeof body.imageUrl === 'string' && body.imageUrl.length <= 2048 ? body.imageUrl : null;
 
   const now = new Date();
   const nowIso = now.toISOString();
@@ -32,22 +44,34 @@ r.post('/beat', (req: any, res) => {
   const row = db.prepare('SELECT last_ts lastTs FROM play_history WHERE user_id=? AND kind=? AND item_id=? AND day=?')
     .get(userId, kind, String(itemId), day) as any;
 
-  const pos = Number.isFinite(Number(positionSec)) ? Number(positionSec) : 0;
-  const dur = Number.isFinite(Number(durationSec)) ? Number(durationSec) : 0;
+  const seconds = (value: unknown) => {
+    const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+    return Number.isFinite(n) ? Math.min(MAX_SECONDS, Math.max(0, n)) : 0;
+  };
+  const dur = seconds(durationSec);
+  const pos = dur > 0 ? Math.min(seconds(positionSec), dur) : seconds(positionSec);
   const img = cleanImageUrl(imageUrl);
   if (row) {
     const last = Date.parse(String(row.lastTs));
     const gap = Number.isFinite(last) ? Math.max(0, (now.getTime() - last) / 1000) : 20;
-    const credit = gap > 120 ? 20 : Math.min(Math.max(gap, 0), 60);
+    // Current clients report the seconds actually played since their last beat,
+    // so a pause is never counted; wall-clock time still bounds the claim. Older
+    // clients only imply it through the gap: a long gap is a resume (they beat
+    // on `play`), which by itself proves no listening at all.
+    const credit = playedSec != null && Number.isFinite(Number(playedSec))
+      ? Math.min(Math.max(Number(playedSec), 0), 60, gap + 5)
+      : gap > 120 ? 0 : Math.min(gap, 60);
+    // Floored, never rounded up: over many short beats the half seconds added up to extra listening time.
     db.prepare(`UPDATE play_history
       SET seconds=seconds+?, position_sec=?, duration_sec=?, last_ts=?, title=?, subtitle=?, image_url=?
       WHERE user_id=? AND kind=? AND item_id=? AND day=?`)
-      .run(Math.round(credit), pos, dur, nowIso, String(title), subtitle ?? null, img, userId, kind, String(itemId), day);
+      .run(Math.floor(credit), pos, dur, nowIso, String(title), subtitle ?? null, img, userId, kind, String(itemId), day);
   } else {
     db.prepare(`INSERT INTO play_history
       (user_id, kind, item_id, day, title, subtitle, image_url, seconds, position_sec, duration_sec, first_ts, last_ts)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(userId, kind, String(itemId), day, String(title), subtitle ?? null, img, 20, pos, dur, nowIso, nowIso);
+      // The first beat fires as playback starts: nothing has been heard yet.
+      .run(userId, kind, String(itemId), day, String(title), subtitle ?? null, img, 0, pos, dur, nowIso, nowIso);
   }
   res.json({ ok: true });
 });

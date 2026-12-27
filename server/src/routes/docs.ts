@@ -12,7 +12,7 @@ import { ensureFileCatalog, listFileCatalog } from '../services/file-catalog.js'
 import * as storage from '../services/storage.js';
 import * as writes from '../services/storage-write.js';
 import {
-  exportDocument, importDocument, officeMime, OFFICE_LIMITS,
+  exportDocument, importDocument, officeMime, officeUploadError, OFFICE_LIMITS,
   type DocumentExportType, type DocumentImportType,
 } from '../services/office-conversion.js';
 import {
@@ -22,7 +22,7 @@ import {
 const r = Router();
 const importTmp = path.join(config.filesRoot, '.office-imports-tmp');
 fs.mkdirSync(importTmp, { recursive: true });
-const upload = multer({ storage: boundedDiskStorage(importTmp), limits: {
+const upload = multer({ storage: boundedDiskStorage(importTmp), defParamCharset: 'utf8', limits: {
   files: 1, fields: 2, parts: 4, fieldNameSize: 100, fieldSize: 1024, fileSize: OFFICE_LIMITS.maxInputBytes,
 } });
 const IMPORT_EXT = /\.(docx|odt)$/i;
@@ -67,7 +67,9 @@ async function convertAndSave(req: AuthedRequest, buffer: Buffer, filename: stri
 r.get('/', async (req: AuthedRequest, res, next) => {
   try {
     const user = req.user!;
-    await ensureFileCatalog(user, { waitForRefresh: true });
+    // Serve the last catalog immediately (writes upsert their own row) and let
+    // a stale catalog refresh in the background; only a cold catalog waits.
+    await ensureFileCatalog(user);
     const out = listFileCatalog(user.id, {
       extensions: ['.md', '.markdown', '.cbxdoc', '.txt'],
       includeFolders: false,
@@ -86,7 +88,7 @@ r.get('/', async (req: AuthedRequest, res, next) => {
 
 // Import a local Office file into /Documents. The upload is temporary; only
 // the native .cbxdoc copy enters Aerie storage.
-r.post('/import', reserveUploadIngress, withUploadIngressCleanup(upload.single('file')), async (req: AuthedRequest, res, next) => {
+r.post('/import', reserveUploadIngress, withUploadIngressCleanup(upload.single('file')), officeUploadError, async (req: AuthedRequest, res, next) => {
   const file = (req as any).file as { path: string; originalname: string; size: number } | undefined;
   let failure: unknown;
   try {

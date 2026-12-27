@@ -18,6 +18,7 @@ describe('authentication private-state lifecycle', () => {
   const activate = vi.fn(async () => undefined);
   const lock = vi.fn(async () => undefined);
   const setToken = vi.fn();
+  const getToken = vi.fn((): string | null => null);
   const setApiAccountScope = vi.fn();
   const invalidateApiAccountScope = vi.fn();
   const acknowledgeApiAuthMarker = vi.fn();
@@ -36,6 +37,7 @@ describe('authentication private-state lifecycle', () => {
     vi.doMock('../src/lib/api', () => ({
       api,
       setToken,
+      getToken,
       setApiAccountScope,
       invalidateApiAccountScope,
       acknowledgeApiAuthMarker,
@@ -100,5 +102,59 @@ describe('authentication private-state lifecycle', () => {
 
     finishRemoteLogout();
     await pending;
+  });
+
+  it('never opens the account again by itself after a sign-out the server did not hear', async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal('location', new URL('http://aerie.test/login'));
+    vi.stubGlobal('localStorage', { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) });
+    const away = new TypeError('Failed to fetch');
+    api.logout.mockRejectedValueOnce(away);
+    api.me.mockResolvedValue({ user: member(7) });
+    const first = await import('../src/lib/store');
+    first.useAuth.setState({ user: member(7), loading: false });
+    await first.useAuth.getState().logout();
+    expect(first.useAuth.getState()).toMatchObject({ user: null, unreachable: true, signOutWaiting: true });
+
+    // Opened again, the server still away, and then back.
+    vi.resetModules();
+    const { useAuth } = await import('../src/lib/store');
+    api.logout.mockRejectedValueOnce(away);
+    await useAuth.getState().init();
+    expect(useAuth.getState()).toMatchObject({ user: null, loading: false, unreachable: true, signOutWaiting: true });
+    await useAuth.getState().init();
+    expect(api.logout).toHaveBeenCalledTimes(3);
+    expect(api.me).not.toHaveBeenCalled();
+    expect(useAuth.getState()).toMatchObject({ user: null, unreachable: false, signOutWaiting: false });
+
+    // The server knows now, so a later sign-in is an ordinary one.
+    await useAuth.getState().init();
+    expect(useAuth.getState().user?.id).toBe(7);
+  });
+
+  it('a new sign-in ends the wait of an earlier sign-out', async () => {
+    const kept = new Map<string, string>([['aerie_sign_out_pending', '1']]);
+    vi.stubGlobal('location', new URL('http://aerie.test/login'));
+    vi.stubGlobal('localStorage', { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) });
+    api.login.mockResolvedValue({ token: 'new-token', user: member(8) });
+    api.me.mockResolvedValue({ user: member(8) });
+    const { useAuth } = await import('../src/lib/store');
+    await useAuth.getState().login('member-8', 'password');
+    await useAuth.getState().init();
+    expect(useAuth.getState().user?.id).toBe(8);
+    expect(api.logout).not.toHaveBeenCalled();
+  });
+
+  it('forgets the stored sign-in only when the server refuses it, not when it is away', async () => {
+    api.me.mockRejectedValueOnce(Object.assign(new Error('Bad Gateway'), { status: 502 }));
+    const { useAuth } = await import('../src/lib/store');
+    await useAuth.getState().init();
+    expect(useAuth.getState()).toMatchObject({ user: null, loading: false, unreachable: true });
+    expect(setToken).not.toHaveBeenCalled();
+
+    api.me.mockRejectedValueOnce(Object.assign(new Error('unauthorized'), { status: 401 }));
+    await useAuth.getState().init();
+    expect(useAuth.getState()).toMatchObject({ user: null, unreachable: false });
+    expect(setToken).toHaveBeenCalledWith(null);
   });
 });

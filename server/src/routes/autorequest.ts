@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { rowToUser, type AuthedRequest } from '../lib/auth.js';
 import { db } from '../lib/db.js';
 import * as autorequest from '../services/autorequest.js';
+import * as autoBooks from '../services/autorequest-books.js';
 
 const r = Router();
 
@@ -19,8 +20,22 @@ r.get('/suggestions', async (req: AuthedRequest, res, next) => {
   catch (e) { next(e); }
 });
 
+// Audiobook picks for the Requests page (no request is made).
+r.get('/books', async (req: AuthedRequest, res, next) => {
+  try {
+    if (req.user!.features?.audiobooks === false) return res.json({ picks: [], reason: 'feature disabled' });
+    const { picks, reason } = await autoBooks.suggestBooks(req.user!.id);
+    res.json({ picks: picks.slice(0, 12), reason });
+  } catch (e) { next(e); }
+});
+
 r.post('/run', async (req: AuthedRequest, res, next) => {
-  try { res.json(await autorequest.runFor(req.user!.id, { manual: true })); }
+  try {
+    // "Surprise me" on a Requests tab asks for that tab's kinds only.
+    const kinds = (Array.isArray(req.body?.kinds) ? req.body.kinds : [])
+      .filter((k: unknown): k is autorequest.AutoKind => autorequest.AUTO_KINDS.includes(k as autorequest.AutoKind));
+    res.json(await autorequest.runFor(req.user!.id, { manual: true, kinds: kinds.length ? kinds : ['movie', 'tv', 'artist'] }));
+  }
   catch (e) { next(e); }
 });
 
@@ -30,12 +45,13 @@ r.get('/status', (req: AuthedRequest, res) => {
     FROM audit
     WHERE user_id=? AND action='auto_requested'
     ORDER BY ts DESC
-    LIMIT 5
+    LIMIT 10
   `).all(req.user!.id) as any[];
   res.json({
     enabled: req.user!.features?.autoRequest !== false,
     thisWeek: autorequest.countThisWeek(req.user!.id),
-    cap: 3,
+    cap: Object.values(autorequest.WEEKLY_CAPS).reduce((a, b) => a + b, 0),
+    kinds: autorequest.weekSummary(req.user!.id),
     recent: recent.map(row => {
       let meta: Record<string, unknown> = {};
       try { meta = JSON.parse(row.meta || '{}'); } catch { /* */ }

@@ -34,5 +34,11 @@ interface Window {
     syncCancel?: () => void;
     syncStatus?: () => string;
     appVersion?: () => string;
+    castDiscover?: () => void;
+    castOpen?: (deviceId: string) => number;
+    castSend?: (conn: number, base64: string) => boolean;
+    castClose?: (conn: number) => void;
   };
+  __aerieCastDevices?: (report: unknown) => void;
+  __aerieCastSocket?: (conn: number, event: 'open' | 'data' | 'close', detail?: string) => void;
 }

@@ -2,8 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/inter-latin-wght-normal.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/inter-latin-ext-wght-normal.woff2') format('woff2'); unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+1E00-1E9F, U+20A0-20AB, U+20AD-20C0; }
+/* Titles. Commissioner, SIL Open Font License: /fonts/OFL-Commissioner.txt */
+@font-face { font-family: 'Commissioner'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/commissioner-latin-wght-normal.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Commissioner'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/commissioner-latin-ext-wght-normal.woff2') format('woff2'); unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+
 :root {
+  --icon-accent: #DE7A4A; /* the one clay part of a menu icon */
   color-scheme: dark;
+  /* Checkboxes and other native controls: clay, never the browser's own blue. */
+  accent-color: theme('colors.brand.500');
+  /* Focus ring: a bone line with a black gap, so it stays visible on artwork too. */
+  --aerie-ring: theme('colors.white');
+  --aerie-ring-gap: theme('colors.ink.950');
   /* viewport-fit=cover lets the app paint behind mobile system UI. Keep the
      insets centralized so each edge is consumed exactly once. Browsers without
      a cutout/home indicator resolve these variables to zero. */
@@ -17,11 +29,31 @@ html.cb-reduce-motion *, html.cb-reduce-motion *::before, html.cb-reduce-motion 
   animation-duration: 0.001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
 }
+/* Same rules for the OS-level setting: honour it without requiring the in-app toggle. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
+  }
+}
 html.cb-high-contrast { color-scheme: dark; }
-html.cb-high-contrast .glass, html.cb-high-contrast .glass-strong, html.cb-high-contrast .card { border-color: rgba(255,255,255,.28) !important; }
-html.cb-high-contrast .muted { color: #cbd5e1 !important; }
-:focus-visible { outline: 3px solid #818cf8 !important; outline-offset: 3px; }
-.skip-link { position: fixed; left: 1rem; top: calc(.5rem + var(--aerie-safe-top)); z-index: 1000; transform: translateY(-150%); background: #fff; color: #000; padding: .65rem 1rem; border-radius: .65rem; font-weight: 700; }
+/* A card with an outline of its own (chosen, or asking for attention) keeps it; the chosen one is bone. */
+html.cb-high-contrast .glass:not([class*="!border-"]), html.cb-high-contrast .glass-strong:not([class*="!border-"]), html.cb-high-contrast .card:not([class*="!border-"]) { border-color: theme('colors.edge') !important; }
+html.cb-high-contrast :is([class~="card"], [class~="glass"])[class~="!border-brand-500"] { border-color: theme('colors.white') !important; }
+html.cb-high-contrast .input, html.cb-high-contrast .btn-secondary, html.cb-high-contrast .chip { border-color: theme('colors.slate.400') !important; }
+html.cb-high-contrast .muted { color: theme('colors.slate.200') !important; }
+:focus-visible { outline: 3px solid var(--aerie-ring) !important; outline-offset: 3px; box-shadow: 0 0 0 3px var(--aerie-ring-gap) !important; }
+/* A poster with its title below: the ring goes around the picture alone. */
+.tile:focus-visible { outline: none !important; box-shadow: none !important; }
+.tile:focus-visible > .tile-art { outline: 3px solid var(--aerie-ring); outline-offset: 3px; box-shadow: 0 0 0 3px var(--aerie-ring-gap); }
+/* Artwork at the edge of a card that clips: the ring goes inside, above the corner labels. */
+.ring-inside:focus-visible { outline: none !important; box-shadow: none !important; }
+.ring-inside:focus-visible::after { content: ''; position: absolute; inset: 0; pointer-events: none; border: 3px solid var(--aerie-ring); box-shadow: inset 0 0 0 3px var(--aerie-ring-gap); }
+/* A field filled with clay: everything on it is black, the focus ring as well. */
+.on-clay { --aerie-ring: theme('colors.ink.950'); --aerie-ring-gap: theme('colors.brand.500'); background: theme('colors.brand.500'); color: theme('colors.ink.950'); }
+/* A borderless input inside an already highlighted container (search palette). */
+.aerie-plain-focus:focus-visible { outline: none !important; box-shadow: none !important; }
+.skip-link { position: fixed; left: 1rem; top: calc(.5rem + var(--aerie-safe-top)); z-index: 1000; transform: translateY(-150%); background: theme('colors.white'); color: theme('colors.ink.950'); padding: .65rem 1rem; border-radius: 6px; font-weight: 700; }
 .skip-link:focus { transform: translateY(0); }
 
 /* Use the dynamic viewport when available so mobile browser chrome resizing
@@ -54,166 +86,241 @@ html.cb-high-contrast .muted { color: #cbd5e1 !important; }
 
 @layer base {
   body {
-    @apply bg-ink-950 text-slate-200 font-sans antialiased;
+    @apply bg-ink-950 text-white font-sans antialiased;
     font-feature-settings: 'cv11', 'ss01';
   }
+  h1, h2, h3 { @apply font-title; letter-spacing: -0.012em; }
+  /* A document keeps the font its writer chose. */
+  .doc-editor :is(h1, h2, h3) { font-family: inherit; font-feature-settings: inherit; font-variation-settings: normal; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: #2f2f42; border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
-  ::-webkit-scrollbar-thumb:hover { background: #3d3d54; background-clip: content-box; }
-  ::selection { background: rgba(99,102,241,0.35); }
+  ::-webkit-scrollbar-thumb { background: theme('colors.ink.500'); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: theme('colors.edge'); background-clip: content-box; }
+  ::selection { background: rgb(222 122 74 / 0.4); }
 }
 
 @layer components {
-  /* Frosted glass surfaces — the Aerie signature look */
-  .glass {
-    @apply bg-ink-850/70 backdrop-blur-xl border border-white/[0.06];
-  }
-  .glass-strong {
-    @apply bg-ink-800/90 backdrop-blur-2xl border border-white/[0.08];
+  /* Panels. Flat: no blur and no see-through. `relative isolate` keeps what the old
+     backdrop-filter did silently: hold absolute children and their z-index inside. */
+  .glass, .glass-strong {
+    @apply relative isolate bg-ink-850 border border-ink-600;
   }
   .card {
-    @apply glass rounded-2xl shadow-card;
+    @apply glass rounded-2xl;
   }
   .card-hover {
     /* Keep cards spatially stable. A translated hover target repeatedly moves
        into and out of a stationary pointer while the page scrolls, which makes
        poster grids visibly twitch. Colour and border feedback still signal the
        hover state without changing the card's rendered position or size. */
-    @apply transition-colors duration-200 hover:border-white/[0.12] hover:bg-ink-800/80;
+    @apply transition-colors duration-200 hover:border-edge hover:bg-ink-700;
   }
 
   /* Buttons */
   .btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium
-      transition-all duration-150 disabled:opacity-40 disabled:pointer-events-none select-none;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold
+      transition-colors duration-150 disabled:opacity-50 disabled:pointer-events-none select-none;
   }
   .btn-primary {
-    @apply btn bg-brand-600 text-white hover:bg-brand-500 active:scale-[0.98] shadow-[0_4px_16px_-4px_rgba(99,102,241,0.6)];
+    @apply btn bg-brand-500 text-ink-950 font-bold hover:bg-brand-400 active:bg-brand-700
+      disabled:bg-ink-700 disabled:text-slate-400 disabled:opacity-100;
   }
   .btn-ghost {
-    @apply btn text-slate-300 hover:bg-white/[0.06] hover:text-white;
+    @apply btn text-slate-300 hover:bg-ink-700 hover:text-white;
   }
   .btn-secondary {
-    @apply btn bg-white/[0.06] text-slate-200 hover:bg-white/[0.1] border border-white/[0.06];
+    @apply btn text-white border border-edge hover:bg-ink-700 hover:border-slate-400;
   }
   .btn-danger {
-    @apply btn bg-accent-red/90 text-white hover:bg-accent-red;
+    @apply btn text-accent-red border border-accent-red hover:bg-[#3A1722];
   }
   .icon-btn {
-    @apply grid place-items-center rounded-lg w-9 h-9 text-slate-400 hover:text-white hover:bg-white/[0.07] transition-colors disabled:opacity-30 disabled:pointer-events-none;
+    @apply relative grid place-items-center rounded-lg w-9 h-9 text-slate-300 hover:text-white hover:bg-ink-700 transition-colors disabled:opacity-30 disabled:pointer-events-none;
+  }
+  /* Something that is switched on: light clay and a short line, never a filled square. */
+  .control-on {
+    @apply relative text-brand-400 hover:text-brand-400;
+  }
+  .control-on::after {
+    content: '';
+    @apply absolute left-1/2 bottom-[3px] h-[3px] w-5 max-w-[60%] -translate-x-1/2 rounded-sm bg-brand-500;
+  }
+  /* The round play button of every player. */
+  .play-btn {
+    @apply grid place-items-center rounded-full bg-brand-500 text-ink-950 transition-colors hover:bg-brand-400 active:bg-brand-700;
   }
 
   .input {
-    @apply w-full rounded-xl bg-ink-900/80 border border-white/[0.08] px-3.5 py-2.5 text-sm text-slate-100
-      placeholder:text-slate-500 outline-none transition
-      focus:border-brand-500/60 focus:ring-2 focus:ring-brand-500/20;
+    @apply w-full rounded-xl bg-ink-900 border border-edge px-3.5 py-2.5 text-sm text-white
+      placeholder:text-slate-500 outline-none transition-colors
+      hover:border-slate-400 focus:border-white;
   }
 
   .chip {
-    @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium
-      bg-white/[0.06] text-slate-300 border border-white/[0.06];
+    @apply inline-flex items-center gap-1.5 rounded px-3 py-1 text-xs font-semibold
+      text-white border border-edge;
+  }
+  button.chip:not(.chip-on):hover, a.chip:not(.chip-on):hover { @apply bg-ink-700; }
+  /* The chosen one in a row of chips. */
+  .chip.chip-on { @apply bg-white text-ink-950 border-white; }
+
+  /* Touch screens: compact chips/buttons (26-30px) are too easy to miss. */
+  @media (pointer: coarse) {
+    button.chip, a.chip, .btn, .btn-primary, .btn-secondary, .btn-ghost, .btn-danger { min-height: 2rem; }
   }
 
-  .section-title { @apply text-lg font-semibold text-white tracking-tight; }
+  .section-title { @apply font-title text-lg font-bold text-white; }
+  /* The title above a row of posters or covers: the same size on Home and on the media pages. */
+  .rail-title { @apply font-title text-xl sm:text-[1.3125rem] font-bold text-white; }
   .muted { @apply text-slate-400; }
 
   .skeleton {
-    @apply relative overflow-hidden bg-ink-800 rounded-xl;
+    @apply bg-ink-700 rounded-xl;
+    animation: skeleton 1.6s ease-in-out infinite alternate;
   }
-  .skeleton::after {
+
+  /* Dark fades over pictures. .art-fade belongs to the text block itself and needs 4rem of
+     padding above the text, so a title of three lines gets as much ground as a short one. */
+  .art-fade {
+    background: linear-gradient(to top, theme('colors.ink.850'), rgb(29 24 21 / .82) calc(100% - 4rem), transparent);
+  }
+  /* The bar above a film or photo: dark for the full height of its buttons, then out below them. */
+  .top-fade::before {
     content: '';
-    @apply absolute inset-0 -translate-x-full;
-    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.04), transparent);
-    animation: shimmer 1.5s infinite;
+    @apply absolute inset-x-0 top-0 -bottom-10 -z-10 pointer-events-none;
+    background: linear-gradient(to bottom, rgb(19 16 14 / .95), rgb(19 16 14 / .85) calc(100% - 3.25rem), transparent);
   }
 
   /* Sidebar nav item */
   .nav-item {
-    @apply flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-slate-400
-      transition-all duration-150 hover:text-white hover:bg-white/[0.05] cursor-pointer;
+    @apply flex items-center gap-3.5 rounded-xl px-3.5 py-2 min-h-[2.75rem] text-[0.9375rem] leading-tight font-medium text-slate-300
+      transition-colors duration-150 hover:text-white hover:bg-ink-700 cursor-pointer;
   }
-  .nav-item-active {
-    @apply text-white bg-gradient-to-r from-brand-600/25 to-brand-500/5 border border-brand-500/20
-      shadow-[inset_0_1px_0_rgba(255,255,255,0.05)];
-  }
+  .nav-item > svg { @apply shrink-0 text-slate-200; }
+  /* Solid clay means one thing: you are here. */
+  .nav-item-active, .nav-item-active:hover { @apply bg-brand-500 text-ink-950 font-bold; }
+  .nav-item-active > svg { @apply text-ink-950; }
+  /* The group that holds the current page. */
+  .nav-item-has, .nav-item-has:hover { @apply text-brand-400 font-semibold; }
+  .nav-item-has > svg:first-child { @apply text-brand-500; }
 }
 
+/* Touch screens: compact controls answer to a finger in 44px, without looking any bigger.
+   The extra edge is at most 7px, the border included (2px sideways), so it stays in the gap between neighbours.
+   Zero specificity on purpose: any position utility on the control itself wins. */
+@media (pointer: coarse) {
+  :where([class~="btn"], [class*="btn-"], button.chip, a.chip, .icon-btn, [role="tab"], .tap) { position: relative; }
+  :where([class~="btn"], [class*="btn-"], button.chip, a.chip, .icon-btn, [role="tab"], .tap)::before {
+    content: ''; position: absolute;
+    inset: min(0px, max(-7px, (100% - 44px) / 2)) min(0px, max(-2px, (100% - 44px) / 2));
+  }
+  :where(select.input) { min-height: 2.75rem; }
+  /* A row that scrolls sideways does not start to scroll up and down because of that edge. */
+  :where(.overflow-x-auto:has(> :is([class*="btn-"], .chip, .icon-btn, [role="tab"], .tap))) { overflow-y: hidden; }
+}
+
+/* Safety net: light text on a clay (or other light) fill is too faint at 2.5:1.
+   Pages should say text-ink-950; the ones that still say text-white read well too.
+   Attribute selectors on purpose: @apply would copy a rule written with the classes. */
+:is([class~="bg-brand-400"], [class~="bg-brand-500"], [class~="bg-brand-600"], [class~="bg-accent-pink"], [class~="bg-accent-purple"],
+  [class~="bg-accent-red"], [class~="bg-accent-green"], [class~="bg-accent-amber"])[class~="text-white"] { color: theme('colors.ink.950'); }
+:is([class~="!bg-brand-500"], [class~="!bg-brand-600"])[class~="!text-white"] { color: theme('colors.ink.950') !important; }
+
+@keyframes skeleton { to { opacity: .4; } }
 @keyframes shimmer { 100% { transform: translateX(100%); } }
 
-/* Range sliders (players) */
-input[type="range"].cb-range {
+/* Range sliders (players). One look for video, music and books: a 6px rail and a
+   round clay handle with a bone rim. How full it is comes from railStyle() in
+   ui.tsx; time fills with clay, volume (cb-volume) with bone. */
+input[type="range"].cb-range, .cb-rail {
+  --fill: theme('colors.brand.500');
+  height: 6px; border-radius: 3px;
+  background: linear-gradient(to right, var(--fill) 0 var(--value, 0%),
+    rgb(243 234 219 / .42) var(--value, 0%) var(--buffer, 0%), rgb(243 234 219 / .26) 0);
+}
+input[type="range"].cb-volume { --fill: theme('colors.white'); }
+input[type="range"].cb-range, input[type="range"].aerie-video-seek {
+  --thumb: 16px;
   -webkit-appearance: none; appearance: none;
-  height: 4px; border-radius: 999px;
-  background: rgba(255,255,255,0.12);
   cursor: pointer;
 }
-input[type="range"].cb-range::-webkit-slider-thumb {
+input[type="range"].cb-range::-webkit-slider-thumb, input[type="range"].aerie-video-seek::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
-  width: 13px; height: 13px; border-radius: 50%;
-  background: #fff; box-shadow: 0 0 0 3px rgba(99,102,241,0.5);
+  width: var(--thumb); height: var(--thumb); border-radius: 50%;
+  background: var(--fill, theme('colors.brand.500')); border: calc(var(--thumb) * .19) solid theme('colors.white');
 }
-input[type="range"].cb-range::-moz-range-track {
-  height: 4px; border-radius: 999px; background: transparent;
+input[type="range"].cb-range::-moz-range-thumb, input[type="range"].aerie-video-seek::-moz-range-thumb {
+  box-sizing: border-box; width: var(--thumb); height: var(--thumb); border-radius: 50%;
+  background: var(--fill, theme('colors.brand.500')); border: calc(var(--thumb) * .19) solid theme('colors.white');
 }
+input[type="range"].cb-range::-moz-range-track { height: 6px; border-radius: 3px; background: transparent; }
 input[type="range"].cb-range::-moz-range-progress { background: transparent; }
-input[type="range"].cb-range::-moz-range-thumb {
-  width: 13px; height: 13px; border: 0; border-radius: 50%;
-  background: #fff; box-shadow: 0 0 0 3px rgba(99,102,241,0.5);
+
+/* Now Playing card sliders: the 6px rail stays as drawn (a centred stripe), but
+   the control itself is 28px tall so a finger can actually grab it. */
+input[type="range"].aerie-player-hit {
+  --thumb: 20px;
+  height: 28px;
+  background-size: 100% 6px;
+  background-repeat: no-repeat;
+  background-position: center;
+}
+@media (min-width: 640px) {
+  /* Keep the desktop card's geometry: the extra hit area overlaps the row gap instead of growing it. */
+  input[type="range"].aerie-player-hit { margin-block: -6px; }
 }
 
 /* Video timelines retain a slim 6px visual rail, while the transparent native
    range control spans the recommended 44px touch target around it. */
 input[type="range"].aerie-video-seek {
-  -webkit-appearance: none; appearance: none;
+  --thumb: 22px;
   height: 44px;
   background: transparent;
-  cursor: pointer;
 }
-input[type="range"].aerie-video-seek:focus-visible { outline: none !important; }
+input[type="range"].aerie-video-seek:focus-visible { outline: none !important; box-shadow: none !important; }
 input[type="range"].aerie-video-seek::-webkit-slider-runnable-track {
   height: 6px;
   background: transparent;
 }
-input[type="range"].aerie-video-seek::-webkit-slider-thumb {
-  -webkit-appearance: none; appearance: none;
-  width: 16px; height: 16px; margin-top: -5px;
-  border-radius: 50%; background: #fff;
-  box-shadow: 0 1px 5px rgba(0,0,0,.45);
-}
+input[type="range"].aerie-video-seek::-webkit-slider-thumb { margin-top: calc((6px - var(--thumb)) / 2); }
 input[type="range"].aerie-video-seek:focus-visible::-webkit-slider-thumb {
-  box-shadow: 0 0 0 4px rgba(129,140,248,.6), 0 1px 5px rgba(0,0,0,.45);
+  box-shadow: 0 0 0 3px theme('colors.ink.950'), 0 0 0 6px theme('colors.white');
 }
 input[type="range"].aerie-video-seek::-moz-range-track {
   height: 6px;
   background: transparent;
 }
 input[type="range"].aerie-video-seek::-moz-range-progress { background: transparent; }
-input[type="range"].aerie-video-seek::-moz-range-thumb {
-  width: 16px; height: 16px;
-  border: 0; border-radius: 50%; background: #fff;
-  box-shadow: 0 1px 5px rgba(0,0,0,.45);
-}
 input[type="range"].aerie-video-seek:focus-visible::-moz-range-thumb {
-  box-shadow: 0 0 0 4px rgba(129,140,248,.6), 0 1px 5px rgba(0,0,0,.45);
-}
-
-@media (pointer: coarse) {
-  input[type="range"].aerie-video-seek::-webkit-slider-thumb {
-    width: 20px; height: 20px; margin-top: -7px;
-  }
-  input[type="range"].aerie-video-seek::-moz-range-thumb { width: 20px; height: 20px; }
+  box-shadow: 0 0 0 3px theme('colors.ink.950'), 0 0 0 6px theme('colors.white');
 }
 
 @media (max-width: 639px) {
   /* Preserve a slim timeline while giving touch users a forgiving vertical hit
      area and thumb. Desktop keeps the compact player geometry. */
   input[type="range"].aerie-player-seek {
+    --thumb: 20px;
     height: 28px;
-    background-size: 100% 4px !important;
-    background-repeat: no-repeat !important;
-    background-position: center !important;
+    background-size: 100% 6px;
+    background-repeat: no-repeat;
+    background-position: center;
   }
-  input[type="range"].aerie-player-seek::-webkit-slider-thumb { width: 20px; height: 20px; }
-  input[type="range"].aerie-player-seek::-moz-range-thumb { width: 20px; height: 20px; }
 }
+
+/* StepRace landscape: only compositor-friendly life, scoped to this map. */
+@keyframes sr-map-twinkle { 0%, 100% { opacity: .2; } 50% { opacity: .85; } }
+@keyframes sr-map-mist { 0%, 100% { transform: translateX(-24px); opacity: .04; } 50% { transform: translateX(40px); opacity: .14; } }
+@keyframes sr-map-snow { from { transform: translateY(-30px); opacity: 0; } 30% { opacity: .65; } to { transform: translate(20px, 480px); opacity: 0; } }
+.sr-map-twinkle { animation: sr-map-twinkle 4s ease-in-out infinite; }
+.sr-map-mist { animation: sr-map-mist 22s ease-in-out infinite; }
+.sr-map-snow { animation: sr-map-snow 18s linear infinite; }
+.sr-map[data-paused="true"] *, .sr-map[data-paused="true"] *::before, .sr-map[data-paused="true"] *::after { animation-play-state: paused !important; }
+.sr-map [data-sr-label] { white-space: nowrap; border-radius: 4px; background: theme('colors.ink.950'); color: theme('colors.white'); padding: 0 1.3158cqw; font-size: 2.6316cqw; line-height: 4.7368cqw; }
+.sr-replay-range { accent-color: theme('colors.brand.500'); }
+@media (prefers-reduced-motion: reduce) {
+  .sr-map-twinkle, .sr-map-mist, .sr-map-snow { animation: none; }
+  .sr-map-snow { display: none; }
+}
+@keyframes sr-chest-wobble { 0%, 85%, 100% { transform: rotate(0); } 89% { transform: rotate(-4deg); } 94% { transform: rotate(4deg); } }
+.sr-chest-wobble { animation: sr-chest-wobble 4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .sr-chest-wobble { animation: none; } }

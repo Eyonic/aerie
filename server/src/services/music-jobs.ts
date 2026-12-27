@@ -74,13 +74,16 @@ function mapTrack(row: any) {
     status: row.status,
     url: row.status === 'done' && row.filename ? `/api/music-gen/audio/${row.filename}` : null,
     durationSec: row.duration_sec,
+    progress: row.status === 'running' ? Number(row.progress || 0) : undefined,
     error: row.error,
     createdAt: row.created_at,
   };
 }
 
 export function listMusicTracks(userId: number) {
-  const rows = db.prepare('SELECT * FROM generated_music WHERE user_id=? ORDER BY created_at DESC LIMIT 100')
+  const rows = db.prepare(`SELECT m.*,j.progress FROM generated_music m
+    LEFT JOIN jobs j ON j.id=m.id AND j.user_id=m.user_id AND j.type='music'
+    WHERE m.user_id=? ORDER BY m.created_at DESC,m.rowid DESC LIMIT 100`)
     .all(userId) as any[];
   return rows.map(mapTrack);
 }
@@ -164,12 +167,15 @@ function stillRunnable(id: string, userId: number): boolean {
     .get(id, userId);
 }
 
-function finalize(id: string, userId: number, filename: string): boolean {
+// `actualSec`: the requested duration is only a cap for the engine, so the
+// catalog shows the real length whenever the engine reports one.
+function finalize(id: string, userId: number, filename: string, actualSec?: number): boolean {
+  const realSec = Number.isFinite(actualSec) && actualSec! > 0 ? Math.max(1, Math.round(actualSec!)) : null;
   const complete = db.transaction(() => {
-    const track = db.prepare(`UPDATE generated_music SET status='done',filename=?,error=NULL
+    const track = db.prepare(`UPDATE generated_music SET status='done',filename=?,error=NULL,duration_sec=COALESCE(?,duration_sec)
       WHERE id=? AND user_id=? AND status='running'
         AND EXISTS (SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)`)
-      .run(filename, id, userId, userId);
+      .run(filename, realSec, id, userId, userId);
     if (!track.changes) return false;
     const job = db.prepare(`UPDATE jobs SET status='done',progress=1,result_urls=?,error=NULL,finished_at=datetime('now')
       WHERE id=? AND user_id=? AND type='music' AND status='running'
@@ -206,14 +212,22 @@ async function execute(row: any): Promise<void> {
     if (!account) throw new Error('account_inactive');
     const user = rowToUser(account);
     if (user.aiMode === 'disabled' || user.features?.ai === false) throw new Error('ai_disabled');
-    const { audioPath } = await engine.generate({
+    // steps/guidance stay accepted and persisted for API compatibility, but the
+    // YuE2 engine ignores them, so they are no longer sent.
+    let reported = 0;
+    const { audioPath, durationSec } = await engine.generate({
       prompt: String(row.prompt || ''),
       lyrics: payload.lyrics || undefined,
       durationSec: payload.durationSec,
-      steps: payload.steps,
-      guidance: payload.guidance,
     }, {
       taskId: payload.taskId,
+      onProgress: fraction => {
+        const progress = Math.min(0.99, Math.round(fraction * 100) / 100);
+        if (!(progress > reported)) return;
+        reported = progress;
+        db.prepare("UPDATE jobs SET progress=? WHERE id=? AND user_id=? AND type='music' AND status='running'")
+          .run(progress, row.id, row.user_id);
+      },
       onTaskId: async taskId => {
         payload.taskId = taskId;
         const saved = db.prepare(`UPDATE jobs SET payload=? WHERE id=? AND user_id=? AND type='music' AND status='running'
@@ -232,19 +246,19 @@ async function execute(row: any): Promise<void> {
         AND EXISTS (SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)`)
       .run(JSON.stringify(payload), row.id, row.user_id, row.user_id);
     if (!reservationSaved.changes) throw new Error('music_job_no_longer_active');
-    committed = finalize(row.id, row.user_id, stored.filename);
+    committed = finalize(row.id, row.user_id, stored.filename, durationSec);
     if (!committed) throw new Error('music_job_no_longer_active');
     try { audit(user.id, user.username, 'music_generated', String(row.prompt || '').slice(0, 200)); }
     catch { /* completed media remains authoritative */ }
     try {
-      notify(user.id, 'Music ready', `"${String(row.prompt || '').slice(0, 40)}" finished`, 'success', '/music-studio');
+      notify(user.id, 'Music ready', `"${String(row.prompt || '').slice(0, 40)}" finished`, 'success', '/music-studio', { category: 'jobs' });
     } catch { /* completion is already durable */ }
   } catch (error: any) {
     const message = String(error?.message || error || 'music_generation_failed').slice(0, 300);
     if (stored && !committed) await fs.promises.rm(engine.storedPath(stored.filename), { force: true }).catch(() => {});
     if (markFailed(row.id, row.user_id, message)) {
       try {
-        notify(row.user_id, 'Music generation failed', 'Open Music Studio for details and retry when ready.', 'error', '/music-studio');
+        notify(row.user_id, 'Music generation failed', 'Open Music Studio for details and retry when ready.', 'error', '/music-studio', { category: 'jobs' });
       } catch { /* best-effort */ }
     }
   } finally {

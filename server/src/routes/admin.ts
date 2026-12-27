@@ -6,8 +6,12 @@ import { db, audit, getSetting, setSetting } from '../lib/db.js';
 import crypto from 'node:crypto';
 import { invalidateStorageIdentity } from '../services/storage.js';
 import { revokeCastSessionsForUser, revokeStreamTokensForUser } from '../services/cast.js';
+import { revokeBookDownloadTicketsForUser } from '../services/book-download.js';
+import { revokeFileDownloadTicketsForUser } from '../services/file-download.js';
+import { revokeTrustedDevicesForUser } from '../services/device-trust.js';
+import { closeStreams } from '../services/events.js';
 import {
-  normalizeAllowedFileTypes, validateAiMode, validateEmail, validateMaxUploadMb,
+  aiModeWithin, normalizeAllowedFileTypes, validateAiMode, validateEmail, validateMaxUploadMb,
   validatePassword, validateQuota, validateRole, validateUsername,
 } from '../lib/validation.js';
 import { createInvite, listInvites, revokeInvite } from '../services/user-invites.js';
@@ -37,7 +41,7 @@ r.get('/users', (_req, res) => {
 });
 
 r.get('/invites', (req: AuthedRequest, res, next) => {
-  try { res.json({ items: listInvites(req.user!.id) }); }
+  try { res.json({ items: listInvites() }); }
   catch (error) { next(error); }
 });
 
@@ -54,7 +58,7 @@ r.post('/invites', (req: AuthedRequest, res, next) => {
 r.delete('/invites/:id', (req: AuthedRequest, res, next) => {
   try {
     const id = String(req.params.id);
-    if (!revokeInvite(req.user!.id, id)) return res.status(404).json({ error: 'invite_not_found' });
+    if (!revokeInvite(id)) return res.status(404).json({ error: 'invite_not_found' });
     audit(req.user!.id, req.user!.username, 'admin_invite_revoked', id, req.ip);
     res.json({ ok: true });
   } catch (error) { next(error); }
@@ -72,11 +76,11 @@ r.post('/users', async (req: AuthedRequest, res) => {
     const cleanDisplayName = String(displayName || cleanUsername).trim().slice(0, 120) || cleanUsername;
     if (db.prepare('SELECT 1 FROM users WHERE username=? COLLATE NOCASE').get(cleanUsername)) throw new Error('username_taken');
     const passwordHash = await bcrypt.hash(cleanPassword, 12);
-    const info = db.prepare(`INSERT INTO users (username,storage_id,display_name,email,password_hash,role,avatar_color,storage_quota_bytes,ai_mode,features)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+    const info = db.prepare(`INSERT INTO users (username,storage_id,display_name,email,password_hash,role,avatar_color,storage_quota_bytes,ai_mode,ai_mode_max,features)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
       cleanUsername, crypto.randomUUID(), cleanDisplayName, cleanEmail, passwordHash,
       cleanRole, '#' + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'),
-      cleanQuota, cleanAiMode, JSON.stringify(cleanFeatures(features)));
+      cleanQuota, cleanAiMode, cleanAiMode, JSON.stringify(cleanFeatures(features)));
     invalidateStorageIdentity(cleanUsername);
     audit(req.user!.id, req.user!.username, 'admin_user_created', cleanUsername);
     const u = db.prepare('SELECT * FROM users WHERE id=?').get(info.lastInsertRowid);
@@ -90,6 +94,7 @@ r.patch('/users/:id', async (req: AuthedRequest, res) => {
   if (!target) return res.status(404).json({ error: 'not_found' });
   const { displayName, email, role, storageQuotaBytes, aiMode, password, features } = req.body || {};
   const fields: string[] = []; const vals: any[] = [];
+  let passwordReset = false;
   try {
     if (displayName !== undefined) {
       const clean = String(displayName).trim().slice(0, 120);
@@ -105,10 +110,18 @@ r.patch('/users/:id', async (req: AuthedRequest, res) => {
       fields.push('role=?'); vals.push(nextRole);
     }
     if (storageQuotaBytes !== undefined) { fields.push('storage_quota_bytes=?'); vals.push(validateQuota(storageQuotaBytes)); }
-    if (aiMode !== undefined) { fields.push('ai_mode=?'); vals.push(validateAiMode(aiMode)); }
+    if (aiMode !== undefined) {
+      // The admin's value is the member's CEILING. Their own stricter choice is
+      // kept; a mode that sat at the old ceiling (or above the new one) follows it.
+      const ceiling = validateAiMode(aiMode);
+      fields.push('ai_mode_max=?'); vals.push(ceiling);
+      if (!target.ai_mode_max || target.ai_mode === target.ai_mode_max || !aiModeWithin(target.ai_mode, ceiling)) {
+        fields.push('ai_mode=?'); vals.push(ceiling);
+      }
+    }
     if (password !== undefined && password !== '') {
       fields.push('password_hash=?'); vals.push(await bcrypt.hash(validatePassword(password), 12));
-      db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE user_id=?").run(id);
+      passwordReset = true;
     }
   } catch (e: any) { return res.status(400).json({ error: e.message }); }
   if (features !== undefined) {
@@ -116,6 +129,15 @@ r.patch('/users/:id', async (req: AuthedRequest, res) => {
     fields.push('features=?'); vals.push(JSON.stringify({ ...parseFeatures(current?.features), ...cleanFeatures(features) }));
   }
   if (fields.length) { db.prepare(`UPDATE users SET ${fields.join(',')} WHERE id=?`).run(...vals, id); }
+  if (passwordReset) {
+    // Only after every field validated: a rejected edit must not sign anyone out.
+    // Paired devices mint their own sessions, so they are revoked with the rest;
+    // an admin resetting their OWN password keeps the session they are using.
+    const own = Number(id) === req.user!.id ? req.sessionId : undefined;
+    db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE user_id=? AND id<>? AND revoked_at IS NULL").run(id, own || '');
+    revokeTrustedDevicesForUser(Number(id), own);
+    closeStreams(Number(id), own);
+  }
   audit(req.user!.id, req.user!.username, 'admin_user_updated', id);
   res.json(rowToUser(db.prepare('SELECT * FROM users WHERE id=?').get(id)));
 });
@@ -143,10 +165,26 @@ r.delete('/users/:id', (req: AuthedRequest, res, next) => {
       db.prepare('DELETE FROM upload_sessions WHERE user_id=?').run(id);
     })();
     revokeStreamTokensForUser(Number(id));
+    revokeBookDownloadTicketsForUser(Number(id));
+    revokeFileDownloadTicketsForUser(Number(id));
     revokeCastSessionsForUser(Number(id));
+    closeStreams(Number(id));
     audit(req.user!.id, req.user!.username, 'admin_user_deactivated', id);
     res.json({ ok: true, disabledAt: (db.prepare('SELECT disabled_at FROM users WHERE id=?').get(id) as any).disabled_at });
   } catch (error) { next(error); }
+});
+
+// Lost authenticator AND recovery codes: only an administrator can lift 2FA.
+r.post('/users/:id/reset-2fa', (req: AuthedRequest, res) => {
+  const id = String(req.params.id);
+  // Own factor: Settings asks for password + current code; this route must not be a way around that.
+  if (Number(id) === req.user!.id) return res.status(400).json({ error: 'cannot_reset_own_2fa' });
+  const target = db.prepare('SELECT id,totp_enabled FROM users WHERE id=?').get(id) as any;
+  if (!target) return res.status(404).json({ error: 'not_found' });
+  if (!target.totp_enabled) return res.status(409).json({ error: 'two_factor_not_enabled' });
+  db.prepare("UPDATE users SET totp_enabled=0,totp_secret=NULL,totp_pending_secret=NULL,totp_recovery_codes='[]' WHERE id=?").run(id);
+  audit(req.user!.id, req.user!.username, 'admin_2fa_reset', id, req.ip);
+  res.json(rowToUser(db.prepare('SELECT * FROM users WHERE id=?').get(id)));
 });
 
 r.post('/users/:id/restore', (req: AuthedRequest, res) => {
@@ -178,10 +216,13 @@ r.post('/settings', (req: AuthedRequest, res) => {
     // any other setting so a legacy client cannot receive an error after a
     // partial save.
     if (s.faceRecognition === true) return res.status(409).json({ error: 'face_recognition_not_available' });
+    // Every value is checked before the first one is stored: a refused save changes nothing.
+    const maxUploadMb = s.maxUploadMb === undefined ? undefined : validateMaxUploadMb(s.maxUploadMb);
+    const allowedFileTypes = s.allowedFileTypes === undefined ? undefined : normalizeAllowedFileTypes(s.allowedFileTypes);
     if (s.publicSharingEnabled !== undefined) setSetting('public_sharing', String(!!s.publicSharingEnabled));
     if (s.externalAiEnabled !== undefined) setSetting('external_ai', String(!!s.externalAiEnabled));
-    if (s.maxUploadMb !== undefined) setSetting('max_upload_mb', String(validateMaxUploadMb(s.maxUploadMb)));
-    if (s.allowedFileTypes !== undefined) setSetting('allowed_file_types', normalizeAllowedFileTypes(s.allowedFileTypes));
+    if (maxUploadMb !== undefined) setSetting('max_upload_mb', String(maxUploadMb));
+    if (allowedFileTypes !== undefined) setSetting('allowed_file_types', allowedFileTypes);
     if (s.faceRecognition !== undefined) setSetting('face_recognition', 'false');
     if (s.locationIndexing !== undefined) {
       const on = !!s.locationIndexing;

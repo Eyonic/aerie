@@ -9,6 +9,8 @@ let syncAuthInitialized = false;
 contextBridge.exposeInMainWorld('cloudbox', {
   setUrl: (url) => ipcRenderer.invoke('cloudbox:setUrl', url),
   getUrl: () => ipcRenderer.invoke('cloudbox:getUrl'),
+  unreachable: () => ipcRenderer.invoke('cloudbox:unreachable'),
+  retry: () => ipcRenderer.invoke('cloudbox:retry'),
 });
 
 contextBridge.exposeInMainWorld('aerieSync', {
@@ -53,5 +55,17 @@ contextBridge.exposeInMainWorld('aerieDesktopUpdater', {
     const wrapped = (_event, progress) => listener(progress);
     ipcRenderer.on('desktopUpdater:progress', wrapped);
     return () => ipcRenderer.removeListener('desktopUpdater:progress', wrapped);
+  },
+});
+
+// Off-app notifications: the page hands over policy-approved push items; the
+// main process shows them only while the window is minimised/hidden/unfocused.
+contextBridge.exposeInMainWorld('aerieNotify', {
+  show: (item) => ipcRenderer.invoke('notify:show', item),
+  onNavigate: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, link) => listener(link);
+    ipcRenderer.on('notify:navigate', wrapped);
+    return () => ipcRenderer.removeListener('notify:navigate', wrapped);
   },
 });

@@ -7,6 +7,7 @@ import type { User } from '../lib/model.js';
 import * as storage from './storage.js';
 import { IMAGE_EXT } from './photolib.js';
 import { markFileCatalogStale } from './file-catalog.js';
+import { privateCanary } from '../runtime-mode.js';
 
 type WalkFile = { rel: string; size: number; mtimeMs: number };
 type Group = { hash: string; size: number; keep: string; remove: string[] };
@@ -75,10 +76,12 @@ export async function groupsFor(user: User, onProgress?: (p: number) => void) {
   let done = 0;
   const byHash = new Map<string, WalkFile[]>();
   for (const f of candidates) {
+    let known = false;
     try {
       const mtime = Math.floor(f.mtimeMs);
       const cached = db.prepare('SELECT hash FROM file_hashes WHERE user_id=? AND rel_path=? AND size=? AND mtime=?')
         .get(user.id, f.rel, f.size, mtime) as any;
+      known = !!cached;
       const hash = cached?.hash || await hashFile(path.join(root, f.rel));
       if (!cached) {
         db.prepare(`INSERT INTO file_hashes (user_id,rel_path,size,mtime,hash) VALUES (?,?,?,?,?)
@@ -90,7 +93,10 @@ export async function groupsFor(user: User, onProgress?: (p: number) => void) {
       byHash.set(hash, arr);
     } catch { /* one bad file should not abort the scan */ }
     done++;
-    if (onProgress) onProgress(total ? done / total : 1);
+    // Known hashes need no disk read: without a pause now and then a big photo
+    // library would hold up every other request.
+    if (done % 100 === 0) await new Promise(resolve => setImmediate(resolve));
+    if (onProgress && (!known || done % 25 === 0 || done === total)) onProgress(done / total);
   }
   const groups: Group[] = [];
   for (const [hash, items] of byHash) {
@@ -102,6 +108,12 @@ export async function groupsFor(user: User, onProgress?: (p: number) => void) {
   const bytesRemovable = groups.reduce((n, g) => n + g.size * g.remove.length, 0);
   const removable = groups.reduce((n, g) => n + g.remove.length, 0);
   return { groups, bytesRemovable, sets: groups.length, removable };
+}
+
+export function readableSize(bytes: number): string {
+  if (bytes < 1024 ** 2) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 ** 3) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
 function progress(id: string, p: number) {
@@ -141,7 +153,7 @@ async function drain() {
     const msg = String(e?.message || 'dedup job failed');
     const failed = db.prepare("UPDATE jobs SET status='error', error=?, finished_at=datetime('now') WHERE id=? AND status='running'")
       .run(msg, task.id);
-    if (failed.changes) notify(task.userId, 'Duplicate cleanup failed', msg, 'error');
+    if (failed.changes) notify(task.userId, 'Duplicate cleanup failed', msg, 'error', undefined, { category: 'jobs' });
   } finally {
     active = false;
     drain();
@@ -152,7 +164,7 @@ async function execute(user: User, kind: 'scan' | 'remove', jobId: string) {
   progress(jobId, 0);
   if (kind === 'scan') {
     const r = await groupsFor(user, p => progress(jobId, p));
-    notify(user.id, 'Duplicate scan complete', `Found ${r.sets} duplicate sets.`, 'success');
+    notify(user.id, 'Duplicate scan complete', r.sets ? `Found ${r.sets} ${r.sets === 1 ? 'photo or video' : 'photos and videos'} with extra copies (${readableSize(r.bytesRemovable)}).` : 'No duplicates found.', 'success', undefined, { category: 'jobs' });
     return {
       sets: r.sets,
       removable: r.removable,
@@ -168,6 +180,10 @@ async function execute(user: User, kind: 'scan' | 'remove', jobId: string) {
     const total = r.removable;
     let removed = 0, bytesMovedToTrash = 0;
     for (const g of r.groups) {
+      // A long cleanup runs next to a family using their files: never trash the
+      // copies of a file that was deleted or changed in the meantime.
+      const kept = await storage.statRealAsync(user.username, g.keep).catch(() => null);
+      if (kept?.stat.size !== g.size) continue;
       for (const rel of g.remove) {
         progress(jobId, total ? removed / total : 0);
         await storage.trash(user.username, user.id, rel);
@@ -179,8 +195,9 @@ async function execute(user: User, kind: 'scan' | 'remove', jobId: string) {
         progress(jobId, total ? removed / total : 1);
       }
     }
-    notify(user.id, 'Duplicates moved to trash',
-      `Moved ${removed} duplicate files (${bytesMovedToTrash} bytes) to trash. Empty trash to reclaim the space.`, 'success');
+    if (!removed) notify(user.id, 'Duplicate cleanup complete', 'There was nothing to clean up.', 'success', undefined, { category: 'jobs' });
+    else notify(user.id, 'Duplicates moved to trash',
+      `Moved ${removed} duplicate ${removed === 1 ? 'file' : 'files'} (${readableSize(bytesMovedToTrash)}) to the trash. Empty trash to reclaim the space.`, 'success', undefined, { category: 'jobs' });
     if (removed) markFileCatalogStale(user.id);
     return { removed, bytesMovedToTrash };
 }
@@ -242,4 +259,5 @@ export function recoverDedupJobs() {
 // Persisted integration/config overrides and every route module finish loading
 // before recovery gets CPU time. This avoids a recovered job observing a
 // half-initialized process during deployment.
-setTimeout(recoverDedupJobs, 0).unref();
+// The canary runs on a copy of the database and must not clean up real files.
+if (!privateCanary) setTimeout(recoverDedupJobs, 0).unref();

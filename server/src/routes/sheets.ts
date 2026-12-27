@@ -7,13 +7,13 @@ import multer from 'multer';
 import { type AuthedRequest } from '../lib/auth.js';
 import { audit } from '../lib/db.js';
 import { config } from '../config.js';
-import { DELIMITED_LIMITS, parseDelimited } from '../lib/delimited.js';
+import { csvDelimiter, DELIMITED_LIMITS, parseDelimited } from '../lib/delimited.js';
 import { validateVirtualPath } from '../lib/validation.js';
 import * as storage from '../services/storage.js';
 import * as writes from '../services/storage-write.js';
 import { ensureFileCatalog, listFileCatalog } from '../services/file-catalog.js';
 import {
-  exportWorkbook, importWorkbook, officeMime, OFFICE_LIMITS, parseNativeWorkbook,
+  exportWorkbook, importWorkbook, officeMime, officeUploadError, OFFICE_LIMITS, parseNativeWorkbook,
   type AerieSheetDocument, type WorkbookExportType, type WorkbookImportType,
 } from '../services/office-conversion.js';
 import {
@@ -23,7 +23,7 @@ import {
 const r = Router();
 const importTmp = path.join(config.filesRoot, '.office-imports-tmp');
 fs.mkdirSync(importTmp, { recursive: true });
-const upload = multer({ storage: boundedDiskStorage(importTmp), limits: {
+const upload = multer({ storage: boundedDiskStorage(importTmp), defParamCharset: 'utf8', limits: {
   files: 1, fields: 2, parts: 4, fieldNameSize: 100, fieldSize: 1024, fileSize: OFFICE_LIMITS.maxInputBytes,
 } });
 const IMPORT_EXT = /\.(xlsx|ods)$/i;
@@ -99,12 +99,12 @@ r.get('/parse-csv', async (req: AuthedRequest, res, next) => {
       if (bytesRead > DELIMITED_LIMITS.maxBytes) return res.status(413).json({ error: 'spreadsheet_too_large', maxBytes: DELIMITED_LIMITS.maxBytes });
       raw = buffer.subarray(0, bytesRead).toString('utf8');
     } finally { await handle.close(); }
-    const delim = p.toLowerCase().endsWith('.tsv') ? '\t' : ',';
+    const delim = p.toLowerCase().endsWith('.tsv') ? '\t' : csvDelimiter(raw);
     res.json({ grid: parseDelimited(raw, delim) });
   } catch (e) { next(e); }
 });
 
-r.post('/import', reserveUploadIngress, withUploadIngressCleanup(upload.single('file')), async (req: AuthedRequest, res, next) => {
+r.post('/import', reserveUploadIngress, withUploadIngressCleanup(upload.single('file')), officeUploadError, async (req: AuthedRequest, res, next) => {
   const file = (req as any).file as { path: string; originalname: string; size: number } | undefined;
   let failure: unknown;
   try {
@@ -143,7 +143,7 @@ r.get('/export', async (req: AuthedRequest, res, next) => {
     const raw = await fsp.readFile(real, 'utf8');
     let document: AerieSheetDocument;
     if (/\.(csv|tsv)$/i.test(source)) {
-      const delimiter = source.toLowerCase().endsWith('.tsv') ? '\t' : ',';
+      const delimiter = source.toLowerCase().endsWith('.tsv') ? '\t' : csvDelimiter(raw);
       document = { sheets: [{ name: cleanStem(source), grid: parseDelimited(raw, delimiter), formats: {} }], active: 0 };
     } else document = parseNativeWorkbook(raw);
     const output = exportWorkbook(document, format);

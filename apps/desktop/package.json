@@ -1,7 +1,7 @@
 {
   "name": "aerie-desktop",
-  "version": "1.9.1",
-  "aerieBuild": 15,
+  "version": "1.26.1",
+  "aerieBuild": 19,
   "license": "MIT",
   "description": "Aerie — your private cloud, on your desktop",
   "author": "Aerie contributors",
@@ -55,6 +55,7 @@
       "server-url.js",
       "bounded-json.js",
       "desktop-updater.js",
+      "desktop-notify.js",
       "release-signature.js",
       "release-key.json",
       "config.html",

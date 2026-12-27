@@ -15,6 +15,9 @@ const outboundJson = async (value: string | URL) => {
   if (url.includes('/Items/missing')) throw new TestOutboundError('upstream_status', 404);
   if (url.includes('/Items/broken')) throw new TestOutboundError('upstream_status', 500);
   if (url.includes('/Items/offline')) throw new TestOutboundError('timeout');
+  if (url.includes('/Items/not-a-guid')) throw new TestOutboundError('upstream_status', 400);
+  if (url.includes('/Items/unknown')) throw new TestOutboundError('upstream_status', 500);
+  if (url.includes('Ids=unknown')) return response({ Items: [], TotalRecordCount: 0 });
   return response({ Id: 'ok', Type: 'Movie', Name: 'Available' });
 };
 
@@ -57,6 +60,29 @@ test('upstream and network failures become a safe unavailable response', async (
       return true;
     });
   }
+});
+
+test('Jellyfin 400 (malformed id) and a confirmed-unknown 500 become 404 without enabling progress cleanup', async () => {
+  for (const [id, upstream] of [['not-a-guid', 400], ['unknown', 500]] as const) {
+    await assert.rejects(jellyfin.itemDetail(id), (error: any) => {
+      assert.ok(error instanceof jellyfin.JellyfinRequestError);
+      assert.equal(error.status, 404);
+      assert.equal(error.message, 'media_not_found');
+      assert.equal(error.upstreamStatus, upstream);
+      // Only a genuine upstream 404 may delete a user's progress rows.
+      assert.equal(jellyfin.isJellyfinNotFound(error), false);
+      return true;
+    });
+  }
+});
+
+test('subtitle URLs reject path-redirecting source ids and non-integer indexes', () => {
+  assert.equal(jellyfin.validSubtitleSource('item1', 'src-1', 3), true);
+  for (const bad of [['item1', '../../System/Info', 3], ['item1', 'src?x=1', 3], ['../x', 'src', 3], ['item1', 'src', 1.5], ['item1', 'src', -1], ['item1', 'src', Number.NaN]] as const) {
+    assert.equal(jellyfin.validSubtitleSource(bad[0], bad[1], bad[2]), false);
+    assert.throws(() => jellyfin.directSubtitleUrl(bad[0], bad[1], bad[2]));
+  }
+  assert.match(jellyfin.directSubtitleUrl('item1', 'src-1', 3), /\/Videos\/item1\/src-1\/Subtitles\/3\/0\/Stream\.vtt\?/);
 });
 
 test.after(() => mock.reset());

@@ -171,3 +171,75 @@ test('hash cache invalidates a same-size artifact replacement with restored mtim
     await fsp.rm(root, { recursive: true, force: true });
   }
 });
+
+test('a StepRace APK fills only its own slot and is never offered to the Aerie Android updater', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aerie-releases-'));
+  try {
+    // StepRace is newer, higher-versioned, verified AND named by a hostile/mistaken
+    // `android` manifest entry: every ranking signal favours it, and it must still lose.
+    await fsp.writeFile(path.join(root, 'Aerie-1.8.0.apk'), 'aerie');
+    await fsp.writeFile(path.join(root, 'StepRace-9.9.9.apk'), 'steprace');
+    await fsp.writeFile(path.join(root, 'steprace-debug.APK'), 'steprace-old');
+    await fsp.utimes(path.join(root, 'Aerie-1.8.0.apk'), new Date(1_000), new Date(1_000));
+    await fsp.utimes(path.join(root, 'steprace-debug.APK'), new Date(2_000), new Date(2_000));
+    await fsp.utimes(path.join(root, 'StepRace-9.9.9.apk'), new Date(9_000), new Date(9_000));
+    const digest = crypto.createHash('sha256').update('steprace').digest('hex');
+    const release = {
+      filename: 'StepRace-9.9.9.apk', version: '9.9.9', build: 999, sha256: digest,
+      certificateSha256: 'b'.repeat(64), publishedAt: '2026-09-20T10:00:00Z', notes: 'Family step race.',
+    };
+    await writeSidecar(root, 'StepRace-9.9.9.apk', release);
+    await fsp.writeFile(path.join(root, 'aerie-releases.json'), JSON.stringify({ schemaVersion: 1, releases: { android: release } }));
+
+    const { platforms } = await releaseCatalog(root);
+    const android = platforms.find(item => item.key === 'android')!;
+    assert.equal(android.filename, 'Aerie-1.8.0.apk');
+    assert.equal(android.url, '/downloads/Aerie-1.8.0.apk');
+    assert.notEqual(android.version, '9.9.9');
+    const steprace = platforms.find(item => item.key === 'steprace')!;
+    assert.equal(steprace.label, 'StepRace (Android)');
+    assert.equal(steprace.filename, 'StepRace-9.9.9.apk');
+    assert.equal(steprace.version, '9.9.9');
+    assert.equal(steprace.verified, true);
+    assert.equal(platforms.filter(item => item.key === 'android').length, 1, 'the updater sees exactly one android entry');
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('with only a StepRace APK published the Aerie Android slot stays unavailable', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aerie-releases-'));
+  try {
+    await fsp.writeFile(path.join(root, 'StepRace-1.0.0.apk'), 'steprace');
+    const { platforms } = await releaseCatalog(root);
+    const android = platforms.find(item => item.key === 'android')!;
+    assert.equal(android.available, false);
+    assert.equal(android.url, null);
+    assert.equal(platforms.find(item => item.key === 'steprace')!.available, true);
+    // And the reverse: an Aerie APK never shows up as StepRace.
+    await fsp.rm(path.join(root, 'StepRace-1.0.0.apk'));
+    await fsp.writeFile(path.join(root, 'Aerie-1.8.0.apk'), 'aerie');
+    const next = (await releaseCatalog(root)).platforms;
+    assert.equal(next.find(item => item.key === 'steprace')!.available, false);
+    assert.equal(next.find(item => item.key === 'android')!.filename, 'Aerie-1.8.0.apk');
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Frost Recepten APK fills only its own slot and is never offered to the Aerie Android updater", async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "aerie-releases-"));
+  try {
+    await fsp.writeFile(path.join(root, "FrostRecepten-9.9.9.apk"), "frost");
+    let platforms = (await releaseCatalog(root)).platforms;
+    assert.equal(platforms.find(item => item.key === "android")!.available, false);
+    assert.equal(platforms.find(item => item.key === "steprace")!.available, false);
+    assert.equal(platforms.find(item => item.key === "frost")!.filename, "FrostRecepten-9.9.9.apk");
+    await fsp.writeFile(path.join(root, "Aerie-1.8.0.apk"), "aerie");
+    platforms = (await releaseCatalog(root)).platforms;
+    assert.equal(platforms.find(item => item.key === "android")!.filename, "Aerie-1.8.0.apk");
+    assert.equal(platforms.find(item => item.key === "frost")!.filename, "FrostRecepten-9.9.9.apk");
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});

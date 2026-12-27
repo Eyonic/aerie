@@ -13,7 +13,7 @@ describe('Aerie in-app branding', () => {
     const sources = brandedViews.map(path => readFileSync(new URL(path, import.meta.url), 'utf8'));
 
     expect(sources.join('\n')).not.toContain('/logo.svg');
-    expect(sources.flatMap(source => source.match(/\/logo\.png\?v=3/g) ?? [])).toHaveLength(5);
+    expect(sources.flatMap(source => source.match(/\/logo\.png\?v=4/g) ?? [])).toHaveLength(5);
   });
 
   it('ships the crest asset as a valid PNG', () => {

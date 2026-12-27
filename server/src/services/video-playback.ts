@@ -18,6 +18,8 @@ export interface PlaybackCapabilities {
 export interface PlaybackRequest {
   quality: PlaybackQuality;
   audioStreamIndex: number | null;
+  /** Picture subtitles (PGS, DVD) have no text a browser can show; Jellyfin has to draw them into the video. */
+  burnSubtitleIndex: number | null;
   sourceId: string | null;
   playSessionId: string | null;
   nativeHls: boolean;
@@ -127,7 +129,7 @@ const QUALITY_ORDER = Object.entries(QUALITY_PRESETS)
   .map(([id, preset]) => ({ id: id as keyof typeof QUALITY_PRESETS, ...preset }))
   .sort((a, b) => b.height - a.height);
 const QUALITY_IDS = new Set<PlaybackQuality>(['auto', 'original', ...Object.keys(QUALITY_PRESETS) as PlaybackQuality[]]);
-const CONTAINERS = new Set(['mp4', 'm4v', 'mov', 'webm']);
+const CONTAINERS = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv']);
 const VIDEO_CODECS = new Set(['h264', 'hevc', 'vp9', 'av1']);
 const AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'ac3', 'eac3']);
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,256}$/;
@@ -179,6 +181,7 @@ export function parsePlaybackRequest(query: Record<string, unknown>): PlaybackRe
   return {
     quality,
     audioStreamIndex: integer(query.audioStream, 0, 512) ?? null,
+    burnSubtitleIndex: integer(query.burnSubtitle, 0, 512) ?? null,
     sourceId,
     playSessionId,
     nativeHls: native === '1',
@@ -332,12 +335,26 @@ function sourceFitsCap(source: VideoMediaSource, request: PlaybackRequest): bool
       || source.bitrate <= request.capabilities.maxStreamingBitrate);
 }
 
+function h264StreamCopySafe(video: VideoStreamDescription): boolean {
+  if (video.codec !== 'h264' || video.interlaced || video.anamorphic) return false;
+  // Browsers generally expose an H.264 decoder but not the 10-bit/4:2:2/4:4:4
+  // profiles common in anime releases. Jellyfin's HLS endpoint only sees the
+  // requested output codec, so explicitly withhold stream-copy for those
+  // sources or it can put undecodable Hi10P video into an otherwise valid HLS
+  // transport stream.
+  const profile = video.profile || '';
+  if ((video.bitDepth || 8) > 8 || (video.level || 0) > 52) return false;
+  if (/high\s*(?:10|4:2:2|4:4:4)|high10|hi10p/i.test(profile)) return false;
+  return true;
+}
+
 function directVideoSafe(source: VideoMediaSource, request: PlaybackRequest): boolean {
   const video = source.video;
+  if (request.burnSubtitleIndex !== null) return false;
   if (!source.supportsDirectPlay || !request.capabilities.allowDirectPlay || !sourceFitsCap(source, request)) return false;
   if (!source.containers.some(container => request.capabilities.containers.includes(container))) return false;
   if (!request.capabilities.videoCodecs.includes(video.codec) || video.interlaced || video.anamorphic) return false;
-  if (video.codec === 'h264' && ((video.bitDepth || 8) > 8 || (video.level || 0) > 52)) return false;
+  if (video.codec === 'h264' && !h264StreamCopySafe(video)) return false;
   if (video.codec === 'hevc' && /dolby|dovi/i.test(video.range || '')) return false;
   const audio = selectedAudio(source, request);
   if (!audio || !request.capabilities.audioCodecs.includes(audio.codec)) return false;
@@ -380,27 +397,71 @@ function scaledWidth(source: VideoMediaSource, height: number | null): number | 
   return Math.max(2, width);
 }
 
+/** Stream v2: the video can be copied (remuxed) when this browser decodes it as-is. */
+export function videoStreamCopySafe(source: VideoMediaSource, request: PlaybackRequest): boolean {
+  const video = source.video;
+  if (request.burnSubtitleIndex !== null) return false; // drawing on the picture means encoding it
+  if (video.interlaced || video.anamorphic || !request.capabilities.videoCodecs.includes(video.codec)) return false;
+  if (video.codec === 'h264') return h264StreamCopySafe(video);
+  if (video.codec === 'hevc') return !/dolby|dovi/i.test(video.range || '');
+  return video.codec === 'av1' || video.codec === 'vp9';
+}
+
 function hlsDelivery(source: VideoMediaSource, request: PlaybackRequest, height: number | null, videoBitrate: number): 'remux' | 'transcode' {
-  const videoCopy = source.supportsDirectStream && source.video.codec === 'h264'
-    && !source.video.interlaced && !source.video.anamorphic
+  // Stream v2: Jellyfin reports SupportsDirectStream=false as soon as the *audio* must change (5.1 -> stereo,
+  // EAC3/DTS -> AAC), which used to force a full video re-encode. Its HLS endpoint can copy the video and
+  // convert only the audio, so any source Jellyfin can serve over HLS may remux when the video itself is safe.
+  const videoCopy = (source.supportsDirectStream || source.supportsTranscoding) && videoStreamCopySafe(source, request)
     && (!height || !source.video.height || source.video.height <= height)
     && (!source.video.bitrate || source.video.bitrate <= videoBitrate);
   return videoCopy ? 'remux' : 'transcode';
 }
 
-function variantFor(source: VideoMediaSource, request: PlaybackRequest, height: number, videoBitrate: number): PlaybackVariant {
-  const outputHeight = source.video.height ? Math.min(source.video.height, height) : height;
+// Jellyfin's ResolutionNormalizer silently shrinks a transcode whose video
+// bitrate is at or below a per-width threshold (<=3 Mbps -> 960 wide, <=6 ->
+// 1280, <=13.5 -> 1920 ...). Asking for an efficient HEVC source's own 2-3 Mbps
+// therefore produced 960-wide H.264 while the plan still advertised 1920.
+// [output width above, minimum video bitrate that keeps that width]
+const TRANSCODE_WIDTH_FLOORS: readonly (readonly [number, number])[] = [
+  [2560, 28_500_000], [1920, 14_000_000], [1280, 6_500_000], [960, 3_200_000], [768, 1_200_000], [640, 800_000],
+];
+const transcodeBitrateFloor = (width: number) => TRANSCODE_WIDTH_FLOORS.find(([above]) => width > above)?.[1] ?? 500_000;
+
+function variantFor(source: VideoMediaSource, request: PlaybackRequest, height: number, videoBitrate: number, presetBitrate?: number): PlaybackVariant {
+  let outputHeight = source.video.height ? Math.min(source.video.height, height) : height;
   const audioBitrate = playbackAudioBitrate(source, request);
   const streamingVideoCap = request.capabilities.maxStreamingBitrate
     ? Math.max(500_000, request.capabilities.maxStreamingBitrate - audioBitrate)
     : videoBitrate;
-  const boundedVideoBitrate = Math.max(500_000, Math.min(videoBitrate, streamingVideoCap));
+  let boundedVideoBitrate = Math.max(500_000, Math.min(videoBitrate, streamingVideoCap));
+  let width = scaledWidth(source, outputHeight);
+  const delivery = hlsDelivery(source, request, outputHeight, boundedVideoBitrate);
+  if (delivery === 'transcode') {
+    // Hard ceilings are the network cap and an explicit quality preset — never
+    // the source's own (codec-dependent) bitrate, which is only a default.
+    const ceiling = Math.min(
+      request.capabilities.maxStreamingBitrate ? streamingVideoCap : Number.POSITIVE_INFINITY,
+      presetBitrate || Number.POSITIVE_INFINITY,
+    );
+    const floor = transcodeBitrateFloor(width || Math.round(outputHeight * 16 / 9));
+    if (boundedVideoBitrate < floor && floor <= ceiling) boundedVideoBitrate = floor;
+    else if (boundedVideoBitrate < floor && width && source.video.width && source.video.height) {
+      // The ceiling cannot carry this size: spend all of it, then plan (and
+      // report) the size Jellyfin will really produce.
+      boundedVideoBitrate = Math.max(boundedVideoBitrate, ceiling);
+      const fit = TRANSCODE_WIDTH_FLOORS.find(([above]) => above < width! && transcodeBitrateFloor(above) <= boundedVideoBitrate)?.[0] ?? 640;
+      if (fit < width) {
+        width = fit;
+        outputHeight = Math.max(2, Math.round((fit * source.video.height / source.video.width) / 2) * 2);
+      }
+    }
+  }
   return {
     id: `${outputHeight}p`, label: `${outputHeight}p`,
-    width: scaledWidth(source, outputHeight), height: outputHeight,
+    width, height: outputHeight,
     videoBitrate: boundedVideoBitrate,
     bitrate: boundedVideoBitrate + audioBitrate,
-    delivery: hlsDelivery(source, request, outputHeight, boundedVideoBitrate),
+    delivery,
   };
 }
 
@@ -411,7 +472,7 @@ export function playbackVariants(source: VideoMediaSource, request: PlaybackRequ
   const sourceVideoBitrate = source.video.bitrate || Math.max(1_000_000, (source.bitrate || 12_192_000) - 192_000);
   if (request.quality !== 'auto') {
     const preset = request.quality === 'original' ? null : QUALITY_PRESETS[request.quality];
-    return [variantFor(source, request, topHeight, Math.min(sourceVideoBitrate, preset?.videoBitrate || sourceVideoBitrate))];
+    return [variantFor(source, request, topHeight, Math.min(sourceVideoBitrate, preset?.videoBitrate || sourceVideoBitrate), preset?.videoBitrate)];
   }
   // Jellyfin implements each HLS resolution as a separate FFmpeg job. Exposing
   // a client-side ladder therefore lets one title consume several hardware
@@ -433,17 +494,22 @@ function qualityOptions(source: VideoMediaSource): PlaybackPlan['qualityOptions'
 }
 
 function directMime(source: VideoMediaSource): string {
-  return source.containers.includes('webm') ? 'video/webm' : 'video/mp4';
+  if (source.containers.includes('webm')) return 'video/webm';
+  return source.containers.includes('mkv') ? 'video/x-matroska' : 'video/mp4';
 }
 
 function planQuery(request: PlaybackRequest, source: VideoMediaSource): URLSearchParams {
   const query = new URLSearchParams({ quality: request.quality, source: source.id, audioChannels: String(request.capabilities.maxAudioChannels) });
   if (request.playSessionId) query.set('playSession', request.playSessionId);
   if (request.audioStreamIndex !== null) query.set('audioStream', String(request.audioStreamIndex));
+  if (request.burnSubtitleIndex !== null) query.set('burnSubtitle', String(request.burnSubtitleIndex));
   if (request.nativeHls) query.set('native', '1');
   if (request.capabilities.maxStreamingBitrate) query.set('maxBitrate', String(request.capabilities.maxStreamingBitrate));
   if (request.capabilities.maxHeight) query.set('maxHeight', String(request.capabilities.maxHeight));
   if (request.capabilities.maxWidth) query.set('maxWidth', String(request.capabilities.maxWidth));
+  query.set('containers', request.capabilities.containers.join(','));
+  query.set('videoCodecs', request.capabilities.videoCodecs.join(','));
+  query.set('audioCodecs', request.capabilities.audioCodecs.join(','));
   return query;
 }
 
@@ -466,6 +532,7 @@ export function buildPlaybackPlan(itemId: string, sources: VideoMediaSource[], r
     if (cap.height && (source.video.height || 0) > cap.height) reasons.push('resolution_limit');
     if (cap.bitrate && (source.bitrate || 0) > cap.bitrate) reasons.push('bitrate_limit');
     if (request.audioStreamIndex !== null) reasons.push('selected_audio');
+    if (request.burnSubtitleIndex !== null) reasons.push('picture_subtitle');
     if (!reasons.length) reasons.push('hls_delivery');
   }
   const query = planQuery(request, source);
@@ -490,7 +557,7 @@ export function buildPlaybackPlan(itemId: string, sources: VideoMediaSource[], r
       videoCodec: source.video.codec, audioCodec: audio?.codec || null, audioChannels: audio?.channels || null,
     } : {
       width: top?.width || null, height: top?.height || null, bitrate: top?.bitrate || null,
-      videoCodec: 'h264', audioCodec: audio ? 'aac' : null, audioChannels: outputChannels,
+      videoCodec: top?.delivery === 'remux' ? source.video.codec : 'h264', audioCodec: audio ? 'aac' : null, audioChannels: outputChannels,
     },
     audio: {
       selectedStreamIndex: audio?.index ?? null,
@@ -509,6 +576,7 @@ export function jellyfinDeviceProfile(request: PlaybackRequest): Record<string, 
   const mp4 = caps.containers.filter(container => ['mp4', 'm4v', 'mov'].includes(container));
   if (mp4.length) profiles.push({ Container: mp4.join(','), AudioCodec: caps.audioCodecs.join(','), VideoCodec: caps.videoCodecs.join(','), Type: 'Video' });
   if (caps.containers.includes('webm')) profiles.push({ Container: 'webm', AudioCodec: caps.audioCodecs.join(','), VideoCodec: caps.videoCodecs.join(','), Type: 'Video' });
+  if (caps.containers.includes('mkv')) profiles.push({ Container: 'mkv', AudioCodec: caps.audioCodecs.join(','), VideoCodec: caps.videoCodecs.join(','), Type: 'Video' });
   const videoConditions: Record<string, unknown>[] = [
     { Condition: 'NotEquals', Property: 'IsAnamorphic', Value: 'true', IsRequired: false },
     { Condition: 'NotEquals', Property: 'IsInterlaced', Value: 'true', IsRequired: false },

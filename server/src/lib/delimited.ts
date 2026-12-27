@@ -5,7 +5,19 @@ export const DELIMITED_LIMITS = {
   maxCells: 500_000,
 } as const;
 
-export function parseDelimited(raw: string, delimiter: ',' | '\t'): string[][] {
+/** The separator of a CSV file: European Excel writes `;` because the comma is its decimal sign. */
+export function csvDelimiter(raw: string): ',' | ';' | '\t' {
+  const counts = { ',': 0, ';': 0, '\t': 0 };
+  let quoted = false;
+  for (const char of raw.slice(0, 65_536)) {
+    if (char === '"') quoted = !quoted;
+    else if (!quoted && (char === '\n' || char === '\r')) { if (counts[','] || counts[';'] || counts['\t']) break; }
+    else if (!quoted && char in counts) counts[char as ',']++;
+  }
+  return counts[';'] > counts[','] && counts[';'] >= counts['\t'] ? ';' : counts['\t'] > counts[','] ? '\t' : ',';
+}
+
+export function parseDelimited(raw: string, delimiter: ',' | ';' | '\t'): string[][] {
   const grid: string[][] = [];
   let row: string[] = [];
   let cell = '';

@@ -19,7 +19,10 @@ import type { Book, MediaItem } from '../lib/model.js';
 const r = Router();
 export const carArtworkRouter = Router();
 const MAX_BROWSE_ITEMS = 100;
-const ARTWORK_CAPABILITY_TTL_SECONDS = 10 * 60;
+// The car loads a queued song's cover when that song starts, which can be hours
+// after the queue was made.
+const ARTWORK_CAPABILITY_TTL_SECONDS = 12 * 3600;
+const ARTWORK_EXPIRY_STEP_SECONDS = 3600;
 const MAX_ARTWORK_CAPABILITY_LENGTH = 2048;
 const MAX_ARTWORK_BYTES = 5 * 1024 * 1024;
 const ARTWORK_SIGNATURE_CONTEXT = 'aerie-car-artwork-v1\0';
@@ -64,7 +67,10 @@ function issueArtworkCapability(userId: number, scope: ArtworkScope, nowMs = Dat
     userId,
     source: scope.source,
     id: scope.id,
-    expiresAt: Math.floor(nowMs / 1000) + ARTWORK_CAPABILITY_TTL_SECONDS,
+    // Rounded down to the hour, so the same cover keeps the same address and the
+    // car does not download it again for every list.
+    expiresAt: Math.floor(nowMs / 1000 / ARTWORK_EXPIRY_STEP_SECONDS) * ARTWORK_EXPIRY_STEP_SECONDS
+      + ARTWORK_CAPABILITY_TTL_SECONDS,
   };
   const payload = Buffer.from(JSON.stringify(claim), 'utf8').toString('base64url');
   return `${payload}.${artworkSignature(payload).toString('base64url')}`;
@@ -283,28 +289,36 @@ function rootItems(req: AuthedRequest): CarItem[] {
 
 async function continued(req: AuthedRequest): Promise<CarItem[]> {
   const rows = progress.resume(req.user!.id, 'audio', 20);
+  let unavailable = false;
   const resolved = await Promise.all(rows.map(async row => {
-    if (musicAllowed(req)) {
+    const asSong = async () => {
+      const item = await jf.itemDetail(row.itemId);
+      return item.type === 'Audio' ? songNode({ ...item, positionTicks: row.positionTicks }) : null;
+    };
+    const asBook = async () => bookNode({
+      ...await abs.itemDetail(row.itemId), currentTimeSec: row.positionTicks / 1e7,
+    });
+    // Only Jellyfin uses bare 32-digit ids. Asking the right library first keeps
+    // one that is down or slow from holding up the other.
+    const lookups = [...(musicAllowed(req) ? [asSong] : []), ...(booksAllowed(req) ? [asBook] : [])];
+    if (!/^[0-9a-f]{32}$/i.test(row.itemId)) lookups.reverse();
+    for (const lookup of lookups) {
       try {
-        const item = await jf.itemDetail(row.itemId);
-        if (item.type === 'Audio') {
-          return songNode({ ...item, positionTicks: row.positionTicks });
-        }
-      } catch { /* it may be an Audiobookshelf id */ }
-    }
-    if (booksAllowed(req)) {
-      try {
-        const item = await abs.itemDetail(row.itemId);
-        return bookNode({ ...item, currentTimeSec: row.positionTicks / 1e7 });
-      } catch { /* stale progress row */ }
+        const item = await lookup();
+        if (item) return item;
+      } catch (e) {
+        if ((e as { status?: number })?.status !== 404) unavailable = true;
+      }
     }
     return null;
   }));
-  return resolved.filter((item): item is CarItem => !!item);
+  const items = resolved.filter((item): item is CarItem => !!item);
+  if (!items.length && unavailable) throw Object.assign(new Error('catalog_unavailable'), { status: 503 });
+  return items;
 }
 
 async function defaultItems(req: AuthedRequest): Promise<CarItem[]> {
-  const items = await continued(req);
+  const items = await continued(req).catch(() => []);
   if (items.length) return items;
   const seen = new Set(items.map(item => item.id));
 
@@ -329,8 +343,19 @@ async function defaultItems(req: AuthedRequest): Promise<CarItem[]> {
   return items.slice(0, 40);
 }
 
+/** One page of a long list, ending in a "More" row while there is more. */
+function withMore(section: string, items: CarItem[], offset: number, total: number, mediaType: CarItem['mediaType']): CarItem[] {
+  const next = offset + MAX_BROWSE_ITEMS;
+  if (!items.length || next >= total) return items;
+  return [...items, {
+    id: encode({ kind: 'section', id: section, extra: String(next) }), title: 'More',
+    subtitle: `${next} of ${total} shown`, browsable: true, playable: false, mediaType,
+  }];
+}
+
 async function browse(req: AuthedRequest, parent?: NodeRef): Promise<CarItem[]> {
   if (!parent) return rootItems(req);
+  const offset = parent.kind === 'section' && /^\d{1,6}$/.test(parent.extra || '') ? Number(parent.extra) : 0;
   if (parent.kind === 'section' && parent.id === 'continue') return continued(req);
   if (parent.kind === 'section' && parent.id === 'music') {
     if (!musicAllowed(req)) return [];
@@ -341,17 +366,18 @@ async function browse(req: AuthedRequest, parent?: NodeRef): Promise<CarItem[]> 
   }
   if (parent.kind === 'section' && parent.id === 'albums') {
     if (!musicAllowed(req)) return [];
-    return (await jf.pageByType('MusicAlbum', 0, MAX_BROWSE_ITEMS, { SortBy: 'SortName' })).items.map(albumNode);
+    const page = await jf.pageByType('MusicAlbum', offset, MAX_BROWSE_ITEMS, { SortBy: 'SortName' });
+    return withMore('albums', page.items.map(albumNode), offset, page.total, 'music');
   }
   if (parent.kind === 'section' && parent.id === 'songs') {
     if (!musicAllowed(req)) return [];
-    const page = await jf.pageByType('Audio', 0, MAX_BROWSE_ITEMS, { SortBy: 'SortName' });
-    return songNodesForUser(req, page.items);
+    const page = await jf.pageByType('Audio', offset, MAX_BROWSE_ITEMS, { SortBy: 'SortName' });
+    return withMore('songs', songNodesForUser(req, page.items), offset, page.total, 'music');
   }
   if (parent.kind === 'section' && parent.id === 'books') {
     if (!booksAllowed(req)) return [];
-    const page = await abs.allBooksPage('book', 0, MAX_BROWSE_ITEMS);
-    return bookNodesForUser(req, page.items);
+    const page = await abs.allBooksPage('book', offset, MAX_BROWSE_ITEMS);
+    return withMore('books', bookNodesForUser(req, page.items), offset, page.total, 'audiobook');
   }
   if (parent.kind === 'album') {
     if (!musicAllowed(req)) return [];
@@ -359,6 +385,13 @@ async function browse(req: AuthedRequest, parent?: NodeRef): Promise<CarItem[]> 
       (await jf.children(parent.id)).filter(i => i.type === 'Audio').slice(0, MAX_BROWSE_ITEMS));
   }
   return [];
+}
+
+function queuedSong(song: MediaItem): CarItem {
+  return {
+    ...songNode(song), streamUrl: `/api/media/stream/${encodeURIComponent(song.id)}?audio=1`,
+    progressId: song.id, progressOffsetMs: 0,
+  };
 }
 
 async function resolveQueue(req: AuthedRequest, ref: NodeRef) {
@@ -372,24 +405,24 @@ async function resolveQueue(req: AuthedRequest, ref: NodeRef) {
   if (ref.kind === 'song') {
     const song = await jf.itemDetail(ref.id);
     const saved = progress.get(req.user!.id, song.id);
-    const node: CarItem = {
-      ...songNode({
-        ...song,
-        positionTicks: saved && !saved.played ? saved.positionTicks : 0,
-        runtimeTicks: song.runtimeTicks || saved?.durationTicks || undefined,
-      }), streamUrl: `/api/media/stream/${encodeURIComponent(song.id)}?audio=1`,
-      progressId: song.id, progressOffsetMs: 0,
-    };
-    return { items: [node], startIndex: 0, startPositionMs: node.progressMs || 0 };
+    const node = queuedSong({
+      ...song,
+      positionTicks: saved && !saved.played ? saved.positionTicks : 0,
+      runtimeTicks: song.runtimeTicks || saved?.durationTicks || undefined,
+    });
+    // Go on with the rest of the album: one song followed by silence makes the
+    // driver reach for the screen. The song itself plays even if this lookup fails.
+    const album = song.albumId
+      ? (await jf.children(song.albumId).catch(() => [])).filter(i => i.type === 'Audio') : [];
+    const at = album.findIndex(i => i.id === song.id);
+    const items = at < 0 ? [node] : album.map((item, index) => index === at ? node : queuedSong(item));
+    return { items, startIndex: Math.max(0, at), startPositionMs: node.progressMs || 0 };
   }
 
   if (ref.kind === 'album') {
     const songs = (await jf.children(ref.id)).filter(i => i.type === 'Audio');
     return {
-      items: songs.map(song => ({
-        ...songNode(song), streamUrl: `/api/media/stream/${encodeURIComponent(song.id)}?audio=1`,
-        progressId: song.id, progressOffsetMs: 0,
-      })),
+      items: songs.map(queuedSong),
       startIndex: 0,
       startPositionMs: 0,
     };
@@ -431,7 +464,11 @@ async function resolveQueue(req: AuthedRequest, ref: NodeRef) {
     });
     if (ref.kind === 'booktrack' && ref.extra) {
       const selected = tracks.findIndex(track => track.ino === ref.extra);
-      if (selected >= 0) { startIndex = selected; startPositionMs = 0; }
+      // The car asks for the part it last showed when it reconnects: keep the
+      // listener's place when that is where they were.
+      if (selected >= 0 && !(locatedSavedPosition && selected === startIndex)) {
+        startIndex = selected; startPositionMs = 0;
+      }
     } else if (!locatedSavedPosition && savedMs > 0 && tracks.length > 1) {
       // Missing/partial duration metadata cannot be mapped safely onto a
       // multi-file queue. Starting at the beginning avoids seeking hours into

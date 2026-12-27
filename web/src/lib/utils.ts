@@ -1,3 +1,5 @@
+import { currentLocale } from './i18n';
+
 export function formatBytes(bytes: number, decimals = 1): string {
   if (!bytes || bytes < 0) return '0 B';
   const k = 1024, sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -5,16 +7,26 @@ export function formatBytes(bytes: number, decimals = 1): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(decimals))} ${sizes[i]}`;
 }
 
+// SQLite's datetime('now') yields UTC as "YYYY-MM-DD HH:MM:SS" with NO zone
+// marker, which the browser would parse as LOCAL time (off by the UTC offset).
+// Normalize exactly that shape to explicit ISO-8601 UTC; anything else (ISO
+// strings, date-only values) passes through untouched.
+export function parseUtcTs(ts: string | null | undefined): string {
+  if (!ts) return '';
+  const value = ts.trim();
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value) ? value.replace(' ', 'T') + 'Z' : ts;
+}
+
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return '—';
-  const d = new Date(iso);
+  const d = new Date(parseUtcTs(iso));
   if (isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return d.toLocaleDateString(currentLocale(), { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
 export function formatRelative(iso: string | null | undefined): string {
   if (!iso) return '—';
-  const d = new Date(iso).getTime();
+  const d = new Date(parseUtcTs(iso)).getTime();
   if (isNaN(d)) return '—';
   const diff = Date.now() - d;
   const s = Math.round(diff / 1000);
@@ -23,6 +35,35 @@ export function formatRelative(iso: string | null | undefined): string {
   const h = Math.round(m / 60); if (h < 24) return `${h}h ago`;
   const days = Math.round(h / 24); if (days < 7) return `${days}d ago`;
   return formatDate(iso);
+}
+
+// Server error codes for account actions → text a person can act on.
+const ACCOUNT_ERRORS: Record<string, string> = {
+  wrong_password: 'Your current password is incorrect.',
+  password_required: 'Enter your password.',
+  password_too_short: 'Passwords must be at least 12 characters long.',
+  password_too_long: 'That password is too long.',
+  password_invalid: 'A password cannot consist of spaces only.',
+  password_unchanged: 'The new password must differ from the current one.',
+  username_taken: 'That username is already in use.',
+  username_length: 'Usernames must be 3–64 characters long.',
+  username_invalid: 'Usernames may use letters, digits, dots, dashes and underscores, and must start with a letter or digit.',
+  email_invalid: 'That email address is not valid.',
+  display_name_required: 'A display name is required.',
+  storage_quota_invalid: 'The storage quota must be greater than zero. Leave it blank for unlimited.',
+  cannot_demote_self: 'You cannot remove your own administrator role.',
+  last_admin_required: 'At least one active administrator is required.',
+  ai_mode_not_permitted: 'Your administrator does not allow that AI mode for this account.',
+  code_required: 'Enter a current authenticator or recovery code.',
+  invalid_code: 'That code is incorrect or was already used. Wait for a new code and try again.',
+  two_factor_not_enabled: 'Two-factor authentication is not enabled for this account.',
+  cannot_reset_own_2fa: 'Manage your own two-factor authentication in Settings.',
+  avatar_too_large: 'That image is too large (maximum 12 MB).',
+  invalid_image: 'That file is not a supported image.',
+};
+export function accountErrorMessage(code: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  const key = String(code || '');
+  return ACCOUNT_ERRORS[key] || (key && !/^[a-z0-9_]+$/.test(key) ? key : fallback);
 }
 
 export function formatDuration(sec: number | undefined): string {
@@ -36,8 +77,13 @@ export function ticksToTime(ticks?: number): string {
   return formatDuration((ticks || 0) / 10_000_000);
 }
 
+/** "1 book" / "3 books". `many` defaults to `one` + "s". */
+export function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count.toLocaleString(currentLocale())} ${count === 1 ? one : many}`;
+}
+
 export function initials(name: string): string {
-  return name.split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+  return name.split(/\s+/).map(w => w.match(/[\p{L}\p{N}]/u)?.[0]).filter(Boolean).slice(0, 2).join('').toUpperCase();
 }
 
 export function classNames(...c: (string | false | null | undefined)[]): string {

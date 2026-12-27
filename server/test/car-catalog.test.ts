@@ -6,6 +6,7 @@ const song = {
   albumArtist: 'Aerie', album: 'Open Roads', albumId: 'album-1',
   runtimeTicks: 180 * 1e7,
 };
+const nextSong = { ...song, id: 'song-2', name: 'Next Song' };
 const album = { id: 'album-1', type: 'MusicAlbum' as const, name: 'Open Roads', albumArtist: 'Aerie' };
 const book = {
   id: 'book-1', libraryItemId: 'book-1', title: 'Long Drive', author: 'A. Reader',
@@ -18,6 +19,10 @@ const tracks = [
 
 let savedRows = new Map<string, { positionTicks: number; durationTicks: number; played: boolean }>();
 let resumeRows: any[] = [];
+let bookError: Error | null = null;
+let albumTotal = 1;
+let albumOffset = 0;
+let albumOnline = true;
 let activeUserRow: any = { id: 7, features: { music: true, audiobooks: true } };
 
 mock.module(new URL('../src/lib/auth.js', import.meta.url).href, {
@@ -32,10 +37,17 @@ mock.module(new URL('../src/services/jellyfin.js', import.meta.url).href, {
     configured: () => true,
     itemDetail: async (id: string) => {
       if (id === song.id) return song;
-      throw new Error('not_found');
+      throw Object.assign(new Error('not_found'), { status: 404 });
     },
-    children: async (id: string) => id === album.id ? [song] : [],
-    pageByType: async (type: string) => ({ items: type === 'MusicAlbum' ? [album] : [song], total: 1 }),
+    children: async (id: string) => {
+      if (!albumOnline) throw new Error('offline');
+      return id === album.id ? [nextSong, song] : [];
+    },
+    pageByType: async (type: string, offset: number) => {
+      if (type !== 'MusicAlbum') return { items: [song], total: 1 };
+      albumOffset = offset;
+      return { items: [album], total: albumTotal };
+    },
     searchAudio: async () => [song, album],
     listByType: async () => [song],
   },
@@ -44,8 +56,9 @@ mock.module(new URL('../src/services/audiobookshelf.js', import.meta.url).href, 
   namedExports: {
     configured: () => true,
     itemDetail: async (id: string) => {
+      if (bookError) throw bookError;
       if (id === book.id) return book;
-      throw new Error('not_found');
+      throw Object.assign(new Error('not_found'), { status: 404 });
     },
     getAudioTracks: async () => tracks,
     allBooks: async () => [book],
@@ -71,6 +84,9 @@ test.after(() => mock.reset());
 test.beforeEach(() => {
   savedRows = new Map();
   resumeRows = [];
+  bookError = null;
+  albumTotal = 1;
+  albumOnline = true;
   activeUserRow = { id: 7, features: { music: true, audiobooks: true } };
 });
 
@@ -95,6 +111,52 @@ test('audiobook resume maps global progress to a file, while an explicit file se
   const selected = await carCatalogTestApi.resolveQueue(req, carCatalogTestApi.decode(trackId));
   assert.equal(selected.startIndex, 0);
   assert.equal(selected.startPositionMs, 0);
+
+  const currentId = carCatalogTestApi.encode({ kind: 'booktrack', id: book.id, extra: '22' });
+  const current = await carCatalogTestApi.resolveQueue(req, carCatalogTestApi.decode(currentId));
+  assert.equal(current.startIndex, 1);
+  assert.equal(current.startPositionMs, 30_000, 'reconnecting to the current part keeps the place');
+});
+
+test('a chosen song goes on with its album, and still plays when the album cannot be read', async () => {
+  savedRows.set(song.id, { positionTicks: 42 * 1e7, durationTicks: 180 * 1e7, played: false });
+  const queue = await carCatalogTestApi.resolveQueue(req, { kind: 'song', id: song.id });
+  assert.deepEqual(queue.items.map((item: any) => item.progressId), ['song-2', 'song-1']);
+  assert.equal(queue.startIndex, 1);
+  assert.equal(queue.startPositionMs, 42_000);
+  assert.ok(queue.items.every((item: any) => item.streamUrl));
+
+  albumOnline = false;
+  const alone = await carCatalogTestApi.resolveQueue(req, { kind: 'song', id: song.id });
+  assert.deepEqual(alone.items.map((item: any) => item.progressId), ['song-1']);
+  assert.equal(alone.startIndex, 0);
+});
+
+test('a long list ends in a More row that opens the next page', async () => {
+  albumTotal = 150;
+  const first = await carCatalogTestApi.browse(req, { kind: 'section', id: 'albums' });
+  const more = first.at(-1)!;
+  assert.equal(more.title, 'More');
+  assert.equal(more.browsable, true);
+  const second = await carCatalogTestApi.browse(req, carCatalogTestApi.decode(more.id));
+  assert.equal(albumOffset, 100);
+  assert.notEqual(second.at(-1)!.title, 'More');
+});
+
+test('Continue listening reports an unreachable library instead of an empty list', async () => {
+  const row = (itemId: string) => ({ itemId, positionTicks: 60 * 1e7 });
+  resumeRows = [row('gone')];
+  assert.deepEqual(await carCatalogTestApi.browse(req, { kind: 'section', id: 'continue' }), []);
+
+  bookError = new Error('offline');
+  resumeRows = [row(book.id)];
+  await assert.rejects(carCatalogTestApi.browse(req, { kind: 'section', id: 'continue' }),
+    (e: any) => e.status === 503);
+  assert.ok((await carCatalogTestApi.defaultItems(req)).length, 'Play still finds something');
+
+  resumeRows = [row(book.id), row(song.id)];
+  const items = await carCatalogTestApi.browse(req, { kind: 'section', id: 'continue' });
+  assert.deepEqual(items.map((item: any) => item.title), ['Road Song']);
 });
 
 test('general Play has useful defaults for a member with no listening history', async () => {
@@ -123,6 +185,7 @@ test('catalogue artwork uses a short-lived exact-resource capability, never an a
     { userId: 7, source: 'music', id: 'album-1' },
   );
   assert.ok(claim.expiresAt - Math.floor(now / 1000) <= carCatalogTestApi.artworkTtlSeconds);
+  assert.ok(carCatalogTestApi.verifyArtworkCapability(capability, now + 8 * 3600_000), 'covers last a long drive');
   const tamperedSuffix = capability.endsWith('x') ? 'y' : 'x';
   const tamperedCapability = `${capability.slice(0, -1)}${tamperedSuffix}`;
   assert.throws(() => carCatalogTestApi.verifyArtworkCapability(tamperedCapability, now + 1_000));

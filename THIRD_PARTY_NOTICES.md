@@ -59,6 +59,12 @@ Apache-2.0. Aerie deliberately does not select or bundle the base/large
 checkpoints that upstream labels CC-BY-NC-4.0. Model files downloaded on first
 use remain in the operator's `/data/iw3-cache` volume.
 
+## Fonts
+
+The web app bundles two font families under the SIL Open Font License 1.1:
+Commissioner (`web/public/fonts/OFL-Commissioner.txt`) and Inter
+(`web/public/fonts/OFL-Inter.txt`).
+
 ## Dependency licenses
 
 | Package     | License                                                    |
@@ -67,7 +73,9 @@ use remain in the operator's `/data/iw3-cache` volume.
 | sharp       | Apache-2.0 (bundles libvips, LGPL-3.0, dynamically linked)  |
 | leaflet     | BSD-2-Clause                                                |
 | typescript  | Apache-2.0                                                  |
+| AndroidX (core, work, media, media3), Android app | Apache-2.0            |
 
-All other runtime dependencies (react, express, better-sqlite3, etc.) are
-licensed under the MIT License. See each package's own repository for its
+Most other runtime dependencies (react, express, better-sqlite3, etc.) are
+licensed under the MIT License; some use BSD, ISC, 0BSD, Zlib or Python-2.0.
+The lock files name every package; see each package's own repository for its
 full license text.

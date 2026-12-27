@@ -1,4 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Aerie</string>
+    <string name="widget_label">Now playing</string>
+    <string name="widget_description">Aerie — Now playing</string>
+    <string name="widget_open">Open Aerie</string>
+    <string name="widget_open_sub">Music and audiobooks</string>
+    <string name="widget_preview_title">Your music &amp; audiobooks</string>
+    <string name="widget_preview_sub">Aerie</string>
+    <string name="widget_play">Play</string>
+    <string name="widget_prev">Previous track</string>
+    <string name="widget_next">Next track</string>
+    <string name="widget_back">Back 15 seconds</string>
+    <string name="widget_fwd">Forward 30 seconds</string>
+    <string name="widget_art">Open Now Playing</string>
+    <string name="widget_preview_elapsed" translatable="false">1:24</string>
+    <string name="widget_preview_total" translatable="false">3:42</string>
+    <string name="widget_15" translatable="false">15</string>
+    <string name="widget_30" translatable="false">30</string>
 </resources>

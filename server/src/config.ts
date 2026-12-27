@@ -70,6 +70,8 @@ export const config = {
 
   // Shared media library roots (read-mostly, imported into sections)
   mediaRoot: env.MEDIA_ROOT || '/media',
+  // The audiobook library's folders as Aerie sees them (for "In library" badges on requests).
+  get audiobooksDir() { return cfgVal('AUDIOBOOKS_DIR', '') || path.join(this.mediaRoot, 'Audiobooks'); },
 
   // Backend services — unset URL = integration disabled.
   jellyfin: {
@@ -88,6 +90,15 @@ export const config = {
     get url() { return cfgVal('LIDARR_URL'); },
     get apiKey() { return cfgVal('LIDARR_API_KEY'); },
   },
+  // Audiobook requests: AudioBook Bay for discovery, bookarr (Deluge) to download.
+  audiobookbay: {
+    get url() { return cfgVal('ABB_URL', 'https://audiobookbay.lu'); },
+    get bookarrUrl() { return cfgVal('BOOKARR_URL'); },
+    get seekerUrl() { return cfgVal('SEEKER_URL'); },
+    get label() { return cfgVal('BOOKARR_LABEL', 'bookarr'); },
+    /** HTTP proxy used when AudioBook Bay cannot be reached directly (e.g. the VPN container's Privoxy). */
+    get proxyUrl() { return cfgVal('ABB_PROXY_URL'); },
+  },
   ollama: {
     get url() { return cfgVal('OLLAMA_URL'); },
     get model() { return cfgVal('OLLAMA_MODEL', 'llama3.2:latest'); },
@@ -96,6 +107,8 @@ export const config = {
     get url() { return cfgVal('DEEPSEEK_URL', 'https://api.deepseek.com'); },
     get apiKey() { return cfgVal('DEEPSEEK_API_KEY'); },
     get model() { return cfgVal('DEEPSEEK_MODEL', 'deepseek-chat'); },
+    /** Smaller, quicker model for background picks (recommendations, ranking). */
+    get fastModel() { return cfgVal('DEEPSEEK_FAST_MODEL', 'deepseek-flash'); },
   },
   sd: {
     // AI image backend (ComfyUI on this port by convention)
@@ -106,6 +119,20 @@ export const config = {
   },
   whisper: {
     get url() { return cfgVal('WHISPER_URL'); },
+  },
+  // Photos content search + face grouping: an Immich machine-learning server
+  // (deploy/aerie-ml.sh). It has no auth — publish it on the LAN only.
+  ml: {
+    get url() { return cfgVal('ML_URL'); },
+    /** Multilingual CLIP model: understands Dutch and English queries. */
+    get clipModel() { return cfgVal('ML_CLIP_MODEL', 'ViT-B-16-SigLIP2__webli'); },
+    get faceModel() { return cfgVal('ML_FACE_MODEL', 'buffalo_l'); },
+  },
+  // Optional off-app admin alerts via ntfy (https://ntfy.sh or self-hosted).
+  ntfy: {
+    get url() { return cfgVal('NTFY_URL'); },
+    get topic() { return cfgVal('NTFY_TOPIC'); },
+    get token() { return cfgVal('NTFY_TOKEN'); },
   },
   // Legacy single-target setting, used only to seed accounts that have never
   // saved the newer per-user translation preferences.

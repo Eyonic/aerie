@@ -172,3 +172,35 @@ export function playbackStatusLabel(plan: VideoPlaybackPlan, activeVariant?: Pla
     : (plan.output.audioChannels || 0) >= 6 ? '5.1 audio' : '';
   return [plan.adaptive ? 'Adaptive' : '', method, height ? `${Math.round(height)}p` : '', bitrateLabel, audioLabel].filter(Boolean).join(' · ');
 }
+
+/**
+ * Display ceiling for Auto quality, in physical pixels. `screen.width` is the
+ * PORTRAIT width on a phone (~1080 px), which made every 1920-wide film "too
+ * wide" and forced a downscaling transcode even though the viewer rotates to
+ * landscape to watch. Use the long edge for width; the height must still admit
+ * a 16:9 picture filling that width (a 1080p title on a 1071-px-short phone).
+ */
+export function displayPlaybackLimits(screenWidth: number, screenHeight: number, pixelRatio: number): { maxWidth: number; maxHeight: number } {
+  const ratio = Math.max(1, Math.min(4, Number.isFinite(pixelRatio) ? pixelRatio : 1));
+  const long = Math.max(screenWidth, screenHeight) * ratio;
+  const short = Math.min(screenWidth, screenHeight) * ratio;
+  return {
+    maxWidth: Math.max(320, Math.min(7680, Math.round(long))),
+    maxHeight: Math.max(240, Math.min(4320, Math.round(Math.max(short, long * 9 / 16)))),
+  };
+}
+
+/**
+ * Network ceiling for Auto quality, or undefined for "no ceiling". The browser's
+ * own estimate (`navigator.connection.downlink`) is NOT used: Chromium clamps it
+ * to 10 Mbps and rounds it coarsely, Firefox/Safari don't expose it at all, and a
+ * low early reading (1.5 Mbps on a gigabit LAN) capped Auto to 320p and refused
+ * direct play of a plain H.264/AAC MP4 (the server treats any cap below the
+ * source bitrate as "bitrate_limit"). Auto starts at the best rendition and hls.js
+ * ABR plus the quality menu take it from there. Only an explicit Data Saver
+ * request from the user is honoured.
+ */
+export const SAVE_DATA_BITRATE = 3_000_000;
+export function autoBitrateCap(connection: { saveData?: unknown } | null | undefined): number | undefined {
+  return connection?.saveData === true ? SAVE_DATA_BITRATE : undefined;
+}

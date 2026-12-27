@@ -994,6 +994,16 @@ function createSyncEngine(options = {}) {
     return 1;
   }
 
+  // An unplugged drive can leave an empty folder that lives on another disk.
+  // That is not a request to delete every file from the server.
+  async function assertFolderPresent(f) {
+    const known = Object.values(snapshotFor(f)).filter(entry => entry.fileId);
+    if (!known.length) return;
+    if ((await fsp.readdir(f.localPath)).some(name => !name.startsWith('.'))) return;
+    const { dev } = await fsp.stat(f.localPath);
+    if (!known.some(entry => entry.fileId.startsWith(`${dev}:`))) throw new Error('sync_folder_not_available');
+  }
+
   async function pushFabricChanges(f) {
     const base = baseFor(f);
     const snapshot = snapshotFor(f);
@@ -1002,6 +1012,7 @@ function createSyncEngine(options = {}) {
     const previous = Object.values(snapshot);
     const previousByRel = new Map(previous.map(entry => [entry.rel, entry]));
     const removed = previous.filter(entry => !localByRel.has(entry.rel));
+    if (!scanned.length) await assertFolderPresent(f);
     const untracked = scanned.filter(item => !previousByRel.has(item.rel));
     const usedRemoved = new Set();
     const renames = [];
@@ -1103,6 +1114,7 @@ function createSyncEngine(options = {}) {
         saveOrThrow();
       }
       setStatus(f.id, { state: 'scanning', pending: 0, uploaded: 0, downloaded: 0, conflicts: 0, lastError: '' });
+      await assertFolderPresent(f);
       const pulled = await pullFabricChanges(f);
       setStatus(f.id, { state: 'uploading', downloaded: pulled.downloaded, conflicts: pulled.conflicts });
       const pushed = await pushFabricChanges(f);
@@ -1137,14 +1149,27 @@ function createSyncEngine(options = {}) {
         fabric: Number(data.protocol) >= 2,
         journalAck: features.has('journal_ack'),
       };
-    } catch {
-      capability = { url, checkedAt: Date.now(), fabric: false, journalAck: false };
+    } catch (error) {
+      // Not remembered: the next sync has to ask again.
+      capability = { url, checkedAt: 0, fabric: false, journalAck: false, error: error?.message };
     }
     return capability.fabric;
   }
 
   async function syncFolder(f) {
-    if (f?.mode === 'two' && await supportsFabric()) return syncFolderFabric(f);
+    if (f?.mode === 'two') {
+      if (await supportsFabric()) return syncFolderFabric(f);
+      // The older protocol has no memory of what was synced before: it would
+      // bring back deleted files and overwrite edits. One failed request must
+      // not switch a folder back to it.
+      if (f.fabric === 2) {
+        if (f.enabled && state.token && !running.has(f.id)) {
+          f.lastError = capability.error || 'server_unavailable';
+          setStatus(f.id, { state: 'error', pending: 0, lastError: f.lastError });
+        }
+        return;
+      }
+    }
     return syncFolderLegacy(f);
   }
 
@@ -1203,13 +1228,15 @@ function createSyncEngine(options = {}) {
   function scheduleFolder(f) {
     clearFolderWatch(f.id);
     if (!f.enabled) return;
-    let deb;
+    const watcher = { w: null, deb: null };
     try {
-      const w = fs.watch(f.localPath, { recursive: true }, () => {
-        clearTimeout(deb);
-        deb = setTimeout(() => syncFolder(f), 3000);
+      watcher.w = fs.watch(f.localPath, { recursive: true }, () => {
+        clearTimeout(watcher.deb);
+        watcher.deb = setTimeout(() => syncFolder(f), 3000);
       });
-      watchers.set(f.id, { w, deb });
+      // Without a listener a removed folder or drive ends the whole app.
+      watcher.w.on('error', () => { if (watchers.get(f.id) === watcher) clearFolderWatch(f.id); });
+      watchers.set(f.id, watcher);
     } catch { /* polling still covers this folder */ }
   }
 

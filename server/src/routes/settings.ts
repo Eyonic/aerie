@@ -5,20 +5,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import sharp from 'sharp';
-import { rowToUser, type AuthedRequest } from '../lib/auth.js';
+import { rowToUser, verifySecondFactor, type AuthedRequest } from '../lib/auth.js';
 import { db, audit } from '../lib/db.js';
 import { config } from '../config.js';
 import crypto from 'node:crypto';
-import { validateAiMode, validateEmail, validatePassword } from '../lib/validation.js';
+import { aiModeWithin, validateAiMode, validateEmail, validatePassword } from '../lib/validation.js';
 import { seal, unseal } from '../services/secrets.js';
 import {
   translationCapabilities, translationPreferencesFromSettings, validateTranslationPreferences,
 } from '../services/translation-preferences.js';
+import { revokeTrustedDevicesForUser } from '../services/device-trust.js';
+import { closeStreams } from '../services/events.js';
+import { avatarFile, avatarsDir, sendAvatar } from '../services/avatars.js';
 
 const r = Router();
 
-const avatarsDir = path.join(config.dataDir, 'avatars');
-const avatarFile = (id: number) => path.join(avatarsDir, `${id}.webp`);
 const avatarUpload = multer({ dest: path.join(config.dataDir, 'tmp'), limits: { fileSize: 12 * 1024 * 1024 } });
 
 r.get('/', (req: AuthedRequest, res) => {
@@ -31,7 +32,7 @@ r.get('/', (req: AuthedRequest, res) => {
 r.patch('/profile', (req: AuthedRequest, res) => {
   const { displayName, email, avatarColor, aiMode } = req.body || {};
   const fields: string[] = []; const vals: any[] = [];
-  let selectedAiMode: string | undefined;
+  let selectedAiMode: ReturnType<typeof validateAiMode> | undefined;
   try {
     if (displayName !== undefined) {
       const clean = String(displayName).trim().slice(0, 120);
@@ -46,6 +47,8 @@ r.patch('/profile', (req: AuthedRequest, res) => {
     }
     if (aiMode !== undefined) {
       selectedAiMode = validateAiMode(aiMode);
+      const ceiling = (db.prepare('SELECT ai_mode_max FROM users WHERE id=?').get(req.user!.id) as any)?.ai_mode_max;
+      if (!aiModeWithin(selectedAiMode, ceiling)) return res.status(403).json({ error: 'ai_mode_not_permitted', aiModeMax: ceiling });
       fields.push('ai_mode=?'); vals.push(selectedAiMode);
     }
   } catch (error: any) { return res.status(400).json({ error: error?.message || 'invalid_profile' }); }
@@ -63,7 +66,17 @@ r.patch('/profile', (req: AuthedRequest, res) => {
 
 // Upload a profile picture: re-encoded through sharp (256×256 webp, centre-cropped)
 // which also strips EXIF and neutralizes anything that isn't a real image.
-r.post('/avatar', avatarUpload.single('file'), async (req: AuthedRequest, res) => {
+function avatarSingle(req: AuthedRequest, res: any, next: any) {
+  // Multer failures are the client's fault (too large / wrong field), not a 500.
+  avatarUpload.single('file')(req, res, (error: any) => {
+    if (!error) return next();
+    if (error?.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'avatar_too_large', maxBytes: 12 * 1024 * 1024 });
+    if (error instanceof multer.MulterError) return res.status(400).json({ error: 'no_file' });
+    next(error);
+  });
+}
+
+r.post('/avatar', avatarSingle, async (req: AuthedRequest, res) => {
   const f = (req as any).file;
   if (!f) return res.status(400).json({ error: 'no_file' });
   const destination = avatarFile(req.user!.id);
@@ -95,28 +108,26 @@ r.delete('/avatar', async (req: AuthedRequest, res, next) => {
 
 // Serve any user's avatar (authed context: topbar, admin list, shares). The ?v=
 // stamp in the URL makes it safely long-cacheable.
-r.get('/avatar/:id', async (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id)) return res.status(400).end();
-  const file = avatarFile(id);
-  if (!(await fs.promises.access(file).then(() => true, () => false))) return res.status(404).end();
-  res.setHeader('Content-Type', 'image/webp');
-  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-  fs.createReadStream(file).pipe(res);
-});
+r.get('/avatar/:id', (req, res, next) => { sendAvatar(req.params.id, res).catch(next); });
 
 r.post('/password', async (req: AuthedRequest, res, nextHandler) => {
   try {
     const { current, next } = req.body || {};
     const row = db.prepare('SELECT password_hash FROM users WHERE id=?').get(req.user!.id) as any;
-    if (!(await bcrypt.compare(current || '', row.password_hash))) return res.status(403).json({ error: 'wrong_password' });
+    if (typeof current !== 'string' || typeof next !== 'string') return res.status(400).json({ error: 'password_required' });
+    if (!(await bcrypt.compare(current, row.password_hash))) return res.status(403).json({ error: 'wrong_password' });
     let clean: string;
     try { clean = validatePassword(next); } catch (error: any) { return res.status(400).json({ error: error.message }); }
     if (await bcrypt.compare(clean, row.password_hash)) return res.status(400).json({ error: 'password_unchanged' });
     db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(await bcrypt.hash(clean, 12), req.user!.id);
     db.prepare("UPDATE auth_sessions SET revoked_at=datetime('now') WHERE user_id=? AND id<>?")
       .run(req.user!.id, req.sessionId || '');
+    revokeTrustedDevicesForUser(req.user!.id, req.sessionId);
+    closeStreams(req.user!.id, req.sessionId);
     audit(req.user!.id, req.user!.username, 'password_changed');
+    const userId = req.user!.id;
+    void import('../lib/db.js').then(m => m.notify?.(userId, 'Your password was changed', 'Other devices were signed out. If this was not you, contact your Aerie admin.',
+      'warning', '/settings?tab=security', { category: 'account' })).catch(() => { /* best effort */ });
     res.json({ ok: true });
   } catch (error) { nextHandler(error); }
 });
@@ -129,11 +140,31 @@ r.get('/2fa', (req: AuthedRequest, res) => {
   res.json({ enabled: !!row?.totp_enabled, recoveryCodesRemaining });
 });
 
-r.post('/2fa/setup', async (req: AuthedRequest, res) => {
-  const account = db.prepare('SELECT password_hash FROM users WHERE id=?').get(req.user!.id) as any;
-  if (!(await bcrypt.compare(String(req.body?.password || ''), account.password_hash))) {
-    return res.status(403).json({ error: 'wrong_password' });
+// Replacing or removing an ACTIVE factor needs proof of that factor (TOTP or a
+// recovery code), not just the password — otherwise a stolen password/session
+// is enough to take 2FA off the account. Returns false after answering.
+async function confirmAccountChange(req: AuthedRequest, res: any): Promise<boolean> {
+  const { password, code } = req.body || {};
+  const account = db.prepare('SELECT * FROM users WHERE id=?').get(req.user!.id) as any;
+  if (typeof password !== 'string') { res.status(400).json({ error: 'password_required' }); return false; }
+  if (!(await bcrypt.compare(password, account.password_hash))) {
+    res.status(403).json({ error: 'wrong_password' });
+    return false;
   }
+  if (!account.totp_enabled || !account.totp_secret) return true;
+  if (typeof code !== 'string' || !code) { res.status(400).json({ error: 'code_required' }); return false; }
+  let factor: ReturnType<typeof verifySecondFactor> = null;
+  try { factor = verifySecondFactor(account, code); } catch { /* unreadable secret: only an admin reset can recover */ }
+  if (!factor) {
+    audit(req.user!.id, req.user!.username, '2fa_change_denied', undefined, req.ip);
+    res.status(403).json({ error: 'invalid_code' });
+    return false;
+  }
+  return true;
+}
+
+r.post('/2fa/setup', async (req: AuthedRequest, res) => {
+  if (!(await confirmAccountChange(req, res))) return;
   const totp = await import('../services/totp.js');
   const secret = totp.generateSecret();
   // A separate pending field prevents setup from disabling/replacing an
@@ -151,22 +182,19 @@ r.post('/2fa/enable', async (req: AuthedRequest, res) => {
   let secret: string;
   try { secret = unseal(row.totp_pending_secret, `totp-pending:${req.user!.id}`); }
   catch { return res.status(400).json({ error: 'pending_secret_unavailable' }); }
-  if (!totp.verify(secret, String(code || ''))) return res.status(400).json({ error: 'invalid_code' });
-  const recoveryCodes = Array.from({ length: 10 }, () => {
-    const value = crypto.randomBytes(9).toString('base64url').toUpperCase();
-    return `${value.slice(0, 4)}-${value.slice(4, 8)}-${value.slice(8, 12)}`;
-  });
-  const hashes = recoveryCodes.map(value => crypto.createHash('sha256').update(value.replace(/-/g, '')).digest('hex'));
-  db.prepare(`UPDATE users SET totp_secret=?,totp_pending_secret=NULL,totp_enabled=1,totp_recovery_codes=? WHERE id=?`)
-    .run(seal(secret, `totp:${req.user!.id}`), JSON.stringify(hashes), req.user!.id);
+  const step = totp.verifyStep(secret, String(code || ''));
+  if (step === null) return res.status(400).json({ error: 'invalid_code' });
+  const recoveryCodes = Array.from({ length: 10 }, () => totp.generateRecoveryCode());
+  const hashes = recoveryCodes.map(totp.recoveryCodeHash);
+  // The enrolment code is spent too: it must not double as the next login code.
+  db.prepare(`UPDATE users SET totp_secret=?,totp_pending_secret=NULL,totp_enabled=1,totp_recovery_codes=?,totp_last_step=? WHERE id=?`)
+    .run(seal(secret, `totp:${req.user!.id}`), JSON.stringify(hashes), step, req.user!.id);
   audit(req.user!.id, req.user!.username, '2fa_enabled');
   res.json({ ok: true, enabled: true, recoveryCodes });
 });
 
 r.post('/2fa/disable', async (req: AuthedRequest, res) => {
-  const { password } = req.body || {};
-  const row = db.prepare('SELECT password_hash FROM users WHERE id=?').get(req.user!.id) as any;
-  if (!(await bcrypt.compare(password || '', row.password_hash))) return res.status(403).json({ error: 'wrong_password' });
+  if (!(await confirmAccountChange(req, res))) return;
   db.prepare("UPDATE users SET totp_enabled=0,totp_secret=NULL,totp_pending_secret=NULL,totp_recovery_codes='[]' WHERE id=?").run(req.user!.id);
   audit(req.user!.id, req.user!.username, '2fa_disabled');
   res.json({ ok: true, enabled: false });

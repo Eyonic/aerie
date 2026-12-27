@@ -1,8 +1,9 @@
+import { BackupObjectWriter, SNAPSHOT_SUFFIX, verifyObjectSnapshot, objectSnapshotTar, snapshotFilesPresent, collectBackupObjects, readObjectManifest, activeSnapshotReads } from './backup-objects.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { Transform } from 'node:stream';
+import { Writable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 import * as tar from 'tar-stream';
@@ -20,7 +21,7 @@ const STALE_STAGING_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_STAGING_ENTRIES_SCANNED = 10_000;
 const MAX_STAGING_ENTRIES_REMOVED = 256;
 const BACKUP_WORK_STAGING_NAME = /^\.backup-work-[A-Za-z0-9]{6}$/;
-const PARTIAL_ARTIFACT_STAGING_NAME = /^\.[A-Za-z0-9_-]+-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9]{8}\.aerie-backup\.tar\.gz\.partial-[1-9]\d*(?:\.sha256)?$/;
+const PARTIAL_ARTIFACT_STAGING_NAME = /^\.[A-Za-z0-9_-]+-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9]{8}\.aerie-(?:backup\.tar\.gz|snapshot\.json)\.partial-[1-9]\d*(?:\.sha256)?$/;
 export const BACKUP_INTERRUPTED_BY_SHUTDOWN = 'backup_interrupted_by_shutdown';
 
 export interface BackupPaths {
@@ -117,6 +118,7 @@ export interface CreateBackupOptions extends BackupCallbacks {
   prefix?: string;
   retention?: number;
   prune?: boolean;
+  incremental?: boolean;
 }
 
 export interface RestoreRequest {
@@ -155,6 +157,7 @@ interface ActiveBackup {
 }
 
 let activeBackup: ActiveBackup | null = null;
+const objectWriters = new WeakMap<tar.Pack, BackupObjectWriter>();
 
 function abortReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('backup_aborted');
@@ -167,6 +170,10 @@ export async function abortActiveBackup(reason = new Error('backup_aborted')): P
   if (!running.controller.signal.aborted) running.controller.abort(reason);
   await running.promise.catch(() => undefined);
   return true;
+}
+
+export function backupRunning(): boolean {
+  return activeBackup !== null;
 }
 
 export function backupPaths(overrides: Partial<BackupPaths> = {}): BackupPaths {
@@ -356,6 +363,21 @@ async function addFileEntry(
   entries: BackupEntry[], signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
+  const objectWriter = objectWriters.get(pack);
+  if (objectWriter) {
+    let sha256 = '';
+    for (let attempt = 1; !sha256; attempt++) {
+      try { sha256 = await objectWriter.file(source, archivePath, stat, signal); } catch (error: any) {
+        if (error?.message !== 'source_changed_during_backup') throw error;
+        // Somebody saved this file while it was being copied: copy the new version instead of giving up.
+        const current = await fsp.lstat(source);
+        if (attempt === 3 || !current.isFile()) throw new Error(`source_changed_during_backup:${archivePath}`);
+        stat = current;
+      }
+    }
+    entries.push({ path: archivePath, component: owner.key, type: 'file', size: stat.size, mode: stat.mode & 0o777, mtime: stat.mtime.toISOString(), sha256 });
+    owner.entryCount++; owner.sizeBytes += stat.size; return;
+  }
   const hash = crypto.createHash('sha256');
   let bytes = 0;
   const header: tar.Headers = {
@@ -518,6 +540,8 @@ function appDataExclusion(paths: BackupPaths, relative: string): string | undefi
     return 'backup artifacts are never recursively archived';
   }
   if (top === 'thumbs') return 'regenerable thumbnail cache';
+  if (top === 'download-copies') return 'temporary copies for one download';
+  if (top === 'craft') return 'installed creative apps (re-installed by deploy/craft-apps.sh)';
   if (relative === dbName || relative === `${dbName}-wal` || relative === `${dbName}-shm`) {
     return 'replaced by the WAL-safe database snapshot';
   }
@@ -542,20 +566,18 @@ async function writeRecoveryArchive(
   id: string,
   createdAt: string,
   signal?: AbortSignal,
+  incremental = false,
 ): Promise<{ manifest: BackupManifest; sha256: string }> {
   signal?.throwIfAborted();
   const pack = tar.pack();
   const archiveHash = crypto.createHash('sha256');
-  const outputStream = fs.createWriteStream(output, { flags: 'wx', mode: 0o600 });
-  const archivePipeline = pipeline(
-    pack,
-    createGzip({ level: 6 }),
-    new Transform({
-      transform(chunk, _encoding, callback) { archiveHash.update(chunk); callback(null, chunk); },
-    }),
-    outputStream,
-    { signal },
-  );
+  const objectWriter = incremental ? new BackupObjectWriter(output) : null;
+  if (objectWriter) { await objectWriter.initialize(); objectWriters.set(pack, objectWriter); }
+  const archivePipeline = objectWriter
+    ? pipeline(pack, new Writable({ write(_chunk, _encoding, done) { done(); } }), { signal })
+    : pipeline(pack, createGzip({ level: 6 }), new Transform({
+        transform(chunk, _encoding, callback) { archiveHash.update(chunk); callback(null, chunk); },
+      }), fs.createWriteStream(output, { flags: 'wx', mode: 0o600 }), { signal });
   // Source traversal may still be awaiting an individual tar entry when the
   // destination pipeline aborts. Mark the rejection observed immediately;
   // the try/catch below still awaits and propagates the same failure.
@@ -631,6 +653,7 @@ async function writeRecoveryArchive(
     signal?.throwIfAborted();
     pack.finalize();
     await archivePipeline;
+    if (objectWriter) return objectWriter.finish(manifest, output);
     return { manifest, sha256: archiveHash.digest('hex') };
   } catch (error) {
     pack.destroy(error as Error);
@@ -683,6 +706,7 @@ export async function verifyBackupArtifact(
   expectedChecksum?: string,
   signal?: AbortSignal,
 ): Promise<{ manifest: BackupManifest; sha256: string; sizeBytes: number }> {
+  if (artifact.includes(SNAPSHOT_SUFFIX)) return verifyObjectSnapshot(artifact, expectedChecksum, signal);
   signal?.throwIfAborted();
   const stat = await fsp.lstat(artifact);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('backup_artifact_not_regular_file');
@@ -787,7 +811,7 @@ async function createBackupUnlocked(options: CreateBackupOptions, signal: AbortS
   const createdAt = now.toISOString();
   const id = crypto.randomUUID();
   const stamp = createdAt.replace(/[:.]/g, '-');
-  const name = `${safePrefix(options.prefix)}-${stamp}-${id.slice(0, 8)}${ARCHIVE_SUFFIX}`;
+  const name = `${safePrefix(options.prefix)}-${stamp}-${id.slice(0, 8)}${options.incremental ? SNAPSHOT_SUFFIX : ARCHIVE_SUFFIX}`;
   await fsp.mkdir(paths.backupDir, { recursive: true, mode: 0o700 });
   const workDir = await fsp.mkdtemp(path.join(paths.backupDir, '.backup-work-'));
   const snapshot = path.join(workDir, 'cloudbox.db');
@@ -805,11 +829,12 @@ async function createBackupUnlocked(options: CreateBackupOptions, signal: AbortS
     signal.throwIfAborted();
     await options.validateDatabase(snapshot);
     signal.throwIfAborted();
-    const written = await writeRecoveryArchive(temporaryArtifact, snapshot, paths, id, createdAt, signal);
+    const written = await writeRecoveryArchive(temporaryArtifact, snapshot, paths, id, createdAt, signal, options.incremental);
     signal.throwIfAborted();
     await atomicWrite(`${temporaryArtifact}.sha256`, `${written.sha256}  ${name}\n`);
     signal.throwIfAborted();
-    await verifyBackupArtifact(temporaryArtifact, written.sha256, signal);
+    if (options.incremental) await verifyObjectSnapshot(temporaryArtifact, written.sha256, signal, true);
+    else await verifyBackupArtifact(temporaryArtifact, written.sha256, signal);
     signal.throwIfAborted();
     // Verification is the commit barrier. Once publication begins, finish the
     // short atomic rename/metadata sequence even if shutdown arrives, so a
@@ -818,7 +843,8 @@ async function createBackupUnlocked(options: CreateBackupOptions, signal: AbortS
     await fsp.rename(temporaryArtifact, artifact);
     const stat = await fsp.stat(artifact);
     await writeArtifactMetadata(artifact, written, stat);
-    if (options.prune !== false) await pruneBackups(paths, options.retention);
+    // The new backup is verified and published; trouble tidying old ones must not discard it.
+    if (options.prune !== false) await pruneBackups(paths, options.retention).catch(error => console.warn('[backup prune]', error));
     return { name, sizeBytes: stat.size, createdAt, sha256: written.sha256, manifest: written.manifest };
   } catch (error) {
     await Promise.all([
@@ -861,8 +887,9 @@ export async function pruneBackups(pathOptions: Partial<BackupPaths> = {}, reten
     if (error?.code === 'ENOENT') return [];
     throw error;
   }
+  const hasSnapshots = names.some(name => name.endsWith(SNAPSHOT_SUFFIX));
   const artifacts = (await Promise.all(names
-    .filter(name => name.endsWith(ARCHIVE_SUFFIX) || name.endsWith('.db'))
+    .filter(name => hasSnapshots ? name.endsWith(SNAPSHOT_SUFFIX) : name.endsWith(ARCHIVE_SUFFIX) || name.endsWith('.db'))
     .map(async name => {
       const artifact = path.join(paths.backupDir, name);
       const stat = await fsp.lstat(artifact).catch(() => null);
@@ -871,7 +898,12 @@ export async function pruneBackups(pathOptions: Partial<BackupPaths> = {}, reten
     .filter((item): item is { name: string; mtimeMs: number } => !!item)
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   const removed: string[] = [];
+  const protectedNames = new Set<string>();
+  for (const marker of ['pending-restore.json', 'restore-in-progress.json']) {
+    try { protectedNames.add(JSON.parse(await fsp.readFile(path.join(paths.backupDir, marker), 'utf8')).artifact); } catch { /* absent marker */ }
+  }
   for (const { name } of artifacts.slice(keep)) {
+    if (protectedNames.has(name) || activeSnapshotReads.has(path.join(paths.backupDir, name))) continue;
     const artifact = path.join(paths.backupDir, name);
     await Promise.all([
       fsp.rm(artifact, { force: true }),
@@ -880,6 +912,7 @@ export async function pruneBackups(pathOptions: Partial<BackupPaths> = {}, reten
     ]);
     removed.push(name);
   }
+  if (hasSnapshots) await collectBackupObjects(paths.backupDir);
   return removed;
 }
 
@@ -903,23 +936,23 @@ export async function listBackupHistory(pathOptions: Partial<BackupPaths> = {}):
   }
   const rows: BackupHistoryRow[] = [];
   for (const name of names) {
-    if (!name.endsWith(ARCHIVE_SUFFIX) && !name.endsWith('.db')) continue;
+    if (!name.endsWith(SNAPSHOT_SUFFIX) && !name.endsWith(ARCHIVE_SUFFIX) && !name.endsWith('.db')) continue;
     const artifact = path.join(paths.backupDir, name);
     let stat: fs.Stats;
     try { stat = await fsp.lstat(artifact); } catch { continue; }
     if (!stat.isFile() || stat.isSymbolicLink()) continue;
-    if (name.endsWith(ARCHIVE_SUFFIX)) {
+    if (name.endsWith(ARCHIVE_SUFFIX) || name.endsWith(SNAPSHOT_SUFFIX)) {
       const metadata = await readMetadata(artifact, stat);
       rows.push({
         name,
-        sizeBytes: stat.size,
+        sizeBytes: name.endsWith(SNAPSHOT_SUFFIX) && metadata ? metadata.components.reduce((sum, c) => sum + c.sizeBytes, 0) : stat.size,
         createdAt: metadata?.createdAt || stat.mtime.toISOString(),
         success: !!metadata,
         kind: 'recovery_bundle',
         verifiedAt: metadata?.verifiedAt,
         sha256: metadata?.sha256,
         components: metadata?.components,
-        note: metadata ? 'Archive and entry checksums were verified when created.' : 'Integrity metadata is missing or stale.',
+        note: metadata ? (name.endsWith(SNAPSHOT_SUFFIX) ? 'Incremental snapshot. File contents are shared with other snapshots; export for a portable full archive.' : 'Archive and entry checksums were verified when created.') : 'Integrity metadata is missing or stale.',
       });
     } else {
       rows.push({
@@ -932,7 +965,20 @@ export async function listBackupHistory(pathOptions: Partial<BackupPaths> = {}):
       });
     }
   }
-  return rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const newest = rows.find(row => row.kind === 'recovery_bundle');
+  // Verified when created, but still whole? The newest snapshot is the one people count on.
+  // Snapshots share files, so when it is not, the older ones are checked too.
+  for (const row of rows) {
+    if (!row.success || !row.name.endsWith(SNAPSHOT_SUFFIX)) continue;
+    if (await snapshotFilesPresent(path.join(paths.backupDir, row.name)).catch(() => false)) {
+      if (row === newest) break;
+      continue;
+    }
+    row.success = false;
+    row.note = 'Some of the stored files of this backup are missing. Run a new backup to store them again.';
+  }
+  return rows;
 }
 
 export async function backupStatuses(pathOptions: Partial<BackupPaths> = {}): Promise<BackupStatus[]> {
@@ -947,8 +993,8 @@ export async function backupStatuses(pathOptions: Partial<BackupPaths> = {}): Pr
       lastRun: latest?.createdAt || null,
       success: !!latest?.success,
       sizeBytes: latest?.sizeBytes,
-      note: latest
-        ? `${latest.success ? 'Verified' : 'Unverified'} portable archive${captured ? ` containing ${captured}` : ''}.`
+      note: latest?.success === false ? latest.note : latest
+        ? `${latest.success ? 'Verified' : 'Unverified'} ${latest.name.endsWith(SNAPSHOT_SUFFIX) ? 'incremental snapshot' : 'portable archive'}${captured ? ` containing ${captured}` : ''}.`
         : 'No comprehensive recovery bundle exists yet — run one now.',
     },
     {
@@ -957,7 +1003,7 @@ export async function backupStatuses(pathOptions: Partial<BackupPaths> = {}): Pr
       lastRun: null,
       success: false,
       nextRun: null,
-      note: 'Not configured. Copy the .aerie-backup.tar.gz, .sha256 and .meta.json files to independent storage.',
+      note: 'Not configured. Export a portable full archive and copy it to independent storage. Incremental manifests require their shared objects directory.',
     },
   ];
 }
@@ -994,7 +1040,7 @@ export async function stageRestore(
   if (!stat?.isFile() || stat.isSymbolicLink()) throw new Error('backup_not_found');
 
   let request: RestoreRequest;
-  if (name.endsWith(ARCHIVE_SUFFIX)) {
+  if (name.endsWith(ARCHIVE_SUFFIX) || name.endsWith(SNAPSHOT_SUFFIX)) {
     const verified = await verifyBackupArtifact(artifact);
     request = {
       version: 1,
@@ -1023,6 +1069,32 @@ export async function stageRestore(
   }
   await atomicWriteExclusive(markerPaths(paths).pending, JSON.stringify(request, null, 2) + '\n');
   return request;
+}
+
+/** The staged (not yet applied) restore, if any — the same marker `apply-pending` consumes at the next start. */
+export async function pendingRestore(options: { paths?: Partial<BackupPaths> } = {}): Promise<RestoreRequest | null> {
+  const marker = markerPaths(backupPaths(options.paths)).pending;
+  if (!(await pathExists(marker))) return null;
+  return readRestoreRequest(marker);
+}
+
+/**
+ * Withdraw a staged restore. Staging only writes the marker (extraction happens
+ * in apply-pending, which renames it to in-progress first), so removing the
+ * marker is the whole cancellation; an in-progress restore is never touched.
+ */
+export async function cancelPendingRestore(options: { paths?: Partial<BackupPaths> } = {}): Promise<{ artifact: string | null }> {
+  const marker = markerPaths(backupPaths(options.paths)).pending;
+  const request = await readRestoreRequest(marker).catch(() => null);
+  try { await fsp.unlink(marker); }
+  catch (error: any) {
+    if (error?.code === 'ENOENT') throw new Error('restore_not_pending');
+    throw error;
+  }
+  // A power loss must not resurrect the marker: a cancelled restore that still applies is the worst outcome.
+  const dir = await fsp.open(path.dirname(marker), 'r').catch(() => null);
+  if (dir) { await dir.sync().catch(() => {}); await dir.close().catch(() => {}); }
+  return { artifact: request?.artifact ?? null };
 }
 
 async function readRestoreRequest(file: string): Promise<RestoreRequest> {
@@ -1133,17 +1205,17 @@ async function extractVerifiedArchive(
   });
 
   try {
-    await pipeline(
-      fs.createReadStream(artifact),
-      new Transform({
+    if (artifact.endsWith(SNAPSHOT_SUFFIX)) {
+      await readObjectManifest(artifact, verified.sha256);
+      await pipeline(objectSnapshotTar(artifact, verified.manifest), extract);
+    } else {
+      await pipeline(fs.createReadStream(artifact), new Transform({
         transform(chunk, _encoding, callback) { archiveHash.update(chunk); callback(null, chunk); },
-      }),
-      createGunzip(),
-      extract,
-    );
+      }), createGunzip(), extract);
+      if (archiveHash.digest('hex') !== verified.sha256) throw new Error('backup_archive_checksum_mismatch');
+    }
   } catch (error) { throw extractionError || error; }
   if (extractionError) throw extractionError;
-  if (archiveHash.digest('hex') !== verified.sha256) throw new Error('backup_archive_checksum_mismatch');
   if (seen.size !== expected.size) throw new Error('backup_entry_count_mismatch');
   directoryMetadata.sort((a, b) => b.destination.length - a.destination.length);
   for (const item of directoryMetadata) {
@@ -1323,7 +1395,7 @@ export async function applyPendingRestore(options: ApplyRestoreOptions): Promise
       }
       if (available.get('app_data')) {
         await swapDirectory(paths.dataDir, stagedAppData, new Set([
-          path.basename(paths.backupDir), 'thumbs', path.basename(paths.dbPath),
+          path.basename(paths.backupDir), 'thumbs', 'craft', path.basename(paths.dbPath),
           path.basename(paths.dbPath) + '-wal', path.basename(paths.dbPath) + '-shm',
         ]));
       }

@@ -14,9 +14,20 @@ const SERVICES = (): { key: string; name: string; url: string; probe: string; tc
   { key: 'abs', name: 'Audiobook Engine', url: config.audiobookshelf.url, probe: '/healthcheck' },
   { key: 'ai', name: config.deepseek.apiKey ? `AI Engine (DeepSeek ${config.deepseek.model})` : `AI Engine (Local ${config.ollama.model})`, url: config.deepseek.apiKey ? config.deepseek.url : config.ollama.url, probe: config.deepseek.apiKey ? '/models' : '/api/tags' },
   { key: 'comfyui', name: 'AI Image (ComfyUI)', url: config.sd.url, probe: '/system_stats' },
-  { key: 'acestep', name: 'AI Music (ACE-Step)', url: config.acestep.url, probe: '/health' },
+  { key: 'acestep', name: 'AI Music (YuE2)', url: config.acestep.url, probe: '/health' },
   { key: 'whisper', name: 'Transcription (Whisper)', url: config.whisper.url, probe: '', tcp: true },
-];
+  { key: 'ml', name: 'Photos search & faces (ML)', url: config.ml?.url || '', probe: '/ping' },
+  // Request pipeline and the local LLM (when DeepSeek is the primary AI engine
+  // the "ai" row above probes DeepSeek, so Ollama gets its own row).
+  { key: 'jellyseerr', name: 'Movie & TV requests (Jellyseerr)', url: config.jellyseerr?.url || '', probe: '/api/v1/status' },
+  { key: 'lidarr', name: 'Music requests (Lidarr)', url: config.lidarr?.url || '', probe: '/ping' },
+  ...(config.deepseek.apiKey ? [{ key: 'ollama', name: `Local AI (Ollama ${config.ollama.model})`, url: config.ollama.url, probe: '/api/tags' }] : []),
+  { key: 'bookarr', name: 'Audiobook downloads (bookarr)', url: config.audiobookbay?.bookarrUrl || '', probe: '/health/db' },
+  { key: 'seeker', name: 'Audiobook index (seeker)', url: config.audiobookbay?.seekerUrl || '', probe: '', tcp: true },
+].filter(s => s.key === 'aerie' || OPTIONAL_ALWAYS.has(s.key) || !!s.url);
+// Rows that historically always showed (as "unreachable" when unset) stay;
+// the newer optional services only appear once configured.
+const OPTIONAL_ALWAYS = new Set(['jellyfin', 'abs', 'ai', 'comfyui', 'acestep', 'whisper']);
 
 function tcpCheck(url: string, timeout = 3000): Promise<boolean> {
   return new Promise(resolve => {
@@ -30,20 +41,34 @@ function tcpCheck(url: string, timeout = 3000): Promise<boolean> {
   });
 }
 
-export async function serviceStatuses(): Promise<ServiceStatus[]> {
+let cachedServices: { key: string; expires: number; task: Promise<ServiceStatus[]> } | null = null;
+export function serviceStatuses(): Promise<ServiceStatus[]> {
+  const key = JSON.stringify([SERVICES(), config.deepseek.apiKey]);
+  if (cachedServices?.key === key && cachedServices.expires > Date.now()) return cachedServices.task;
+  const task = probeServices();
+  cachedServices = { key, expires: Date.now() + 10_000, task };
+  return task;
+}
+export function httpServiceState(status: number) {
+  return status >= 200 && status < 300 ? { online: true, detail: 'Ready' }
+    : status === 401 || status === 403 ? { online: false, detail: 'Authentication failed — check the integration credentials' }
+    : status === 404 ? { online: false, detail: 'Health endpoint not found — check the service address' }
+    : { online: false, detail: `Service unavailable (HTTP ${status})` };
+}
+async function probeServices(): Promise<ServiceStatus[]> {
   return Promise.all(SERVICES().map(async s => {
     const start = Date.now();
     try {
       if (s.tcp) {
         const ok = await tcpCheck(s.url);
-        return { key: s.key, name: s.name, online: ok, latencyMs: Date.now() - start, url: s.url, detail: ok ? undefined : 'unreachable' };
+        return { key: s.key, name: s.name, online: ok, latencyMs: Date.now() - start, url: s.url, detail: ok ? 'Reachable — transcription readiness not verified' : 'unreachable' };
       }
       const headers: any = {};
       if (s.key === 'ai' && config.deepseek.apiKey) headers.Authorization = `Bearer ${config.deepseek.apiKey}`;
       const res = await outboundVoid(s.url.replace(/\/$/, '') + s.probe, {
         timeoutMs: 3_000, headers, requireOk: false,
       });
-      return { key: s.key, name: s.name, online: res.status < 500, latencyMs: Date.now() - start, url: s.url };
+      return { key: s.key, name: s.name, ...httpServiceState(res.status), latencyMs: Date.now() - start, url: s.url };
     } catch {
       return { key: s.key, name: s.name, online: false, url: s.url, detail: 'unreachable' };
     }
@@ -76,7 +101,15 @@ function cpuPercent(): number {
   return Math.max(0, Math.min(100, Math.round((1 - idle / total) * 100)));
 }
 
-export async function systemHealth(): Promise<SystemHealth> {
+let cachedHealth: { expires: number; task: Promise<SystemHealth> } | null = null;
+export function systemHealth(): Promise<SystemHealth> {
+  if (cachedHealth && cachedHealth.expires > Date.now()) return cachedHealth.task;
+  const task = probeHealth();
+  cachedHealth = { expires: Date.now() + 10_000, task };
+  task.catch(() => { if (cachedHealth?.task === task) cachedHealth = null; });
+  return task;
+}
+async function probeHealth(): Promise<SystemHealth> {
   const memTotal = os.totalmem();
   const memFree = os.freemem();
   const disk = await diskUsage(config.mediaRoot) || await diskUsage(config.filesRoot) || await diskUsage('/');

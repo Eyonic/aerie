@@ -8,8 +8,13 @@ import { serviceStatuses, systemHealth } from './monitoring.js';
 import * as autorequest from './autorequest.js';
 import * as jellyseerr from './jellyseerr.js';
 import * as lidarr from './lidarr.js';
-import * as ai from './ai.js';
+import * as audiobookbay from './audiobookbay.js';
+import { syncCatalog as syncAudiobookCatalog } from './audiobook-catalog.js';
+import { prune as pruneMediaCache } from './media-cache.js';
 import { runDueSnapshots } from './time-machine.js';
+import { purgeTask as purgeStepMoments } from './steprace/moments.js';
+import { prewarm as prewarmStepQuests, purgeOldPools } from './steprace/ai-quests.js';
+import { addDays as addStepDays, clock as stepClock } from './steprace/store.js';
 import {
   abortActiveBackup,
   BACKUP_INTERRUPTED_BY_SHUTDOWN,
@@ -18,6 +23,12 @@ import {
 } from './backup.js';
 import { sqliteBackupCallbacks } from './sqlite-backup.js';
 import { automationEnabled, recordAutomationRun } from './automations.js';
+import * as ntfy from './ntfy.js';
+import * as photoAi from './photo-ai.js';
+import * as artwork from './artwork.js';
+import * as bookIdentify from './book-identify.js';
+import { notifyReadyRequests } from './request-ready.js';
+import { startPushTicker, stopPushTicker } from './push.js';
 import { createDurableScheduleStore } from '../lib/durable-schedule.js';
 import {
   backupScheduleHour,
@@ -30,13 +41,18 @@ import {
 function admins(): { id: number }[] {
   return db.prepare("SELECT id FROM users WHERE role='admin' AND disabled_at IS NULL").all() as any[];
 }
-function notifyAdmins(title: string, body: string, level = 'warning', link?: string) {
-  for (const a of admins()) notify(a.id, title, body, level, link);
+function notifyAdmins(title: string, body: string, level = 'warning', link?: string, push = true) {
+  for (const a of admins()) notify(a.id, title, body, level, link, { category: 'system', push });
+}
+// Off-app copy of an admin alert (ntfy); a no-op unless configured.
+function pushOffApp(title: string, body: string, level: string, link?: string) {
+  void ntfy.push(`Aerie: ${title}`, body, level, { link }).catch(() => { /* best-effort */ });
 }
 function alertEvent(service: string, title: string, body: string, level = 'warning') {
   db.prepare('INSERT INTO alert_events (id,service,level,title,body) VALUES (?,?,?,?,?)')
     .run(crypto.randomUUID(), service, level, title, body);
   notifyAdmins(title, body, level, '/monitoring');
+  pushOffApp(title, body, level, '/monitoring');
 }
 
 function autoUsers(): { id: number; features: string }[] {
@@ -45,23 +61,17 @@ function autoUsers(): { id: number; features: string }[] {
 function autoEnabled(raw: string): boolean {
   try { return JSON.parse(raw || '{}')?.autoRequest !== false; } catch { return true; }
 }
+// Weekly auto-requests: every member with auto-request on gets picks per kind
+// (movies, series, music artists, audiobooks) within its weekly cap and
+// spacing — autorequest.runFor enforces both, so a 6-hourly sweep is safe.
 async function maybeAutoRequest() {
   if (!automationEnabled('auto-request-sweep')) return;
   try {
-    if (!(jellyseerr.configured() || lidarr.configured())) return;
-    if (!(await ai.available().catch(() => false))) return;
+    if (!(jellyseerr.configured() || lidarr.configured() || audiobookbay.requestsConfigured())) return;
     console.log('scheduler auto-request sweep');
     for (const user of autoUsers()) {
       try {
         if (!autoEnabled(user.features)) continue;
-        if (autorequest.countThisWeek(user.id) >= 3) continue;
-        const last = db.prepare("SELECT ts FROM audit WHERE user_id=? AND action='auto_requested' ORDER BY ts DESC LIMIT 1").get(user.id) as any;
-        if (last?.ts) {
-          const lastMs = Date.parse(`${String(last.ts).replace(' ', 'T')}Z`);
-          if (Number.isFinite(lastMs) && Date.now() - lastMs < 40 * 3600_000) continue;
-        }
-        const prof = await autorequest.profile(user.id);
-        if (prof.noHistory) continue;
         await autorequest.runFor(user.id, {});
       } catch (e: any) {
         console.warn('[auto-request]', user.id, String(e?.message || e).slice(0, 120));
@@ -134,6 +144,7 @@ function reportBackupFailure(error: unknown) {
   const detail = String((error as any)?.message || error).slice(0, 120);
   try { audit(null, 'system', 'backup_failed', undefined, undefined, { error: detail }); } catch { /* non-fatal */ }
   try { notifyAdmins('Backup failed', detail, 'error', '/backups'); } catch { /* non-fatal */ }
+  pushOffApp('Backup failed', detail, 'error', '/backups');
 }
 
 async function maybeNightlyBackup(now = new Date()) {
@@ -165,7 +176,7 @@ async function maybeNightlyBackup(now = new Date()) {
     heartbeat.unref?.();
 
     const paths = backupPaths();
-    const result = await createBackup({ paths, ...sqliteBackupCallbacks(paths.dbPath) });
+    const result = await createBackup({ paths, incremental: true, ...sqliteBackupCallbacks(paths.dbPath) });
     const completedAt = Date.now();
     const committed = scheduleStore.complete(
       NIGHTLY_BACKUP_TASK,
@@ -179,7 +190,7 @@ async function maybeNightlyBackup(now = new Date()) {
     // history/notifications must never turn a completed backup into a retry.
     try { recordAutomationRun(NIGHTLY_BACKUP_TASK); } catch (error) { console.warn('[scheduler automation history]', error); }
     try { audit(null, 'system', 'backup_succeeded', result.name, undefined, { sha256: result.sha256 }); } catch { /* non-fatal */ }
-    try { notifyAdmins('Backup complete', 'Nightly recovery bundle was created and verified.', 'success', '/backups'); } catch { /* non-fatal */ }
+    try { notifyAdmins('Backup complete', 'Nightly recovery bundle was created and verified.', 'success', '/backups', false); } catch { /* non-fatal */ }
     return true;
   } catch (error) {
     if (claimed) {
@@ -305,10 +316,60 @@ async function maybeTimeMachineSnapshots() {
   }
 }
 
+// "Your request is ready" notifications (movies/TV, music, audiobooks).
+async function requestReadyAlerts() {
+  if (!automationEnabled('request-ready-alerts')) return;
+  try {
+    await notifyReadyRequests();
+    recordAutomationRun('request-ready-alerts');
+  } catch (error) {
+    console.warn('[request-ready]', error);
+  }
+}
+
+// Audiobook catalogue: read the AudioBook Bay feed (hourly) into abb_books so the
+// Requests page has new uploads (and their torrents) even when nobody visits.
+async function audiobookCatalogSync() {
+  if (!automationEnabled('audiobook-catalog-sync')) return;
+  try {
+    await syncAudiobookCatalog();
+    recordAutomationRun('audiobook-catalog-sync');
+  } catch (error) {
+    console.warn('[audiobook catalog]', error);
+  }
+}
+
+// Audiobook library identification (services/book-identify.ts): a handful of books per run.
+async function audiobookIdentify() {
+  if (!automationEnabled('audiobook-identify')) return;
+  try {
+    await bookIdentify.tick();
+    recordAutomationRun('audiobook-identify');
+  } catch (error) {
+    console.warn('[book-identify]', error);
+  }
+}
+
+// StepRace housekeeping: expired Moments (rows + files), image files orphaned by a
+// deleted account, stale AI quest pools, and a warm-up of today's pools. The
+// same purge also runs lazily on every Moments list, so a missed tick is harmless.
+async function stepRaceMaintenance() {
+  try {
+    const at = stepClock();
+    await purgeStepMoments();
+    purgeOldPools(addStepDays(at.weekStart, -7));
+    await prewarmStepQuests(at.today, at.weekStart);
+  } catch (error) {
+    console.warn('[steprace]', error);
+  }
+}
+
 export function startScheduler() {
   if (schedulerStarted) return;
   schedulerStarted = true;
   schedulerStopping = false;
+  // Off-app notification outbox: coalescing/quiet-hours releases (cheap, every 30 s).
+  startPushTicker();
   // establish a baseline, then alert on transitions every 5 minutes
   void runTracked(healthCheck);
   trackInterval(healthCheck, 5 * 60 * 1000);
@@ -324,12 +385,29 @@ export function startScheduler() {
   // runs for accounts whose configured interval is actually due.
   trackTimeout(maybeTimeMachineSnapshots, 30_000);
   trackInterval(maybeTimeMachineSnapshots, 30 * 60 * 1000);
+  trackInterval(pruneMediaCache, 24 * 60 * 60 * 1000);
+  // Hourly, at a random minute: like someone checking the feed, not a crawler on the hour.
+  trackTimeout(audiobookCatalogSync, (3 + Math.random() * 10) * 60 * 1000);
+  trackInterval(audiobookCatalogSync, (60 + Math.random() * 5) * 60 * 1000);
+  trackTimeout(audiobookIdentify, 5 * 60 * 1000);
+  trackInterval(audiobookIdentify, 5 * 60 * 1000);
+  trackTimeout(requestReadyAlerts, 3 * 60 * 1000);
+  trackInterval(requestReadyAlerts, 15 * 60 * 1000);
+  trackTimeout(stepRaceMaintenance, 90_000);
+  trackInterval(stepRaceMaintenance, 60 * 60 * 1000);
+  // Photos content search / faces: resume the background indexer (no-op without ML_URL).
+  trackTimeout(() => photoAi.tick(), 60_000);
+  trackInterval(() => { photoAi.tick(); photoAi.sweepCaches(); }, 10 * 60 * 1000);
+  // Posters/covers as WebP + AVIF ahead of time: full pass, then only what is new.
+  trackTimeout(() => artwork.tick(), 4 * 60 * 1000);
+  trackInterval(() => artwork.tick(), 30 * 60 * 1000);
   console.log('scheduler started (health alerts + nightly backup + auto-request + time machine)');
 }
 
 export async function stopScheduler() {
   schedulerStopping = true;
   schedulerStarted = false;
+  stopPushTicker();
   for (const timer of [...schedulerTimers]) clearTrackedTimer(timer);
   nightlyBackupTimer = undefined;
   // A recovery bundle can take hours on large libraries, while Docker grants
@@ -337,6 +415,8 @@ export async function stopScheduler() {
   // only its staging paths, and lets maybeNightlyBackup release the owned
   // durable lease before the process closes SQLite. A verified bundle already
   // crossing its atomic publication barrier is allowed to finish instead.
+  photoAi.stop();
+  artwork.stop();
   await abortActiveBackup(new Error(BACKUP_INTERRUPTED_BY_SHUTDOWN));
   await Promise.allSettled([...activeTasks]);
 }
@@ -349,6 +429,7 @@ export const schedulerTestApi = {
   },
   maybeAutoRequest,
   maybeTimeMachineSnapshots,
+  requestReadyAlerts,
   reset() {
     for (const timer of [...schedulerTimers]) clearTrackedTimer(timer);
     nightlyBackupTimer = undefined;

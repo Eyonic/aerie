@@ -177,6 +177,127 @@ describe('audio player queue and session state', () => {
     expect(usePlayer.getState().current?.id).toBe('c');
   });
 
+  it('shows a shuffled queue in the order it plays and puts it back in order afterwards', async () => {
+    const { usePlayer } = await import('../src/lib/store');
+    const album = Array.from({ length: 12 }, (_, i) => track(`t${i}`));
+    const ids = () => usePlayer.getState().queue.map(item => item.id);
+    usePlayer.getState().playQueue(album, 4);
+    usePlayer.getState().setProgress(37, 100);
+    const selection = usePlayer.getState().selectionId;
+
+    usePlayer.getState().toggleShuffle();
+    expect(usePlayer.getState()).toMatchObject({ index: 0, currentTime: 37, selectionId: selection, playing: true });
+    expect(ids()[0]).toBe('t4');
+    expect(ids().slice().sort()).toEqual(album.map(item => item.id).sort());
+
+    usePlayer.getState().playNext(track('wish'));
+    usePlayer.getState().addToQueue(track('later'));
+    const third = ids()[3];
+    usePlayer.getState().moveTrack(3, 2);
+    expect(ids()[2]).toBe(third);
+    const shown = ids();
+    const heard = [usePlayer.getState().current!.id];
+    while (usePlayer.getState().playing) { usePlayer.getState().next(); heard.push(usePlayer.getState().current!.id); }
+    expect(heard.slice(0, -1)).toEqual(shown);
+
+    const last = usePlayer.getState().current?.id;
+    usePlayer.getState().toggleShuffle();
+    expect(ids()).toEqual(['t0', 't1', 't2', 't3', 't4', 'wish', 't5', 't6', 't7', 't8', 't9', 't10', 't11', 'later']);
+    expect(usePlayer.getState().current?.id).toBe(last);
+    expect(usePlayer.getState().queue[usePlayer.getState().index].id).toBe(last);
+  });
+
+  it('starts a new shuffled round with repeat on, ending with the song just heard', async () => {
+    const { usePlayer } = await import('../src/lib/store');
+    usePlayer.getState().toggleShuffle();
+    usePlayer.getState().cycleRepeat();
+    usePlayer.getState().playQueue([track('a'), track('b'), track('c')]);
+    usePlayer.getState().next();
+    usePlayer.getState().next();
+    const last = usePlayer.getState().current?.id;
+    usePlayer.getState().next();
+    expect(usePlayer.getState()).toMatchObject({ index: 0, playing: true, shuffleRemaining: [1, 2] });
+    expect(usePlayer.getState().queue[2].id).toBe(last);
+  });
+
+  it('plays on after an audiobook when music was added and shuffle is on', async () => {
+    const { usePlayer } = await import('../src/lib/store');
+    usePlayer.getState().toggleShuffle();
+    usePlayer.getState().playQueue([{ ...track('book'), kind: 'audiobook' }]);
+    usePlayer.getState().addToQueue([track('a'), track('b')]);
+    usePlayer.getState().next();
+    usePlayer.getState().next();
+    expect(usePlayer.getState()).toMatchObject({ index: 2, playing: true });
+  });
+
+  it('keeps the shuffled order and what was already played after the app is reopened', async () => {
+    const first = await import('../src/lib/store');
+    first.activatePlayerSession(7);
+    first.usePlayer.getState().playQueue(Array.from({ length: 12 }, (_, i) => track(`t${i}`)));
+    first.usePlayer.getState().toggleShuffle();
+    first.usePlayer.getState().next();
+    first.usePlayer.getState().next();
+    first.flushPlayerSession();
+    const before = first.usePlayer.getState();
+
+    vi.resetModules();
+    const second = await import('../src/lib/store');
+    second.activatePlayerSession(7);
+    const after = second.usePlayer.getState();
+    expect(after.queue.map(item => item.id)).toEqual(before.queue.map(item => item.id));
+    expect(after).toMatchObject({ index: 2, shuffle: true, playing: false, shuffleRemaining: before.shuffleRemaining });
+    after.toggleShuffle();
+    expect(second.usePlayer.getState().queue.map(item => item.id)).toEqual(Array.from({ length: 12 }, (_, i) => `t${i}`));
+    expect(second.usePlayer.getState().current?.id).toBe(before.current?.id);
+  });
+
+  it('does not bring back a finished audiobook when music behind it was playing at the restart', async () => {
+    const first = await import('../src/lib/store');
+    first.activatePlayerSession(7);
+    first.usePlayer.getState().toggleShuffle();
+    first.usePlayer.getState().playQueue([{ ...track('book'), kind: 'audiobook' }]);
+    first.usePlayer.getState().addToQueue([track('a'), track('b')]);
+    first.usePlayer.getState().next();
+    first.flushPlayerSession();
+
+    vi.resetModules();
+    const second = await import('../src/lib/store');
+    second.activatePlayerSession(7);
+    expect(second.usePlayer.getState().queue.map(item => item.id)).toEqual(['book', 'a', 'b']);
+    expect(second.usePlayer.getState()).toMatchObject({ index: 1, shuffleRemaining: [2] });
+  });
+
+  it('shuffles a session saved by the version before this one, keeping the song and position', async () => {
+    const first = await import('../src/lib/store');
+    first.activatePlayerSession(7);
+    first.usePlayer.getState().playQueue(['a', 'b', 'c', 'd'].map(id => track(id)), 2);
+    first.usePlayer.getState().setProgress(41, 100);
+    first.flushPlayerSession();
+    const key = [...storage.entries.keys()].find(name => storage.getItem(name)!.includes('"queue"'))!;
+    const old = JSON.parse(localStorage.getItem(key)!);
+    delete old.unshuffled;
+    localStorage.setItem(key, JSON.stringify({ ...old, shuffle: true }));
+
+    vi.resetModules();
+    const second = await import('../src/lib/store');
+    second.activatePlayerSession(7);
+    expect(second.usePlayer.getState()).toMatchObject({ index: 0, currentTime: 41, playing: false, shuffleRemaining: [1, 2, 3] });
+    expect(second.usePlayer.getState().current).toMatchObject({ id: 'c', startAt: 41 });
+    second.usePlayer.getState().toggleShuffle();
+    expect(second.usePlayer.getState().queue.map(item => item.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('keeps the album and the artist of a song after a reload', async () => {
+    const first = await import('../src/lib/store');
+    first.activatePlayerSession(7);
+    first.usePlayer.getState().playTrack(track('a', { albumId: 'album1', artistId: 'artist1' }));
+    first.flushPlayerSession();
+    vi.resetModules();
+    const second = await import('../src/lib/store');
+    second.activatePlayerSession(7);
+    expect(second.usePlayer.getState().current).toMatchObject({ albumId: 'album1', artistId: 'artist1' });
+  });
+
   it('restores a token-free queue only for the same server and immutable account', async () => {
     const { activatePlayerSession, deactivatePlayerSession, flushPlayerSession, usePlayer } = await import('../src/lib/store');
     activatePlayerSession(7);

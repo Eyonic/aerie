@@ -79,3 +79,40 @@ test('alternate Jellyfin versions stay scoped to the validated media source', ()
   assert.equal(target.searchParams.has('api_key'), false);
   assert.throws(() => credentialFreeHlsTarget(target, base, itemId, 'other-version'), /hls_target_denied/);
 });
+
+test('a full grant store drops the oldest grants and stays fast', () => {
+  const store = new HlsCapabilityStore('full-store-secret');
+  const target = new URL('http://jellyfin:8096/Videos/item-1/hls1/main/0.ts');
+  const first = store.mint(7, 'item-1', target);
+  for (let i = 0; i < 99_999; i++) store.mint(7, 'item-1', target);
+  assert.equal(store.resolve(first, 7, 'item-1').toString(), target.toString());
+  const started = performance.now();
+  let last = '';
+  for (let i = 0; i < 3_000; i++) last = store.mint(7, 'item-1', target);
+  const took = performance.now() - started;
+  assert.ok(took < 2_000, `3000 grants in a full store took ${Math.round(took)} ms`);
+  assert.throws(() => store.resolve(first, 7, 'item-1'), /hls_capability_invalid/);
+  assert.equal(store.resolve(last, 7, 'item-1').toString(), target.toString());
+});
+
+test('expired grants are dropped when a new one is issued', () => {
+  let now = 1_000;
+  const store = new HlsCapabilityStore('expiry-secret', 500, () => now);
+  const target = new URL('http://jellyfin:8096/Videos/item-1/main.m3u8');
+  for (let i = 0; i < 10; i++) store.mint(7, 'item-1', target);
+  now += 600;
+  store.mint(7, 'item-1', target);
+  assert.equal((store as unknown as { grants: Map<string, unknown> }).grants.size, 1);
+});
+
+test('stopping a session revokes only that session of that viewer', () => {
+  const store = new HlsCapabilityStore('revoke-secret');
+  const segment = (session: string) => new URL(`http://jellyfin:8096/Videos/item-1/hls1/main/0.ts?PlaySessionId=${session}`);
+  const stopped = store.mint(7, 'item-1', segment('a'));
+  const next = store.mint(7, 'item-1', segment('b'));
+  const other = store.mint(8, 'item-1', segment('a'));
+  store.revokeSession(7, 'a');
+  assert.throws(() => store.resolve(stopped, 7, 'item-1'), /hls_capability_invalid/);
+  assert.equal(store.resolve(next, 7, 'item-1').searchParams.get('PlaySessionId'), 'b');
+  assert.equal(store.resolve(other, 8, 'item-1').searchParams.get('PlaySessionId'), 'a');
+});

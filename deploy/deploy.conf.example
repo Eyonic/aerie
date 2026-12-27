@@ -25,7 +25,9 @@ SRC_DIR=/root/aerie-src
 # Required release gate. run.sh refuses to build unless the server, web and
 # desktop package + lockfile versions all match this exact value, and refuses
 # to promote a candidate whose /api/health reports anything else.
-EXPECTED_VERSION=1.9.1
+EXPECTED_VERSION=1.26.1
+# Keep a reviewed existing environment exactly as-is during an application-only update.
+DEPLOY_PRESERVE_ENV=0
 
 # Host path of your shared media library (mounted read-mostly at /media).
 MEDIA_DIR=/mnt/user/Media
@@ -44,6 +46,9 @@ DEPLOY_HEALTH_TIMEOUT=120
 # GPU-backed, removable red/cyan 3D renditions. Requires the NVIDIA Container
 # Toolkit and a CUDA-capable NVIDIA GPU. run.sh passes --gpus all only when on.
 AERIE_STEREO_ENABLED=0
+# Extra docker networks for the app container (space separated). With a private
+# SearXNG on network "aerie-search", also set SEARXNG_URL=http://searxng:8080 in aerie.env.
+AERIE_EXTRA_NETWORKS=
 
 # Optional: public HTTPS address of this Aerie (shown in UI hints for
 # casting / mic / PWA install, which need a secure context). Leave empty

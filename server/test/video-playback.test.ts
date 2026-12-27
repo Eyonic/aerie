@@ -53,7 +53,7 @@ test('playback query defaults are conservative and all inputs are bounded', () =
   assert.equal(parsed.playSessionId, '0123456789abcdef0123456789abcdef');
   for (const invalid of [
     { quality: '8k' }, { audioStream: '' }, { audioChannels: '4' }, { maxBitrate: '499999' },
-    { containers: 'mkv' }, { videoCodecs: 'mpeg2' }, { source: '../other' }, { direct: 'yes' },
+    { containers: 'avi' }, { videoCodecs: 'mpeg2' }, { source: '../other' }, { direct: 'yes' },
     { playSession: 'predictable-or-malformed' },
     { quality: ['auto', '720p'] },
   ]) assert.throws(() => request(invalid), /invalid_playback_options/);
@@ -133,6 +133,61 @@ test('quality caps and unsupported video codecs produce bounded transcodes', () 
   assert.deepEqual(plan.variants.map(variant => variant.height), [720]);
 });
 
+test('an efficient low-bitrate source is transcoded at a bitrate that keeps the advertised size', () => {
+  // Jellyfin shrinks a <=3 Mbps transcode to 960 wide; the plan used to request
+  // the HEVC source's own 2.4 Mbps while still advertising 1920x800.
+  const hevc = source({
+    id: 'hevc', containers: ['mkv'], bitrate: 2_600_000,
+    video: { ...source().video, codec: 'hevc', width: 1920, height: 800, bitrate: 2_400_000 },
+  });
+  const unlimited = buildPlaybackPlan('movie-hevc', [hevc], request());
+  assert.equal(unlimited.delivery, 'transcode');
+  assert.equal(unlimited.output.width, 1920);
+  assert.equal(unlimited.output.height, 800);
+  assert.ok(unlimited.variants[0].videoBitrate > 6_000_000);
+
+  // A real network ceiling wins, and the plan reports the size it can carry.
+  const capped = buildPlaybackPlan('movie-hevc', [hevc], request({ maxBitrate: '5000000' }));
+  assert.equal(capped.output.width, 1280);
+  assert.equal(capped.output.height, 534);
+  assert.ok((capped.output.bitrate || 0) <= 5_000_000);
+  assert.ok(capped.variants[0].videoBitrate > 3_000_000);
+
+  // An explicit preset is a ceiling too: 480p stays inside its 2.5 Mbps budget,
+  // which for this 2.40:1 title means Jellyfin's 960-wide tier (1152x480 needs >3 Mbps).
+  const preset = buildPlaybackPlan('movie-hevc', [hevc], request({ quality: '480p' }));
+  assert.equal(preset.output.width, 960);
+  assert.equal(preset.output.height, 400);
+  assert.equal(preset.variants[0].videoBitrate, 2_500_000);
+  const hd = buildPlaybackPlan('movie-hevc', [hevc], request({ quality: '720p' }));
+  assert.equal(hd.output.width, 1280);
+  assert.equal(hd.variants[0].videoBitrate, 6_000_000);
+});
+
+test('browser-incompatible H.264 profiles are transcoded instead of copied into HLS', () => {
+  const high10 = source({
+    containers: ['mkv'],
+    video: { ...source().video, bitDepth: 10, profile: 'High 10' },
+  });
+  const high10Plan = buildPlaybackPlan('anime-hi10', [high10], request());
+  assert.equal(high10Plan.delivery, 'transcode');
+  assert.equal(high10Plan.hls, true);
+  assert.equal(high10Plan.output.videoCodec, 'h264');
+  assert.equal(playbackVariants(high10, request())[0].delivery, 'transcode');
+
+  const profileOnly = source({
+    containers: ['mkv'],
+    video: { ...source().video, bitDepth: null, profile: 'High 10' },
+  });
+  assert.equal(playbackVariants(profileOnly, request())[0].delivery, 'transcode');
+
+  const excessiveLevel = source({
+    containers: ['mkv'],
+    video: { ...source().video, level: 60 },
+  });
+  assert.equal(playbackVariants(excessiveLevel, request())[0].delivery, 'transcode');
+});
+
 test('automatic HLS selects one bounded rendition so one player owns at most one encoder job', () => {
   const remuxable = source({ containers: ['mkv'] });
   const req = request({ direct: '0', quality: 'auto', playSession: '0123456789abcdef0123456789abcdef' });
@@ -208,4 +263,20 @@ test('chapter metadata is safe, ordered, deduplicated, bounded, and has inferred
   assert.ok(chapters[1].name.length <= 160);
   assert.equal(/[\u0000-\u001f]/.test(chapters[1].name), false);
   assert.deepEqual(normalizeChapters(null), []);
+});
+
+test('a picture subtitle forces a transcode, because it has to be drawn into the video', () => {
+  const source: VideoMediaSource = {
+    id: 'src-1', name: null, containers: ['mp4'], bitrate: 4_000_000, supportsDirectPlay: true, supportsDirectStream: true, supportsTranscoding: true,
+    defaultAudioStreamIndex: 1,
+    video: { index: 0, codec: 'h264', width: 1920, height: 1080, bitrate: 3_800_000, bitDepth: 8, profile: 'High', level: 41, range: 'SDR', interlaced: false, anamorphic: false },
+    audio: [{ index: 1, codec: 'aac', channels: 2, bitrate: 128_000, language: 'eng', title: 'English', default: true }],
+  };
+  const plain = buildPlaybackPlan('film', [source], request({ playSession: '0123456789abcdef0123456789abcdef' }));
+  assert.equal(plain.delivery, 'direct_play');
+  const burned = buildPlaybackPlan('film', [source], request({ playSession: '0123456789abcdef0123456789abcdef', burnSubtitle: '3' }));
+  assert.equal(burned.delivery, 'transcode');
+  assert.match(burned.streamUrl, /burnSubtitle=3/);
+  assert.ok(burned.reasons.includes('picture_subtitle'));
+  assert.throws(() => request({ burnSubtitle: '-1' }), /invalid_playback_options/);
 });

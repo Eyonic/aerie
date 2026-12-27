@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
 import { cx, formatRelative, debounce, copyText } from '../lib/utils';
 import { toast, useAuth } from '../lib/store';
 import { PageLoader, EmptyState, PageHeader, Modal, Spinner, Menu, ConfirmModal } from '../components/ui';
 import { voice, type Recorder } from '../lib/voice';
 import type { DocMeta } from '../lib/model';
-import { clipboardTextToGrid, csvToGrid, gridToCsv } from '../lib/csv';
+import { clipboardTextToGrid, csvToGrid, gridToCsv, sniffCsvDelimiter, type CsvDelimiter } from '../lib/csv';
 import {
   clearRecoveryDraftIfContent, downloadRecoveryDraft, loadRecoveryDraft, saveRecoveryDraft, type RecoveryDraft,
 } from '../lib/recovery-drafts';
@@ -17,287 +18,16 @@ import {
   resolveOfflineEditableChoice, syncOfflineEditable, type OfflineEditableCopy,
 } from '../lib/offline-editables';
 import { officeErrorMessage } from '../lib/office-errors';
+import { TONE } from '../lib/tones';
+import {
+  colName, colToIndex, computedVal, fmtNumber, isErrorVal, isNumericVal, parseNumber, parseRef, renameSheetInCellValue, rewriteCellValue, setFormulaWorkbook,
+  shiftCellValue, toNum, toStr, type StructureChange, type Val,
+} from '../lib/formula';
 
 /* ================================================================== */
 /* Formula engine — safe recursive-descent evaluator (no eval())      */
 /* Values are number | string | boolean.                              */
 /* ================================================================== */
-
-type Val = number | string | boolean;
-
-function colName(i: number): string {
-  let s = '';
-  i = i + 1;
-  while (i > 0) {
-    const rem = (i - 1) % 26;
-    s = String.fromCharCode(65 + rem) + s;
-    i = Math.floor((i - 1) / 26);
-  }
-  return s;
-}
-
-function colToIndex(letters: string): number {
-  let n = 0;
-  for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
-  return n - 1;
-}
-
-function parseRef(ref: string): { r: number; c: number } | null {
-  const m = /^([A-Za-z]+)(\d+)$/.exec(ref.trim());
-  if (!m) return null;
-  return { c: colToIndex(m[1]), r: parseInt(m[2], 10) - 1 };
-}
-
-function toNum(v: Val): number {
-  if (typeof v === 'number') return v;
-  if (typeof v === 'boolean') return v ? 1 : 0;
-  if (v === '') return 0;
-  const n = Number(v);
-  return isNaN(n) ? 0 : n;
-}
-function toStr(v: Val): string {
-  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-  return String(v);
-}
-function toBool(v: Val): boolean {
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v !== 0;
-  const s = String(v).trim().toLowerCase();
-  if (s === 'true') return true;
-  if (s === 'false' || s === '') return false;
-  const n = Number(s);
-  return isNaN(n) ? true : n !== 0;
-}
-function isNumericVal(v: Val): boolean {
-  if (typeof v === 'number') return true;
-  if (typeof v === 'boolean') return false;
-  return v.trim() !== '' && !isNaN(Number(v));
-}
-
-type Tok =
-  | { t: 'num'; v: number }
-  | { t: 'str'; v: string }
-  | { t: 'bool'; v: boolean }
-  | { t: 'op'; v: string }
-  | { t: 'cmp'; v: string }
-  | { t: 'ref'; v: string }
-  | { t: 'range'; a: string; b: string }
-  | { t: 'fn'; v: string }
-  | { t: 'lp' } | { t: 'rp' } | { t: 'comma' };
-
-function tokenize(expr: string): Tok[] {
-  const toks: Tok[] = [];
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n') { i++; continue; }
-    if (ch === '"') {
-      i++; let s = '';
-      while (i < expr.length) {
-        if (expr[i] === '"') { if (expr[i + 1] === '"') { s += '"'; i += 2; continue; } i++; break; }
-        s += expr[i++];
-      }
-      toks.push({ t: 'str', v: s }); continue;
-    }
-    if ('+-*/^'.includes(ch)) { toks.push({ t: 'op', v: ch }); i++; continue; }
-    if (ch === '(') { toks.push({ t: 'lp' }); i++; continue; }
-    if (ch === ')') { toks.push({ t: 'rp' }); i++; continue; }
-    if (ch === ',' || ch === ';') { toks.push({ t: 'comma' }); i++; continue; }
-    if (ch === '<') { if (expr[i + 1] === '=') { toks.push({ t: 'cmp', v: '<=' }); i += 2; } else if (expr[i + 1] === '>') { toks.push({ t: 'cmp', v: '<>' }); i += 2; } else { toks.push({ t: 'cmp', v: '<' }); i++; } continue; }
-    if (ch === '>') { if (expr[i + 1] === '=') { toks.push({ t: 'cmp', v: '>=' }); i += 2; } else { toks.push({ t: 'cmp', v: '>' }); i++; } continue; }
-    if (ch === '=') { toks.push({ t: 'cmp', v: '=' }); i++; continue; }
-    if (/[0-9.]/.test(ch)) {
-      let num = '';
-      while (i < expr.length && /[0-9.]/.test(expr[i])) num += expr[i++];
-      toks.push({ t: 'num', v: parseFloat(num) });
-      continue;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      let word = '';
-      while (i < expr.length && /[A-Za-z0-9_]/.test(expr[i])) word += expr[i++];
-      const up = word.toUpperCase();
-      // function?
-      let j = i; while (j < expr.length && expr[j] === ' ') j++;
-      if (expr[j] === '(' && !/^[A-Za-z]+\d+$/.test(word)) { toks.push({ t: 'fn', v: up }); i = j; continue; }
-      if (up === 'TRUE') { toks.push({ t: 'bool', v: true }); continue; }
-      if (up === 'FALSE') { toks.push({ t: 'bool', v: false }); continue; }
-      // range?  A1:B10
-      if (expr[i] === ':') {
-        i++;
-        let word2 = '';
-        while (i < expr.length && /[A-Za-z0-9]/.test(expr[i])) word2 += expr[i++];
-        toks.push({ t: 'range', a: word, b: word2 });
-        continue;
-      }
-      toks.push({ t: 'ref', v: word });
-      continue;
-    }
-    throw new Error('bad char');
-  }
-  return toks;
-}
-
-function evalCell(grid: string[][], r: number, c: number, seen: Set<string>): Val {
-  const raw = grid[r]?.[c] ?? '';
-  if (typeof raw !== 'string') return raw as any;
-  if (raw[0] !== '=') return raw;
-  const key = `${r},${c}`;
-  if (seen.has(key)) return '#CIRC!';
-  seen.add(key);
-  try {
-    return evalFormula(grid, raw.slice(1), seen);
-  } catch {
-    return '#ERR!';
-  } finally {
-    seen.delete(key);
-  }
-}
-
-function rangeCells(grid: string[][], a: string, b: string, seen: Set<string>): Val[] {
-  const pa = parseRef(a), pb = parseRef(b);
-  if (!pa || !pb) throw new Error('bad range');
-  const r1 = Math.min(pa.r, pb.r), r2 = Math.max(pa.r, pb.r);
-  const c1 = Math.min(pa.c, pb.c), c2 = Math.max(pa.c, pb.c);
-  const out: Val[] = [];
-  for (let r = r1; r <= r2; r++)
-    for (let c = c1; c <= c2; c++) out.push(evalCell(grid, r, c, seen));
-  return out;
-}
-
-function evalFormula(grid: string[][], expr: string, seen: Set<string>): Val {
-  const toks = tokenize(expr);
-  let pos = 0;
-  const peek = () => toks[pos];
-  const next = () => toks[pos++];
-
-  function parseArgs(): Val[] {
-    const out: Val[] = [];
-    if (!peek() || peek().t === 'rp') return out;
-    while (true) {
-      const tk = peek();
-      if (tk && tk.t === 'range') { next(); out.push(...rangeCells(grid, tk.a, tk.b, seen)); }
-      else out.push(parseExpression());
-      if (peek() && peek().t === 'comma') { next(); continue; }
-      break;
-    }
-    return out;
-  }
-
-  function callFn(name: string, args: Val[]): Val {
-    const nums = args.filter(isNumericVal).map(toNum);
-    switch (name) {
-      case 'SUM': return nums.reduce((a, b) => a + b, 0);
-      case 'AVERAGE': case 'AVG': case 'MEAN': return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
-      case 'MIN': return nums.length ? Math.min(...nums) : 0;
-      case 'MAX': return nums.length ? Math.max(...nums) : 0;
-      case 'COUNT': return nums.length;
-      case 'COUNTA': return args.filter(a => !(typeof a === 'string' && a === '')).length;
-      case 'PRODUCT': return nums.reduce((a, b) => a * b, 1);
-      case 'IF': return toBool(args[0]) ? (args[1] ?? '') : (args.length > 2 ? args[2] : false);
-      case 'AND': return args.length ? args.every(toBool) : false;
-      case 'OR': return args.some(toBool);
-      case 'NOT': return !toBool(args[0]);
-      case 'ROUND': { const d = toNum(args[1] ?? 0); const f = Math.pow(10, d); return Math.round(toNum(args[0] ?? 0) * f) / f; }
-      case 'ROUNDUP': { const f = Math.pow(10, toNum(args[1] ?? 0)); return Math.ceil(toNum(args[0] ?? 0) * f) / f; }
-      case 'ROUNDDOWN': { const f = Math.pow(10, toNum(args[1] ?? 0)); return Math.floor(toNum(args[0] ?? 0) * f) / f; }
-      case 'ABS': return Math.abs(toNum(args[0] ?? 0));
-      case 'CONCAT': case 'CONCATENATE': return args.map(toStr).join('');
-      case 'TODAY': return new Date().toISOString().slice(0, 10);
-      case 'NOW': return new Date().toISOString().slice(0, 16).replace('T', ' ');
-      case 'SQRT': return Math.sqrt(toNum(args[0] ?? 0));
-      case 'POWER': case 'POW': return Math.pow(toNum(args[0] ?? 0), toNum(args[1] ?? 0));
-      case 'MOD': return toNum(args[0] ?? 0) % (toNum(args[1] ?? 0) || 1);
-      case 'FLOOR': return Math.floor(toNum(args[0] ?? 0));
-      case 'CEILING': case 'CEIL': return Math.ceil(toNum(args[0] ?? 0));
-      case 'INT': case 'TRUNC': return Math.trunc(toNum(args[0] ?? 0));
-      case 'MEDIAN': { if (!nums.length) return 0; const s = [...nums].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
-      case 'STDEV': { if (nums.length < 2) return 0; const mean = nums.reduce((a, b) => a + b, 0) / nums.length; return Math.sqrt(nums.reduce((a, b) => a + (b - mean) ** 2, 0) / (nums.length - 1)); }
-      case 'VAR': { if (nums.length < 2) return 0; const mean = nums.reduce((a, b) => a + b, 0) / nums.length; return nums.reduce((a, b) => a + (b - mean) ** 2, 0) / (nums.length - 1); }
-      case 'LEN': return toStr(args[0] ?? '').length;
-      case 'UPPER': return toStr(args[0] ?? '').toUpperCase();
-      case 'LOWER': return toStr(args[0] ?? '').toLowerCase();
-      case 'TRIM': return toStr(args[0] ?? '').trim();
-      default: throw new Error('unknown fn ' + name);
-    }
-  }
-
-  function parsePrimary(): Val {
-    const tk = peek();
-    if (!tk) throw new Error('eof');
-    if (tk.t === 'num') { next(); return tk.v; }
-    if (tk.t === 'str') { next(); return tk.v; }
-    if (tk.t === 'bool') { next(); return tk.v; }
-    if (tk.t === 'op' && tk.v === '-') { next(); return -toNum(parsePrimary()); }
-    if (tk.t === 'op' && tk.v === '+') { next(); return toNum(parsePrimary()); }
-    if (tk.t === 'lp') { next(); const v = parseExpression(); if (peek() && peek().t === 'rp') next(); return v; }
-    if (tk.t === 'ref') {
-      next();
-      const ref = parseRef(tk.v);
-      if (!ref) throw new Error('bad ref');
-      return evalCell(grid, ref.r, ref.c, seen);
-    }
-    if (tk.t === 'range') { next(); return rangeCells(grid, tk.a, tk.b, seen).filter(isNumericVal).map(toNum).reduce((a, b) => a + b, 0); }
-    if (tk.t === 'fn') {
-      const name = tk.v; next();
-      if (peek() && peek().t === 'lp') next();
-      const args = parseArgs();
-      if (peek() && peek().t === 'rp') next();
-      return callFn(name, args);
-    }
-    throw new Error('unexpected');
-  }
-
-  function parsePower(): Val {
-    let v = parsePrimary();
-    if (peek() && peek().t === 'op' && (peek() as any).v === '^') { next(); const rhs = parsePower(); return Math.pow(toNum(v), toNum(rhs)); }
-    return v;
-  }
-  function parseFactor(): Val {
-    let v = parsePower();
-    while (peek() && peek().t === 'op' && ((peek() as any).v === '*' || (peek() as any).v === '/')) {
-      const op = (next() as any).v; const rhs = parsePower();
-      v = op === '*' ? toNum(v) * toNum(rhs) : toNum(v) / toNum(rhs);
-    }
-    return v;
-  }
-  function parseAdd(): Val {
-    let v = parseFactor();
-    while (peek() && peek().t === 'op' && ((peek() as any).v === '+' || (peek() as any).v === '-')) {
-      const op = (next() as any).v; const rhs = parseFactor();
-      v = op === '+' ? toNum(v) + toNum(rhs) : toNum(v) - toNum(rhs);
-    }
-    return v;
-  }
-  function parseExpression(): Val {
-    let v = parseAdd();
-    if (peek() && peek().t === 'cmp') {
-      const op = (next() as any).v; const rhs = parseAdd();
-      const bothNum = isNumericVal(v) && isNumericVal(rhs);
-      const a: any = bothNum ? toNum(v) : toStr(v);
-      const b: any = bothNum ? toNum(rhs) : toStr(rhs);
-      switch (op) {
-        case '=': return a === b;
-        case '<>': return a !== b;
-        case '<': return a < b;
-        case '>': return a > b;
-        case '<=': return a <= b;
-        case '>=': return a >= b;
-      }
-    }
-    return v;
-  }
-
-  return parseExpression();
-}
-
-function fmtNumber(n: number): string {
-  if (!isFinite(n)) return '#DIV/0!';
-  return Number.isInteger(n) ? String(n) : String(Math.round(n * 1e6) / 1e6);
-}
-
-function computedVal(grid: string[][], r: number, c: number): Val {
-  return evalCell(grid, r, c, new Set());
-}
 
 type NumFmt = 'plain' | 'comma' | 'currency' | 'percent';
 function applyNumFmt(n: number, kind?: NumFmt): string {
@@ -310,36 +40,22 @@ function applyNumFmt(n: number, kind?: NumFmt): string {
   return fmtNumber(n);
 }
 
-// Shift relative A1-style references in a formula by (dr rows, dc cols).
-// `$` markers pin the row/column so absolute refs stay put — used for fill.
-function shiftFormula(formula: string, dr: number, dc: number): string {
-  return formula.replace(/(\$?)([A-Za-z]+)(\$?)(\d+)/g, (m, ca: string, col: string, ra: string, row: string) => {
-    let c = colToIndex(col);
-    let r = parseInt(row, 10) - 1;
-    if (!ca) c += dc;
-    if (!ra) r += dr;
-    if (c < 0 || r < 0) return m;
-    return `${ca}${colName(c)}${ra}${r + 1}`;
-  });
-}
-function shiftCellValue(val: string, dr: number, dc: number): string {
-  if (typeof val === 'string' && val[0] === '=') return '=' + shiftFormula(val.slice(1), dr, dc);
-  return val;
-}
-
 function cellDisplay(grid: string[][], r: number, c: number, num?: NumFmt): string {
   const v = computedVal(grid, r, c);
   if (typeof v === 'number') return applyNumFmt(v, num);
   if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
   // Apply the number format to manually-typed numeric strings too — the raw
   // string stays in the grid (so formulas still read it) while the display renders formatted.
-  if (num && typeof v === 'string' && isNumericVal(v)) return applyNumFmt(Number(v), num);
+  if (num && typeof v === 'string' && isNumericVal(v)) return applyNumFmt(toNum(v), num);
   return v;
 }
 
 function isNumericStr(s: string): boolean {
-  return s !== '' && !isNaN(Number(s));
+  return parseNumber(s) !== null;
 }
+
+// Only bare numbers continue as a series; `12,50` or `10%` would come back in another notation.
+const isPlainNumber = (s: string) => s.trim() !== '' && !isNaN(Number(s));
 
 // Heuristic header detection for sorting: a first row is a header only if some
 // column carries a text label on top of numeric data below it. This avoids
@@ -363,7 +79,8 @@ function looksLikeHeader(g: string[][]): boolean {
 
 type CellFmt = { bold?: boolean; bg?: string; align?: 'left' | 'center' | 'right'; num?: NumFmt };
 type SheetData = { name: string; grid: string[][]; formats: Record<string, CellFmt>; colWidths?: number[]; freezeRows?: number; freezeCols?: number };
-type SheetDoc = { sheets: SheetData[]; active: number };
+// csvDelimiter: only set for .csv files, so a `;` (European Excel) file is saved back the way it was opened.
+type SheetDoc = { sheets: SheetData[]; active: number; csvDelimiter?: CsvDelimiter };
 const OFFICE_SHEET_RE = /\.(xlsx|ods)$/i;
 const BINARY_SHEET_RE = /\.(xlsx|ods|xls)$/i;
 
@@ -401,9 +118,13 @@ function parseDoc(parsed: any): SheetDoc {
 }
 
 function sheetFromContent(content: string, isCsv: boolean, fileName: string): SheetDoc {
-  if (isCsv) return {
-    sheets: [{ name: fileName.replace(/\.csv$/i, ''), grid: normalizeGrid(csvToGrid(content)), formats: {} }], active: 0,
-  };
+  if (isCsv) {
+    const csvDelimiter = /\.tsv$/i.test(fileName) ? '\t' : sniffCsvDelimiter(content);
+    let grid: string[][];
+    try { grid = csvToGrid(content, csvDelimiter); }
+    catch { throw new Error('This CSV file has a quoted field that is never closed or is followed by stray text. Fix the quotes in a text editor and try again.'); }
+    return { sheets: [{ name: fileName.replace(/\.(csv|tsv)$/i, ''), grid: normalizeGrid(grid), formats: {} }], active: 0, csvDelimiter };
+  }
   let parsed: any;
   try { parsed = JSON.parse(content || '{}'); }
   catch { throw new Error('invalid_recovery_spreadsheet'); }
@@ -443,7 +164,7 @@ function AiMarkdown({ text }: { text: string }) {
             return <span key={j}>{p}</span>;
           });
         };
-        if (headM) return <p key={i} className="text-white font-semibold text-[13px] uppercase tracking-wide mt-3 first:mt-0">{fmt(headM[2])}</p>;
+        if (headM) return <p key={i} className="text-white font-semibold text-[13px] mt-3 first:mt-0">{fmt(headM[2])}</p>;
         if (bulletM) return <div key={i} className="flex gap-2"><span className="text-brand-400 mt-0.5">•</span><span className="flex-1">{fmt(bulletM[1])}</span></div>;
         return <p key={i}>{fmt(line)}</p>;
       })}
@@ -482,8 +203,8 @@ function OfficeSpreadsheetImport({ path }: { path: string }) {
   };
   return (
     <div className="animate-fade-in max-w-2xl">
-      <PageHeader title="Import Office spreadsheet" subtitle={filename} icon={<Icon.Sheet size={22} />} />
-      <div className="card space-y-4">
+      <PageHeader title="Import Office spreadsheet" subtitle={filename} icon={<NavIcon.Sheet size={26} />} />
+      <div className="card p-5 space-y-4">
         <div className="flex items-start gap-3">
           <Icon.Info size={20} className="mt-0.5 shrink-0 text-accent-green" />
           <div>
@@ -687,7 +408,8 @@ function SheetsList() {
   // matching the Documents "Blank document" quick-create UX.
   async function createBlank() {
     try {
-      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const now = new Date(); // local time, like Documents
+      const stamp = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16).replace('T', ' ');
       const doc: SheetDoc = { sheets: [{ name: 'Sheet 1', grid: normalizeGrid(null), formats: {} }], active: 0 };
       const res = await api.files.create('/Spreadsheets', `Untitled ${stamp}.cbxsheet`, JSON.stringify(doc));
       nav(`/spreadsheets?path=${encodeURIComponent(res.path)}`);
@@ -718,7 +440,7 @@ function SheetsList() {
   if (!sheets && !listError) return <PageLoader />;
   if (!sheets) return (
     <div className="animate-fade-in">
-      <PageHeader title="Spreadsheets" subtitle="Create, edit and analyze spreadsheets with formulas, charts and AI." icon={<Icon.Sheet size={22} />} />
+      <PageHeader title="Spreadsheets" subtitle="Create, edit and analyze spreadsheets with formulas, charts and AI." icon={<NavIcon.Sheet size={26} />} />
       <EmptyState icon={<Icon.Warning size={30} />} title="Couldn't load spreadsheets" subtitle={listError || 'Please try again.'}
         action={<button className="btn-primary" onClick={() => void load()}><Icon.Refresh size={16} /> Retry</button>} />
     </div>
@@ -729,7 +451,7 @@ function SheetsList() {
       <PageHeader
         title="Spreadsheets"
         subtitle="Create, edit and analyze spreadsheets with formulas, charts and AI."
-        icon={<Icon.Sheet size={22} />}
+        icon={<NavIcon.Sheet size={26} />}
         actions={selecting ? (
           <div className="flex items-center gap-2">
             <span className="text-sm muted whitespace-nowrap hidden md:inline">{selected.size} selected</span>
@@ -751,10 +473,10 @@ function SheetsList() {
             )}
             <input ref={importRef} type="file" accept=".xlsx,.ods,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.oasis.opendocument.spreadsheet"
               className="hidden" onChange={event => void importOffice(event.target.files?.[0])} />
-            <button className="btn-secondary" onClick={() => importRef.current?.click()} disabled={importing || offlineOnly} title={offlineOnly ? 'Reconnect to import a spreadsheet' : undefined}>
+            <button className="btn-secondary" onClick={() => importRef.current?.click()} disabled={importing || offlineOnly} aria-label="Import" title={offlineOnly ? 'Reconnect to import a spreadsheet' : 'Import an Excel or OpenDocument file'}>
               {importing ? <Spinner size={16} /> : <Icon.Upload size={16} />}<span className="hidden sm:inline">Import</span>
             </button>
-            <button className="btn-primary" onClick={() => setNewOpen(true)} disabled={offlineOnly} title={offlineOnly ? 'Reconnect to create a spreadsheet' : undefined}><Icon.Plus size={16} /> <span className="hidden sm:inline">New spreadsheet</span></button>
+            <button className="btn-primary" onClick={() => setNewOpen(true)} disabled={offlineOnly} aria-label="New spreadsheet" title={offlineOnly ? 'Reconnect to create a spreadsheet' : undefined}><Icon.Plus size={16} /> <span className="hidden sm:inline">New spreadsheet</span></button>
           </div>
         )}
       />
@@ -778,8 +500,8 @@ function SheetsList() {
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
           {!selecting && (
             <button onClick={createBlank} disabled={offlineOnly} className="card card-hover p-0 overflow-hidden group text-left flex flex-col disabled:opacity-40">
-              <div className="aspect-[4/3] grid place-items-center bg-gradient-to-br from-brand-500/15 to-accent-cyan/10 border-b border-white/[0.05]">
-                <div className="w-12 h-12 rounded-2xl bg-white/[0.06] grid place-items-center text-brand-300 group-hover:scale-110 transition-transform"><Icon.Plus size={24} /></div>
+              <div className="aspect-[4/3] grid place-items-center bg-ink-700 border-b border-white/[0.05]">
+                <div className="w-12 h-12 rounded-2xl bg-ink-850 grid place-items-center text-brand-500"><Icon.Plus size={24} /></div>
               </div>
               <div className="px-4 py-3">
                 <p className="text-sm font-medium text-white">Blank spreadsheet</p>
@@ -797,28 +519,28 @@ function SheetsList() {
                 className="text-left flex flex-col flex-1 min-w-0">
                 <div className="aspect-[4/3] relative bg-ink-850 border-b border-white/[0.05] overflow-hidden">
                   <MiniGridPreview />
-                  <div className="absolute bottom-2 left-2 w-8 h-8 rounded-lg bg-accent-green/90 grid place-items-center text-white shadow-float"><Icon.Sheet size={16} /></div>
+                  <div className="absolute bottom-2 left-2 w-8 h-8 rounded-lg bg-accent-green grid place-items-center text-ink-950 shadow-float"><Icon.Sheet size={16} /></div>
                   {s.path.endsWith('.csv') && <span className="absolute top-2 left-2 chip !py-0.5 !px-2 text-[10px]">CSV</span>}
                   {offline && <span className={cx('absolute bottom-2 right-2 chip !py-0.5 !px-2 text-[10px]', offline.conflict ? '!text-accent-red' : offline.dirty ? '!text-accent-amber' : '!text-accent-green')}>
                     {offline.conflict ? 'Review changes' : offline.dirty ? 'Waiting to sync' : 'Offline'}
                   </span>}
                 </div>
                 <div className="px-4 py-3">
-                  <p className="text-sm font-medium text-white truncate group-hover:text-brand-300 transition-colors">{sheetLabel(s)}</p>
+                  <p className="text-sm font-medium text-white truncate">{sheetLabel(s)}</p>
                   <p className="text-xs muted mt-0.5">{formatRelative(s.updatedAt)}</p>
                 </div>
               </button>
               {selecting ? (
                 <div className="absolute top-2 right-2 z-10 pointer-events-none">
                   <div className={cx('w-6 h-6 rounded-full grid place-items-center border transition-colors',
-                    isSel ? 'bg-brand-500 border-brand-500 text-white' : 'bg-black/50 border-white/30 text-transparent')}>
+                    isSel ? 'bg-brand-500 border-brand-500 text-ink-950' : 'bg-ink-900 border-edge text-transparent')}>
                     <Icon.Check size={14} />
                   </div>
                 </div>
               ) : (
                 <div className="absolute top-2 right-2 z-10" onClick={e => e.stopPropagation()}>
                   <Menu trigger={
-                    <button title="More" className="w-7 h-7 grid place-items-center rounded-lg bg-black/50 backdrop-blur text-slate-200 hover:text-white hover:bg-black/70"><Icon.More size={16} /></button>
+                    <button title="More" className="w-7 h-7 grid place-items-center rounded-lg bg-ink-900 text-slate-200 hover:text-white hover:bg-ink-700"><Icon.More size={16} /></button>
                   } items={[
                     { label: 'Open', icon: <Icon.Sheet size={15} />, onClick: () => nav(`/spreadsheets?path=${encodeURIComponent(s.path)}`) },
                     { label: offline ? 'Remove offline copy' : 'Make available offline', icon: offline ? <Icon.Close size={15} /> : <Icon.Download size={15} />, onClick: () => void toggleOffline(s) },
@@ -905,10 +627,13 @@ const BG_SWATCHES: { label: string; value: string }[] = [
 
 const CHART_COLORS = ['#8b5cf6', '#22d3ee', '#f472b6', '#fbbf24', '#34d399', '#f87171', '#60a5fa', '#c084fc'];
 
+// Saves still running after their editor closed; reopening waits for them instead of reporting a conflict with itself.
+const leavingSaves = new Map<string, Promise<void>>();
+
 function Editor({ path }: { path: string }) {
   const nav = useNavigate();
   const accountId = useAuth(state => state.user?.id || 0);
-  const isCsv = path.toLowerCase().endsWith('.csv');
+  const isCsv = /\.(csv|tsv)$/i.test(path);
   const fileName = path.split('/').pop() || 'Spreadsheet';
   // Display name strips the internal ".cbxsheet" extension so the title bar reads cleanly.
   const displayName = fileName.replace(/\.cbxsheet$/i, '');
@@ -955,10 +680,14 @@ function Editor({ path }: { path: string }) {
   const editHistoryOpenRef = useRef(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const editInputRef = useRef<HTMLInputElement | null>(null);
+  const barRef = useRef<HTMLInputElement | null>(null);
   const firstLoad = useRef(true);
   const selectingRef = useRef(false);
   const resizeRef = useRef<{ c: number; startX: number; startW: number } | null>(null);
   const clipRef = useRef<string[][] | null>(null);
+  const gridBoxRef = useRef<HTMLDivElement | null>(null);
+  // Where the internal clipboard came from: a copy pastes formulas relative to the new spot, a cut moves them as-is.
+  const clipMetaRef = useRef<{ text: string; r1: number; c1: number; cut: boolean } | null>(null);
   const recRef = useRef<Recorder | null>(null);
   docRef.current = doc;
 
@@ -966,6 +695,8 @@ function Editor({ path }: { path: string }) {
   const sheet = doc?.sheets[active] ?? null;
   const grid = sheet?.grid ?? null;
   const formats = sheet?.formats ?? {};
+  // Cross-sheet references (Sheet2!A1) resolve against the open workbook.
+  setFormulaWorkbook(doc?.sheets);
 
   const storeRecovery = useCallback(async (content: string, revision = revisionRef.current) => {
     if (!accountId) return null;
@@ -1023,6 +754,9 @@ function Editor({ path }: { path: string }) {
     (async () => {
       let draft: RecoveryDraft | null = null;
       let pinned: OfflineEditableCopy | null = null;
+      const leaving = leavingSaves.get(`${accountId}:${path}`);
+      if (leaving) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 5000))]);
+      if (!alive) return;
       if (accountId) {
         const [draftResult, pinnedResult] = await Promise.allSettled([
           loadRecoveryDraft(accountId, 'spreadsheet', path),
@@ -1119,7 +853,7 @@ function Editor({ path }: { path: string }) {
         const d = docRef.current;
         if (!d) break;
         const generation = editGenerationRef.current;
-        const content = isCsv ? gridToCsv(d.sheets[d.active].grid) : JSON.stringify(d);
+        const content = isCsv ? gridToCsv(d.sheets[d.active].grid, d.csvDelimiter) : JSON.stringify(d);
         const baseRevision = revisionRef.current;
         try {
           const result = await api.files.saveContent(path, content, baseRevision);
@@ -1258,7 +992,7 @@ function Editor({ path }: { path: string }) {
         return;
       }
       const current = docRef.current;
-      const content = isCsv ? gridToCsv(current.sheets[current.active].grid) : JSON.stringify(current);
+      const content = isCsv ? gridToCsv(current.sheets[current.active].grid, current.csvDelimiter) : JSON.stringify(current);
       const copy = await pinOfflineEditable({
         accountId, kind: 'spreadsheet', path, title: displayName, content,
         revision: revisionRef.current, serverUpdatedAt: new Date().toISOString(),
@@ -1280,7 +1014,7 @@ function Editor({ path }: { path: string }) {
     if (firstLoad.current) { firstLoad.current = false; return; }
     pendingRef.current = true;
     editGenerationRef.current++;
-    const content = isCsv ? gridToCsv(doc.sheets[doc.active].grid) : JSON.stringify(doc);
+    const content = isCsv ? gridToCsv(doc.sheets[doc.active].grid, doc.csvDelimiter) : JSON.stringify(doc);
     if (accountId) void storeRecovery(content);
     if (pinnedRef.current) void storePinnedEdit(content);
     setSaveState('saving');
@@ -1289,18 +1023,30 @@ function Editor({ path }: { path: string }) {
 
   useEffect(() => {
     mountedRef.current = true;
+    // Switching to another app on a phone may end this page: do not wait for the autosave pause.
+    const hidden = () => { if (document.visibilityState === 'hidden') void runSave(); };
+    document.addEventListener('visibilitychange', hidden);
     return () => {
+      document.removeEventListener('visibilitychange', hidden);
+      // Leaving right after an edit still saves it to the server, not only on this device.
+      if (accountId && pendingRef.current && useAuth.getState().user?.id === accountId) {
+        const key = `${accountId}:${path}`;
+        const saving = (async () => {
+          await runSave();
+          while (saveInFlightRef.current) await new Promise(resolve => setTimeout(resolve, 20));
+        })().finally(() => { if (leavingSaves.get(key) === saving) leavingSaves.delete(key); });
+        leavingSaves.set(key, saving);
+      }
       mountedRef.current = false;
       const d = docRef.current;
       if (!pendingRef.current || !d || !accountId) return;
-      const content = isCsv ? gridToCsv(d.sheets[d.active].grid) : JSON.stringify(d);
+      const content = isCsv ? gridToCsv(d.sheets[d.active].grid, d.csvDelimiter) : JSON.stringify(d);
       void saveRecoveryDraft({ accountId, kind: 'spreadsheet', path, content, revision: revisionRef.current }).catch(() => {});
       if (pinnedRef.current) void markOfflineEditableDirty({
         accountId, kind: 'spreadsheet', path, title: displayName, content, revision: revisionRef.current,
       }).catch(() => {});
-      if (saveInFlightRef.current) saveRequestedRef.current = true;
     };
-  }, [accountId, displayName, isCsv, path]);
+  }, [accountId, displayName, isCsv, path, runSave]);
 
   useEffect(() => {
     const warnBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -1399,6 +1145,13 @@ function Editor({ path }: { path: string }) {
     editHistoryOpenRef.current = true;
   }, [recordHistorySnapshot]);
   const finishCellEdit = useCallback(() => { editHistoryOpenRef.current = false; }, []);
+  // Escape puts back what the cell held before this edit.
+  const cancelCellEdit = () => {
+    const before = editHistoryOpenRef.current ? undoRef.current.pop() : undefined;
+    if (before) { docRef.current = before.doc; setDoc(before.doc); setHistoryVersion(v => v + 1); }
+    finishCellEdit();
+    setEditing(false);
+  };
 
   const updateSheet = useCallback((fn: (s: SheetData) => SheetData, recordHistory = true) => {
     if (recordHistory) recordHistorySnapshot();
@@ -1427,7 +1180,7 @@ function Editor({ path }: { path: string }) {
   if (loadError) {
     return (
       <div className="animate-fade-in">
-        <PageHeader title={displayName} icon={<Icon.Sheet size={22} />} actions={<button className="btn-secondary" onClick={() => nav('/spreadsheets')}><Icon.ChevronLeft size={16} /> Back</button>} />
+        <PageHeader title={displayName} icon={<NavIcon.Sheet size={26} />} actions={<button className="btn-secondary" onClick={() => nav('/spreadsheets')}><Icon.ChevronLeft size={16} /> Back</button>} />
         <EmptyState icon={<Icon.Warning size={28} />} title="Couldn't open this spreadsheet" subtitle="The file may be missing or in an unsupported format." action={<button className="btn-primary" onClick={() => nav('/spreadsheets')}>Back to spreadsheets</button>} />
       </div>
     );
@@ -1444,7 +1197,7 @@ function Editor({ path }: { path: string }) {
   // freeze panes geometry
   const freezeRows = Math.min(sheet.freezeRows ?? 0, rows);
   const freezeCols = Math.min(sheet.freezeCols ?? 0, cols);
-  const ROW_H = 32, HDR_H = 32, ROWNUM_W = 48, FROZEN_BG = '#14141d';
+  const ROW_H = 32, HDR_H = 32, ROWNUM_W = 48, FROZEN_BG = TONE.panel;
   const colLeft = (c: number) => { let x = ROWNUM_W; for (let i = 0; i < c; i++) x += colW(i); return x; };
   const rowTop = (r: number) => HDR_H + ROW_H * r;
 
@@ -1493,6 +1246,26 @@ function Editor({ path }: { path: string }) {
     finishCellEdit();
   };
 
+  // Enter on the last row makes a new one, so the next value never lands on top of this one.
+  const commitDown = (r: number, c: number) => {
+    const grow = editHistoryOpenRef.current && r === rows - 1;
+    if (grow) setGridFn(g => { g.push(Array(cols).fill('')); return g; }, false);
+    selectCell(grow ? r + 1 : Math.min(rows - 1, r + 1), c, false);
+  };
+
+  // While a formula waits for a value ("=A1+"), tapping a cell fills in its name.
+  const insertCellRef = (r: number, c: number): boolean => {
+    const input = editing ? editInputRef.current : barRef.current;
+    if (!input || document.activeElement !== input || !editHistoryOpenRef.current || (r === sel.r && c === sel.c)) return false;
+    const raw = input.value, at = input.selectionStart ?? raw.length;
+    if (raw[0] !== '=' || !/[=(,;:+\-*/^&<>]\s*$/.test(raw.slice(0, at))) return false;
+    const ref = `${colName(c)}${r + 1}`;
+    const next = raw.slice(0, at) + ref + raw.slice(at);
+    setCell(sel.r, sel.c, next, false);
+    setTimeout(() => { if (input.value === next) input.setSelectionRange(at + ref.length, at + ref.length); }, 0);
+    return true;
+  };
+
   // ---- structural ops (remap formats) ----
   const remapFormats = (fmts: Record<string, CellFmt>, map: (r: number, c: number) => { r: number; c: number } | null) => {
     const out: Record<string, CellFmt> = {};
@@ -1507,12 +1280,33 @@ function Editor({ path }: { path: string }) {
   const addRow = () => setGridFn(g => { g.push(Array(cols).fill('')); return g; });
   const addCol = () => updateSheet(s => ({ ...s, grid: s.grid.map(r => [...r, '']), colWidths: s.colWidths ? [...s.colWidths, DEFAULT_W] : undefined }));
 
-  const insertRowAt = (i: number) => updateSheet(s => ({
+  // Moving lines must keep every formula (on any sheet) pointing at the same
+  // data, exactly like the formats that travel with their cells.
+  const restructure = (change: StructureChange, reshape: (s: SheetData) => SheetData) => {
+    recordHistorySnapshot();
+    setDoc(d => {
+      if (!d) return d;
+      const changedName = d.sheets[d.active].name;
+      const sheets = d.sheets.map((s, index) => {
+        const shaped = index === d.active ? reshape(s) : s;
+        let touched = false;
+        const grid = shaped.grid.map(row => row.map(cell => {
+          const next = rewriteCellValue(cell, change, s.name, changedName);
+          if (next !== cell) touched = true;
+          return next;
+        }));
+        return touched ? { ...shaped, grid } : shaped;
+      });
+      return { ...d, sheets };
+    });
+  };
+
+  const insertRowAt = (i: number) => restructure({ axis: 'row', index: i, delta: 1 }, s => ({
     ...s,
     grid: normalizeGrid((() => { const g = s.grid.map(r => r.slice()); g.splice(i, 0, Array(cols).fill('')); return g; })()),
     formats: remapFormats(s.formats, (r, c) => ({ r: r >= i ? r + 1 : r, c })),
   }));
-  const insertColAt = (i: number) => updateSheet(s => ({
+  const insertColAt = (i: number) => restructure({ axis: 'col', index: i, delta: 1 }, s => ({
     ...s,
     grid: normalizeGrid(s.grid.map(r => { const nr = r.slice(); nr.splice(i, 0, ''); return nr; })),
     formats: remapFormats(s.formats, (r, c) => ({ r, c: c >= i ? c + 1 : c })),
@@ -1520,12 +1314,12 @@ function Editor({ path }: { path: string }) {
   }));
   const deleteRow = (i: number) => {
     if (rows <= 1) return;
-    updateSheet(s => ({ ...s, grid: normalizeGrid(s.grid.filter((_, r) => r !== i)), formats: remapFormats(s.formats, (r, c) => r === i ? null : { r: r > i ? r - 1 : r, c }) }));
+    restructure({ axis: 'row', index: i, delta: -1 }, s => ({ ...s, grid: normalizeGrid(s.grid.filter((_, r) => r !== i)), formats: remapFormats(s.formats, (r, c) => r === i ? null : { r: r > i ? r - 1 : r, c }) }));
     setSel(sv => ({ ...sv, r: Math.min(sv.r, rows - 2) })); setAnchor(a => ({ ...a, r: Math.min(a.r, rows - 2) }));
   };
   const deleteCol = (i: number) => {
     if (cols <= 1) return;
-    updateSheet(s => ({
+    restructure({ axis: 'col', index: i, delta: -1 }, s => ({
       ...s,
       grid: normalizeGrid(s.grid.map(r => r.filter((_, c) => c !== i))),
       formats: remapFormats(s.formats, (r, c) => c === i ? null : { r, c: c > i ? c - 1 : c }),
@@ -1557,7 +1351,7 @@ function Editor({ path }: { path: string }) {
       if (av === '') return 1;   // blank sort-key sinks regardless of direction
       if (bv === '') return -1;
       let cmp: number;
-      if (isNumericStr(av) && isNumericStr(bv)) cmp = Number(av) - Number(bv);
+      if (isNumericStr(av) && isNumericStr(bv)) cmp = toNum(av) - toNum(bv);
       else cmp = av.localeCompare(bv);
       return dir === 'asc' ? cmp : -cmp;
     });
@@ -1595,16 +1389,28 @@ function Editor({ path }: { path: string }) {
     clipRef.current = out;
     return out;
   };
-  const copyRange = async () => {
+  const copyRange = async (cut = false) => {
     const out = selectedClipboardData();
-    const copied = await copyText(out.map(r => r.join('\t')).join('\n'));
+    const text = out.map(r => r.join('\t')).join('\n');
+    clipMetaRef.current = { text, r1: range.r1, c1: range.c1, cut };
+    const copied = await copyText(text);
     if (copied) toast(`Copied ${out.length}×${out[0].length}`, 'success');
     else toast('Copy failed', 'error', 'Clipboard access was blocked. The selected cells were not changed.');
     return copied;
   };
-  const pasteData = (data: string[][] | null) => {
+  const pasteData = (data: string[][] | null, fill = false) => {
     if (!data) return;
     if (!data.length || !data[0]?.length) return;
+    // One copied value over a selection fills the whole selection.
+    if (data.length === 1 && data[0].length === 1 && isMulti) {
+      const own = clipMetaRef.current, value = clipRef.current?.[0]?.[0];
+      const relative = fill && own && !own.cut && value !== undefined;
+      setGridFn(g => {
+        for (let r = range.r1; r <= range.r2; r++) for (let c = range.c1; c <= range.c2; c++) g[r][c] = relative ? shiftCellValue(value, r - own.r1, c - own.c1) : data[0][0];
+        return g;
+      });
+      return;
+    }
     setGridFn(g => {
       const needRows = range.r1 + data.length;
       const needCols = range.c1 + data[0].length;
@@ -1616,10 +1422,16 @@ function Editor({ path }: { path: string }) {
     setAnchor({ r: range.r1, c: range.c1 });
     setSel({ r: range.r1 + data.length - 1, c: range.c1 + data[0].length - 1 });
   };
-  const pasteRange = () => pasteData(clipRef.current);
+  const pasteRange = () => {
+    const data = clipRef.current, own = clipMetaRef.current;
+    if (!data || !own || own.cut) return pasteData(data);
+    const dr = range.r1 - own.r1, dc = range.c1 - own.c1;
+    pasteData(data.map(row => row.map(v => shiftCellValue(v, dr, dc))), true);
+  };
   const pasteClipboardText = (text: string) => {
-    try { pasteData(clipboardTextToGrid(text)); }
-    catch { toast('Could not paste cells', 'error', 'The clipboard data has invalid quoting.'); }
+    // The OS clipboard still holding our own copy means an internal paste: use the exact cells, not the lossy text.
+    if (clipRef.current && clipMetaRef.current?.text === text.replace(/\r\n?/g, '\n')) return pasteRange();
+    pasteData(clipboardTextToGrid(text));
   };
   const onGridPaste = (event: React.ClipboardEvent) => {
     if (editing) return;
@@ -1632,8 +1444,18 @@ function Editor({ path }: { path: string }) {
       pasteRange();
     }
   };
+  // Phones paste into the text field, which would squash a copied table into one cell.
+  const onFieldPaste = (event: React.ClipboardEvent) => {
+    event.stopPropagation();
+    const text = event.clipboardData.getData('text/plain').replace(/(\r?\n)+$/, '');
+    if (!/[\t\n]/.test(text)) return;
+    event.preventDefault();
+    if (editing) gridBoxRef.current?.focus({ preventScroll: true });
+    setEditing(false); finishCellEdit();
+    pasteClipboardText(text);
+  };
   const cutRange = async () => {
-    if (await copyRange()) clearRange();
+    if (await copyRange(true)) clearRange();
     else toast('Cut cancelled', 'warning', 'The source cells were kept because copying failed.');
   };
 
@@ -1644,7 +1466,7 @@ function Editor({ path }: { path: string }) {
       for (let c = range.c1; c <= range.c2; c++) {
         const a = g[range.r1]?.[c] ?? '';
         const b = g[range.r1 + 1]?.[c] ?? '';
-        const series = range.r2 > range.r1 + 1 && isNumericStr(a) && isNumericStr(b) && a[0] !== '=' && b[0] !== '=';
+        const series = range.r2 > range.r1 + 1 && isPlainNumber(a) && isPlainNumber(b);
         const step = series ? Number(b) - Number(a) : 0;
         for (let r = range.r1 + (series ? 2 : 1); r <= range.r2; r++) {
           if (!g[r]) continue;
@@ -1662,7 +1484,7 @@ function Editor({ path }: { path: string }) {
         if (!g[r]) continue;
         const a = g[r][range.c1] ?? '';
         const b = g[r][range.c1 + 1] ?? '';
-        const series = range.c2 > range.c1 + 1 && isNumericStr(a) && isNumericStr(b) && a[0] !== '=' && b[0] !== '=';
+        const series = range.c2 > range.c1 + 1 && isPlainNumber(a) && isPlainNumber(b);
         const step = series ? Number(b) - Number(a) : 0;
         for (let c = range.c1 + (series ? 2 : 1); c <= range.c2; c++) {
           g[r][c] = series ? fmtNumber(Number(a) + step * (c - range.c1)) : shiftCellValue(a, 0, c - range.c1);
@@ -1680,7 +1502,7 @@ function Editor({ path }: { path: string }) {
   // ---- keyboard ----
   const onGridKey = (e: React.KeyboardEvent) => {
     if (editing) return;
-    const mod = e.ctrlKey || e.metaKey;
+    const mod = (e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph'); // AltGr types € on a Windows keyboard
     const key = e.key;
     if (mod && (key === 'z' || key === 'Z')) { e.preventDefault(); e.shiftKey ? redoSheet() : undoSheet(); return; }
     if (mod && (key === 'y' || key === 'Y')) { e.preventDefault(); redoSheet(); return; }
@@ -1701,7 +1523,7 @@ function Editor({ path }: { path: string }) {
     else if (key === 'Enter') { e.preventDefault(); selectCell(Math.min(rows - 1, r + 1), c, false); }
     else if (key === 'Tab') { e.preventDefault(); selectCell(r, Math.min(cols - 1, c + 1), false); }
     else if (key === 'Delete' || key === 'Backspace') { e.preventDefault(); clearRange(); }
-    else if (key === 'F2') { e.preventDefault(); beginCellEdit(); setEditing(true); }
+    else if (key === 'F2') { e.preventDefault(); setEditing(true); }
     else if (key === 'Escape') { setAnchor({ r, c }); }
     // Start editing seeded with the typed char. preventDefault stops the browser
     // from ALSO inserting that same char into the edit input once it focuses
@@ -1787,7 +1609,7 @@ function Editor({ path }: { path: string }) {
     for (let r = range.r1; r <= range.r2; r++) for (let c = range.c1; c <= range.c2; c++) {
       const v = computedVal(grid, r, c);
       if (typeof v === 'number') nums.push(v);
-      else if (typeof v === 'string' && isNumericStr(v)) nums.push(Number(v));
+      else if (typeof v === 'string' && isNumericStr(v)) nums.push(toNum(v));
     }
     if (nums.length < 1) return null;
     const sum = nums.reduce((a, b) => a + b, 0);
@@ -1796,25 +1618,59 @@ function Editor({ path }: { path: string }) {
   })();
 
   // ---- sheet tabs ----
+  const sameSheetName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const retargetSheetRefs = (sheets: SheetData[], oldName: string, newName: string | null) => sheets.map(s => {
+    let touched = false;
+    const grid = s.grid.map(row => row.map(cell => {
+      const next = renameSheetInCellValue(cell, oldName, newName);
+      if (next !== cell) touched = true;
+      return next;
+    }));
+    return touched ? { ...s, grid } : s;
+  });
   const addSheet = () => {
     recordHistorySnapshot();
-    setDoc(d => { if (!d) return d; const sheets = [...d.sheets, { name: `Sheet ${d.sheets.length + 1}`, grid: normalizeGrid(null), formats: {} }]; return { sheets, active: sheets.length - 1 }; });
+    setDoc(d => { if (!d) return d; let n = d.sheets.length + 1; while (d.sheets.some(s => sameSheetName(s.name, `Sheet ${n}`))) n++; const sheets = [...d.sheets, { name: `Sheet ${n}`, grid: normalizeGrid(null), formats: {} }]; return { ...d, sheets, active: sheets.length - 1 }; });
   };
   const switchSheet = (i: number) => { finishCellEdit(); setDoc(d => d ? { ...d, active: i } : d); setSel({ r: 0, c: 0 }); setAnchor({ r: 0, c: 0 }); setEditing(false); };
+  // The tab's rename input unmounts, leaving focus on <body> where Ctrl+Z never reaches the grid's key handler.
+  // Only when focus was really lost — never steal it from a field the user clicked to end the rename.
+  const focusGrid = () => setTimeout(() => {
+    if (!document.activeElement || document.activeElement === document.body) gridBoxRef.current?.focus({ preventScroll: true });
+  }, 0);
   const renameSheet = (i: number, name: string) => {
+    // A blur without a change must not push a no-op undo step (it made Ctrl+Z look broken).
+    const before = docRef.current?.sheets[i]?.name;
+    if (before == null || !name || name === before) { focusGrid(); return; }
     recordHistorySnapshot();
-    setDoc(d => { if (!d) return d; const sheets = d.sheets.slice(); sheets[i] = { ...sheets[i], name: name || sheets[i].name }; return { ...d, sheets }; });
+    focusGrid();
+    setDoc(d => {
+      if (!d) return d;
+      const oldName = d.sheets[i].name;
+      const sheets = d.sheets.slice(); sheets[i] = { ...sheets[i], name: name || oldName };
+      // References resolve to the FIRST sheet with a name, so a shadowed duplicate has none to carry along.
+      const referenced = d.sheets.findIndex(s => sameSheetName(s.name, oldName)) === i;
+      return { ...d, sheets: referenced && sheets[i].name !== oldName ? retargetSheetRefs(sheets, oldName, sheets[i].name) : sheets };
+    });
   };
   const deleteSheet = (i: number) => {
+    if ((docRef.current?.sheets.length ?? 0) <= 1) return;
     recordHistorySnapshot();
-    setDoc(d => { if (!d || d.sheets.length <= 1) return d; const sheets = d.sheets.filter((_, x) => x !== i); return { sheets, active: Math.min(d.active, sheets.length - 1) }; });
+    focusGrid();
+    setDoc(d => {
+      if (!d || d.sheets.length <= 1) return d;
+      const gone = d.sheets[i].name;
+      const sheets = d.sheets.filter((_, x) => x !== i);
+      // Formulas that pointed at the deleted sheet must say so (#REF!) instead of silently adopting a later sheet of that name.
+      return { ...d, sheets: sheets.some(s => sameSheetName(s.name, gone)) ? sheets : retargetSheetRefs(sheets, gone, null), active: Math.min(d.active, sheets.length - 1) };
+    });
   };
 
   // ---- shared AI panel body ----
   const aiBody = (
     <>
       {!aiAvailable && (
-        <div className="px-4 py-2.5 bg-accent-amber/10 border-b border-accent-amber/20 text-xs text-amber-200 flex items-center gap-2 shrink-0">
+        <div className="px-4 py-2.5 bg-accent-amber/10 border-b border-accent-amber/20 text-xs text-accent-amber flex items-center gap-2 shrink-0">
           <Icon.Warning size={13} /> AI service is offline — results may be unavailable.
         </div>
       )}
@@ -1822,7 +1678,7 @@ function Editor({ path }: { path: string }) {
         {AI_ACTIONS.map(a => (
           <button key={a.key} onClick={() => runAi(a.key, a.label)} disabled={!!aiBusy}
             className={cx('flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-left transition-colors border border-white/[0.05]',
-              aiBusy === a.key ? 'bg-brand-500/20 text-brand-200' : 'bg-white/[0.03] text-slate-300 hover:bg-white/[0.07] hover:text-white',
+              aiBusy === a.key ? 'bg-ink-700 text-brand-400' : 'bg-white/[0.03] text-slate-300 hover:bg-ink-700 hover:text-white',
               aiBusy && aiBusy !== a.key && 'opacity-40')}>
             {aiBusy === a.key ? <Spinner size={13} /> : <span className="text-brand-400 shrink-0">{a.icon}</span>}
             <span className="truncate">{a.label}</span>
@@ -1853,7 +1709,7 @@ function Editor({ path }: { path: string }) {
   const ToolbarBtn = ({ onClick, title, children, disabled, active }: { onClick: () => void; title: string; children: React.ReactNode; disabled?: boolean; active?: boolean }) => (
     <button onClick={onClick} disabled={disabled} title={title}
       className={cx('h-8 px-2.5 rounded-lg disabled:opacity-30 disabled:hover:bg-transparent transition-colors flex items-center gap-1.5 text-sm whitespace-nowrap',
-        active ? 'bg-brand-500/20 text-brand-200' : 'text-slate-300 hover:bg-white/[0.07] hover:text-white')}>
+        active ? 'control-on bg-ink-700' : 'text-slate-300 hover:bg-white/[0.07] hover:text-white')}>
       {children}
     </button>
   );
@@ -1889,10 +1745,10 @@ function Editor({ path }: { path: string }) {
           </button>
           <button className="icon-btn hidden sm:grid" onClick={() => setChartOpen(true)} title="Insert chart"><Icon.Dashboard size={17} /></button>
           {!isCsv && <button className="icon-btn hidden sm:grid" onClick={() => setHistOpen(true)} title="Version history"><Icon.Clock size={17} /></button>}
-          <button className={cx('btn-secondary', (aiOpen || mobileAi) && '!bg-brand-500/20 !text-brand-200 !border-brand-500/30')} onClick={() => { setAiOpen(o => !o); setMobileAi(m => !m); }}>
+          <button className={cx('btn-secondary', (aiOpen || mobileAi) && 'control-on')} onClick={() => { setAiOpen(o => !o); setMobileAi(m => !m); }} aria-label="AI assistant">
             <Icon.Sparkles size={16} /> <span className="hidden sm:inline">AI</span>
           </button>
-          <Menu trigger={<button className="icon-btn"><Icon.More size={18} /></button>} items={[
+          <Menu trigger={<button className="icon-btn" aria-label="More actions" title="More"><Icon.More size={18} /></button>} items={[
             { label: offlineCopy ? 'Remove offline copy' : 'Make available offline', icon: offlineCopy ? <Icon.Close size={15} /> : <Icon.Download size={15} />, onClick: () => void toggleEditorOffline() },
             { label: 'Export as Excel (.xlsx)', icon: <Icon.Download size={15} />, onClick: () => void exportAs('xlsx') },
             { label: 'Export as OpenDocument (.ods)', icon: <Icon.Download size={15} />, onClick: () => void exportAs('ods') },
@@ -1942,7 +1798,7 @@ function Editor({ path }: { path: string }) {
         <div className="flex items-center gap-1 px-1">
           {BG_SWATCHES.map(sw => (
             <button key={sw.label} onClick={() => setBg(sw.value)} title={sw.label}
-              className={cx('w-6 h-6 rounded-md border transition-transform hover:scale-110', selFmt.bg === (sw.value || undefined) ? 'border-white ring-1 ring-white' : 'border-white/15')}
+              className={cx('w-6 h-6 rounded-md border transition-transform hover:scale-110', selFmt.bg === (sw.value || undefined) ? 'border-white ring-1 ring-white' : 'border-edge')}
               style={{ background: sw.value || 'transparent' }}>
               {!sw.value && <Icon.Close size={12} className="text-slate-400 mx-auto" />}
             </button>
@@ -1963,24 +1819,30 @@ function Editor({ path }: { path: string }) {
           <span className="text-sm font-mono font-semibold text-brand-300">{isMulti ? `${colName(range.c1)}${range.r1 + 1}:${colName(range.c2)}${range.r2 + 1}` : selRef}</span>
         </div>
         <div className="glass-strong rounded-lg flex-1 flex items-center gap-2 px-3 min-w-0">
-          <Icon.Bolt size={15} className={cx('shrink-0', typeof selRaw === 'string' && selRaw[0] === '=' ? 'text-accent-amber' : 'text-slate-600')} />
+          <Icon.Bolt size={15} className={cx('shrink-0', typeof selRaw === 'string' && selRaw[0] === '=' ? 'text-accent-amber' : 'text-slate-500')} />
           <input
             aria-label={`Formula or value for ${selRef}`}
             className="flex-1 min-w-0 bg-transparent outline-none text-sm text-white font-mono py-2"
             value={selRaw}
             placeholder="Enter a value or =SUM(A1:A5)"
-            onFocus={beginCellEdit}
+            ref={barRef}
+            autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false}
             onBlur={finishCellEdit}
-            onChange={e => setCell(sel.r, sel.c, e.target.value, false)}
-            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); finishCellEdit(); selectCell(Math.min(rows - 1, sel.r + 1), sel.c, false); } }}
+            onPaste={onFieldPaste}
+            onChange={e => { beginCellEdit(); setCell(sel.r, sel.c, e.target.value, false); }}
+            onKeyDown={e => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter') { e.preventDefault(); commitDown(sel.r, sel.c); }
+              else if (e.key === 'Escape') { e.preventDefault(); cancelCellEdit(); gridBoxRef.current?.focus({ preventScroll: true }); }
+            }}
           />
         </div>
       </div>
 
       {/* Grid + AI panel */}
       <div className="flex gap-4 flex-1 min-h-0">
-        <div className="card !rounded-xl flex-1 min-w-0 overflow-auto outline-none" tabIndex={0} onKeyDown={onGridKey} onPaste={onGridPaste}>
-          <table className="border-collapse text-sm select-none" style={{ tableLayout: 'fixed' }}>
+        <div className="card !rounded-xl flex-1 min-w-0 overflow-auto outline-none" tabIndex={0} ref={gridBoxRef} onKeyDown={onGridKey} onPaste={onGridPaste}>
+          <table className="border-collapse text-sm select-none" style={{ tableLayout: 'fixed', width: colLeft(cols) }}>
             <colgroup>
               <col style={{ width: 48 }} />
               {Array.from({ length: cols }).map((_, c) => <col key={c} style={{ width: colW(c) }} />)}
@@ -1994,7 +1856,7 @@ function Editor({ path }: { path: string }) {
                     style={c < freezeCols ? { position: 'sticky', left: colLeft(c), zIndex: 30 } : undefined}
                     className={cx('sticky top-0 z-20 h-8 px-2 text-center text-xs font-semibold border-r border-b border-white/[0.08] cursor-pointer transition-colors relative select-none',
                       c === freezeCols - 1 && 'border-r-2 !border-r-white/25',
-                      c >= range.c1 && c <= range.c2 ? 'bg-brand-500/25 text-brand-200' : 'bg-ink-850 text-slate-400 hover:bg-white/[0.05]')}>
+                      c >= range.c1 && c <= range.c2 ? 'bg-ink-600 text-brand-300' : 'bg-ink-850 text-slate-400 hover:bg-ink-700')}>
                     {colName(c)}
                     <span onMouseDown={e => { e.preventDefault(); e.stopPropagation(); resizeRef.current = { c, startX: e.clientX, startW: colW(c) }; }}
                       className="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-brand-500/60" />
@@ -2009,7 +1871,7 @@ function Editor({ path }: { path: string }) {
                     style={r < freezeRows ? { position: 'sticky', top: rowTop(r), zIndex: 22 } : undefined}
                     className={cx('sticky left-0 z-10 h-8 text-center text-xs font-semibold border-r border-b border-white/[0.08] cursor-pointer transition-colors',
                       r === freezeRows - 1 && 'border-b-2 !border-b-white/25',
-                      r >= range.r1 && r <= range.r2 ? 'bg-brand-500/25 text-brand-200' : 'bg-ink-850 text-slate-500 group-hover/row:bg-white/[0.04]')}>
+                      r >= range.r1 && r <= range.r2 ? 'bg-ink-600 text-brand-300' : 'bg-ink-850 text-slate-500 group-hover/row:bg-ink-700')}>
                     {r + 1}
                   </td>
                   {row.map((cell, c) => {
@@ -2018,8 +1880,8 @@ function Editor({ path }: { path: string }) {
                     const f = formats[fkey(r, c)] || {};
                     const isFormula = typeof cell === 'string' && cell[0] === '=';
                     const disp = cellDisplay(grid, r, c, f.num);
-                    const isErr = disp === '#ERR!' || disp === '#CIRC!' || disp === '#DIV/0!';
-                    const strippedNum = disp.replace(/[$,%\s]/g, '');
+                    const isErr = isErrorVal(disp);
+                    const strippedNum = disp.replace(/[$€£,%\s]/g, '');
                     const rightAlign = f.align ? f.align === 'right' : (!isErr && strippedNum !== '' && !isNaN(Number(strippedNum)));
                     const alignCls = f.align === 'center' ? 'text-center' : f.align === 'left' ? 'text-left' : rightAlign ? 'text-right tabular-nums' : 'text-left';
                     const activeCell = inRange(r, c);
@@ -2030,11 +1892,11 @@ function Editor({ path }: { path: string }) {
                     if (frozenC || frozenR) { cellStyle.zIndex = frozenC && frozenR ? 18 : frozenC ? 16 : 14; if (!f.bg) cellStyle.background = FROZEN_BG; }
                     return (
                       <td key={c}
-                        onMouseDown={e => { if (e.shiftKey) { setSel({ r, c }); } else { setAnchor({ r, c }); setSel({ r, c }); selectingRef.current = true; } setEditing(false); finishCellEdit(); }}
+                        onMouseDown={e => { if (isEditingCell) return; if (insertCellRef(r, c)) { e.preventDefault(); return; } if (e.shiftKey) { setSel({ r, c }); } else { setAnchor({ r, c }); setSel({ r, c }); selectingRef.current = true; } setEditing(false); finishCellEdit(); }}
                         onMouseEnter={() => { if (selectingRef.current) setSel({ r, c }); }}
-                        onDoubleClick={() => { setAnchor({ r, c }); setSel({ r, c }); beginCellEdit(); setEditing(true); }}
+                        onDoubleClick={() => { setAnchor({ r, c }); setSel({ r, c }); setEditing(true); }}
                         style={cellStyle}
-                        className={cx('h-8 border-r border-b border-white/[0.06] px-2 relative cursor-cell transition-colors align-middle',
+                        className={cx('h-8 border-r border-b border-white/[0.06] px-2 py-0 relative cursor-cell transition-colors align-middle',
                           f.bold && 'font-semibold',
                           !f.bg && !frozenC && !frozenR && (activeCell ? 'bg-brand-500/[0.10]' : 'hover:bg-white/[0.03]'),
                           frozenC && c === freezeCols - 1 && 'border-r-2 !border-r-white/25',
@@ -2047,15 +1909,22 @@ function Editor({ path }: { path: string }) {
                           <input ref={editInputRef}
                             className="absolute inset-0 w-full h-full bg-ink-900 text-white px-2 outline-none border-2 border-brand-500 z-10 font-mono text-sm"
                             value={cell}
-                            onChange={e => setCell(r, c, e.target.value, false)}
+                            autoCapitalize="off" autoComplete="off" spellCheck={false}
+                            onPaste={onFieldPaste}
+                            onChange={e => { beginCellEdit(); setCell(r, c, e.target.value, false); }}
                             onBlur={() => { setEditing(false); finishCellEdit(); }}
                             onKeyDown={e => {
-                              if (e.key === 'Enter') { e.preventDefault(); setEditing(false); finishCellEdit(); selectCell(Math.min(rows - 1, r + 1), c, false); }
-                              else if (e.key === 'Tab') { e.preventDefault(); setEditing(false); finishCellEdit(); selectCell(r, Math.min(cols - 1, c + 1), false); }
-                              else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); finishCellEdit(); }
+                              if (e.nativeEvent.isComposing) return;
+                              if (e.key === 'Enter') { e.preventDefault(); commitDown(r, c); }
+                              else if (e.key === 'Tab') { e.preventDefault(); selectCell(r, Math.min(cols - 1, c + 1), false); }
+                              else if (e.key === 'Escape') { e.preventDefault(); cancelCellEdit(); }
+                              else return;
+                              // The field disappears; without this the next keystroke goes nowhere.
+                              e.stopPropagation();
+                              gridBoxRef.current?.focus({ preventScroll: true });
                             }} />
                         ) : (
-                          <span className={cx('block truncate leading-8', alignCls)}>{disp}</span>
+                          <span className={cx('block truncate leading-[31px]', alignCls)}>{disp}</span>
                         )}
                       </td>
                     );
@@ -2075,10 +1944,10 @@ function Editor({ path }: { path: string }) {
           <div className="w-[320px] shrink-0 card !rounded-xl hidden md:flex flex-col animate-scale-in overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.06] shrink-0">
               <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-brand-500 to-accent-purple grid place-items-center text-white"><Icon.Sparkles size={15} /></div>
+                <div className="w-7 h-7 rounded-lg bg-brand-500 grid place-items-center text-ink-950"><Icon.Sparkles size={15} /></div>
                 <h3 className="font-semibold text-white text-sm">AI Assistant</h3>
               </div>
-              <button className="icon-btn !w-7 !h-7" onClick={() => setAiOpen(false)}><Icon.Close size={15} /></button>
+              <button className="icon-btn !w-7 !h-7" onClick={() => setAiOpen(false)} aria-label="Close AI panel"><Icon.Close size={15} /></button>
             </div>
             {aiBody}
           </div>
@@ -2113,14 +1982,14 @@ function Editor({ path }: { path: string }) {
       {/* mobile AI bottom sheet */}
       {mobileAi && (
         <div className="md:hidden fixed inset-0 z-40 flex flex-col justify-end animate-fade-in" onClick={() => setMobileAi(false)}>
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+          <div className="absolute inset-0 bg-ink-950/80" />
           <div className="relative glass-strong rounded-t-2xl flex flex-col max-h-[85vh] animate-scale-in" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.06] shrink-0">
               <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-brand-500 to-accent-purple grid place-items-center text-white"><Icon.Sparkles size={15} /></div>
+                <div className="w-7 h-7 rounded-lg bg-brand-500 grid place-items-center text-ink-950"><Icon.Sparkles size={15} /></div>
                 <h3 className="font-semibold text-white text-sm">AI Assistant</h3>
               </div>
-              <button className="icon-btn !w-8 !h-8" onClick={() => setMobileAi(false)}><Icon.Close size={16} /></button>
+              <button className="icon-btn !w-8 !h-8" onClick={() => setMobileAi(false)} aria-label="Close AI assistant"><Icon.Close size={16} /></button>
             </div>
             {aiBody}
           </div>
@@ -2165,7 +2034,7 @@ function SheetTab({ name, active, onClick, onRename, onDelete, disabled }: { nam
   useEffect(() => setVal(name), [name]);
   return (
     <div className={cx('shrink-0 flex items-center gap-1 pl-3 pr-1.5 h-8 rounded-t-lg border-t border-x text-xs font-medium cursor-pointer transition-colors',
-      active ? 'bg-ink-850 border-white/[0.10] text-white' : 'bg-white/[0.02] border-transparent text-slate-400 hover:text-white hover:bg-white/[0.05]')}
+      active ? 'bg-ink-700 border-ink-500 text-white' : 'bg-white/[0.02] border-transparent text-slate-400 hover:text-white hover:bg-white/[0.05]')}
       onClick={onClick} onDoubleClick={() => !disabled && setEditing(true)}>
       {editing ? (
         <input autoFocus value={val} onChange={e => setVal(e.target.value)} onBlur={() => { setEditing(false); onRename(val.trim()); }}
@@ -2173,7 +2042,7 @@ function SheetTab({ name, active, onClick, onRename, onDelete, disabled }: { nam
           className="bg-transparent outline-none text-white w-20" onClick={e => e.stopPropagation()} />
       ) : <span className="max-w-[120px] truncate">{name}</span>}
       {active && onDelete && !editing && (
-        <button onClick={e => { e.stopPropagation(); onDelete(); }} className="w-5 h-5 grid place-items-center rounded hover:bg-white/10 text-slate-500 hover:text-accent-red"><Icon.Close size={12} /></button>
+        <button onClick={e => { e.stopPropagation(); onDelete(); }} aria-label={`Delete sheet ${name}`} title="Delete sheet" className="w-5 h-5 grid place-items-center rounded hover:bg-white/10 text-slate-500 hover:text-accent-red"><Icon.Close size={12} /></button>
       )}
     </div>
   );
@@ -2201,11 +2070,11 @@ function ChartModal({ open, onClose, grid, range }: { open: boolean; onClose: ()
     if (r1 === r2 && c1 === c2) return { error: 'Select a range of at least two cells to chart.' } as any;
     // detect header row
     let headerRow = false;
-    for (let c = c1; c <= c2; c++) { const v = cellDisplay(grid, r1, c); if (v !== '' && isNaN(Number(v))) { headerRow = true; break; } }
+    for (let c = c1; c <= c2; c++) { const v = cellDisplay(grid, r1, c); if (v !== '' && !isNumericStr(v)) { headerRow = true; break; } }
     // detect label column
     let labelCol = -1;
     let nonNum = 0, total = 0;
-    for (let r = r1 + (headerRow ? 1 : 0); r <= r2; r++) { const v = cellDisplay(grid, r, c1); if (v !== '') { total++; if (isNaN(Number(v))) nonNum++; } }
+    for (let r = r1 + (headerRow ? 1 : 0); r <= r2; r++) { const v = cellDisplay(grid, r, c1); if (v !== '') { total++; if (!isNumericStr(v)) nonNum++; } }
     if (total && nonNum >= total / 2) labelCol = c1;
     const dataC1 = labelCol === c1 ? c1 + 1 : c1;
     const dataR1 = headerRow ? r1 + 1 : r1;
@@ -2215,7 +2084,7 @@ function ChartModal({ open, onClose, grid, range }: { open: boolean; onClose: ()
     for (let c = dataC1; c <= c2; c++) {
       const name = headerRow ? (cellDisplay(grid, r1, c) || colName(c)) : colName(c);
       const values: number[] = [];
-      for (let r = dataR1; r <= r2; r++) { const v = computedVal(grid, r, c); values.push(typeof v === 'number' ? v : Number(v) || 0); }
+      for (let r = dataR1; r <= r2; r++) { const v = computedVal(grid, r, c); values.push(toNum(v)); }
       series.push({ name, color: CHART_COLORS[ci % CHART_COLORS.length], values }); ci++;
     }
     const labels: string[] = [];
@@ -2231,8 +2100,8 @@ function ChartModal({ open, onClose, grid, range }: { open: boolean; onClose: ()
       ) : data ? (
         <>
           <div className="flex items-center gap-2 mb-4">
-            <button className={cx('btn-ghost !py-1.5 !px-3 text-sm', type === 'bar' && '!bg-brand-500/20 !text-brand-200')} onClick={() => setType('bar')}>Bar</button>
-            <button className={cx('btn-ghost !py-1.5 !px-3 text-sm', type === 'line' && '!bg-brand-500/20 !text-brand-200')} onClick={() => setType('line')}>Line</button>
+            <button className={cx('btn-ghost !py-1.5 !px-3 text-sm', type === 'bar' && '!bg-white !text-ink-950')} onClick={() => setType('bar')}>Bar</button>
+            <button className={cx('btn-ghost !py-1.5 !px-3 text-sm', type === 'line' && '!bg-white !text-ink-950')} onClick={() => setType('line')}>Line</button>
           </div>
           <div className="overflow-x-auto"><ChartSvg labels={data.labels} series={data.series} type={type} /></div>
           <div className="flex flex-wrap gap-3 mt-3">

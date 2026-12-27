@@ -30,6 +30,14 @@ export function validateAiMode(value: unknown, fallback: ValidAiMode = 'local_on
   return mode;
 }
 
+// Least to most permissive. An administrator's ceiling (users.ai_mode_max) caps
+// what a member may pick for themselves; no ceiling means no cap.
+const AI_MODE_ORDER: ValidAiMode[] = ['disabled', 'local_only', 'ask_before_send', 'external_allowed'];
+export function aiModeWithin(mode: ValidAiMode, ceiling: unknown): boolean {
+  const limit = AI_MODE_ORDER.indexOf(ceiling as ValidAiMode);
+  return limit < 0 || AI_MODE_ORDER.indexOf(mode) <= limit;
+}
+
 export function validateRole(value: unknown, fallback: 'admin' | 'user' = 'user'): 'admin' | 'user' {
   if (value === undefined || value === null || value === '') return fallback;
   if (value !== 'admin' && value !== 'user') throw new Error('role_invalid');
@@ -39,8 +47,10 @@ export function validateRole(value: unknown, fallback: 'admin' | 'user' = 'user'
 export function validateQuota(value: unknown): number | null {
   if (value === undefined || value === null || value === '') return null;
   const quota = Number(value);
-  if (!Number.isSafeInteger(quota) || quota < 0) throw new Error('storage_quota_invalid');
-  return quota || null;
+  // 0 used to mean "unlimited", which let a rounded-down form value silently
+  // remove a quota. Unlimited is null/blank only.
+  if (!Number.isSafeInteger(quota) || quota <= 0) throw new Error('storage_quota_invalid');
+  return quota;
 }
 
 export function validateMaxUploadMb(value: unknown): number {

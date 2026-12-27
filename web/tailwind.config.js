@@ -4,34 +4,57 @@ export default {
   theme: {
     extend: {
       colors: {
-        // Aerie design tokens (dark-first, native feel)
+        // Aerie design tokens, "Attic vase": black glaze, fired clay and bone.
+        // Text on clay (brand-400 to brand-600) is always ink-950, never white.
         ink: {
-          950: '#0a0a0f',
-          900: '#0f0f16',
-          850: '#14141d',
-          800: '#1a1a25',
-          700: '#242433',
-          600: '#2f2f42',
-          500: '#3d3d54',
+          950: '#13100E', // page
+          900: '#181411',
+          850: '#1D1815', // panels
+          800: '#241D19',
+          700: '#2A221D', // hover, empty artwork
+          600: '#3B3029', // dividers
+          500: '#54463C',
         },
         brand: {
-          50: '#eef2ff', 100: '#e0e7ff', 200: '#c7d2fe', 300: '#a5b4fc',
-          400: '#818cf8', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca',
-          800: '#3730a3', 900: '#312e81',
+          50: '#FCF1EA', 100: '#F9E0D2', 200: '#F4C6AD', 300: '#F0AC88',
+          400: '#EC8E60', 500: '#DE7A4A', 600: '#DE7A4A', 700: '#C96838',
+          800: '#8E4B2D', 900: '#5A3120',
+        },
+        // White is bone, so text-white, bg-white/10 and the like turn warm everywhere.
+        // `paper` is real white, for documents and QR codes.
+        white: '#F3EADB',
+        paper: '#FFFFFF',
+        // Outline of a control that has to be seen: 4:1 on a panel.
+        edge: '#8A7565',
+        // Text greys: 200 to 600 all reach 4.5:1 on page, panel and hover.
+        slate: {
+          50: '#FBF7F0', 100: '#F3EADB', 200: '#E4D9C9', 300: '#D9CCBC', 400: '#B8A898',
+          500: '#A3927F', 600: '#998774', 700: '#54463C', 800: '#2A221D', 900: '#1D1815',
         },
         accent: {
-          pink: '#ec4899', cyan: '#22d3ee', amber: '#f59e0b',
-          green: '#10b981', red: '#ef4444', purple: '#a855f7',
+          green: '#A9C77A', amber: '#F2CF5B', red: '#FF7A9A',
+          pink: '#EC8E60', cyan: '#8FC1B5', purple: '#EC8E60',
         },
+      },
+      borderColor: {
+        // Bone at 6 to 10% would all but vanish on the warm black. Lift the faint
+        // steps to the divider tone (#3B3029) and leave the strong ones alone.
+        white: ({ opacityValue }) => opacityValue === undefined || Number.isNaN(Number(opacityValue))
+          ? '#F3EADB' : `rgb(243 234 219 / ${+Math.min(1, 0.09 + 0.91 * Number(opacityValue)).toFixed(3)})`,
       },
       fontFamily: {
         sans: ['Inter', 'SF Pro Display', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+        title: [['Commissioner', 'Inter', 'Segoe UI', 'Roboto', 'sans-serif'], { fontFeatureSettings: 'normal', fontVariationSettings: '"FLAR" 50, "VOLM" 50' }],
+        // The heavier, flared cut: greeting and app name only.
+        display: [['Commissioner', 'Inter', 'Segoe UI', 'Roboto', 'sans-serif'], { fontFeatureSettings: 'normal', fontVariationSettings: '"FLAR" 100, "VOLM" 100' }],
       },
-      borderRadius: { xl: '0.875rem', '2xl': '1.125rem', '3xl': '1.5rem' },
+      // Chips 4 px, controls and artwork 6 px, panels 8 px.
+      borderRadius: { sm: '2px', DEFAULT: '4px', md: '4px', lg: '6px', xl: '6px', '2xl': '8px', '3xl': '8px' },
       boxShadow: {
-        glow: '0 0 0 1px rgba(99,102,241,0.3), 0 8px 32px -8px rgba(99,102,241,0.4)',
-        card: '0 1px 2px rgba(0,0,0,0.3), 0 8px 24px -12px rgba(0,0,0,0.5)',
-        float: '0 20px 60px -15px rgba(0,0,0,0.7)',
+        // Surfaces are flat; only what floats above the page casts a shadow.
+        glow: 'none',
+        card: 'none',
+        float: '0 20px 60px -15px rgba(0,0,0,0.8)',
       },
       backdropBlur: { xs: '2px' },
       keyframes: {

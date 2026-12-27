@@ -182,7 +182,7 @@ async function pdfText(buffer: Buffer): Promise<string> {
         maxTableCells: CONTENT_SEARCH_LIMITS.maxTableCells,
       },
     });
-    return normalizeBody(ast.toText());
+    return normalizeBody(String((await ast.to('text')).value));
   } finally {
     clearTimeout(timeout);
   }

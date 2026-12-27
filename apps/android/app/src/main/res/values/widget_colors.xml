@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fallback (Android 7–11) widget palette: Aerie's dark surface + brand indigo.
+     Android 12+ overrides these with Material You dynamic colours (values-v31,
+     values-night-v31). -->
+<resources>
+    <color name="widget_bg">#FF1D1815</color>
+    <color name="widget_on_bg">#FFF3EADB</color>
+    <color name="widget_on_bg_variant">#FFB8A898</color>
+    <color name="widget_on_bg_disabled">#5CF3EADB</color>
+    <color name="widget_accent">#FFDE7A4A</color>
+    <color name="widget_on_accent">#FF13100E</color>
+    <color name="widget_track">#33FFFFFF</color>
+    <color name="widget_art_placeholder">#FF332A25</color>
+</resources>

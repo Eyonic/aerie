@@ -80,3 +80,12 @@ test('hardened first-run configuration avoids privileged file protocol loading',
   assert.match(config, /Content-Security-Policy/);
   assert.match(config, /default-src 'none'/);
 });
+
+test('copy buttons and unreachable servers are handled by the window', () => {
+  const main = fs.readFileSync(path.resolve(__dirname, '../main.js'), 'utf8');
+  const preload = fs.readFileSync(path.resolve(__dirname, '../preload.js'), 'utf8');
+  assert.equal(main.match(/'clipboard-sanitized-write'/g)?.length, 2);
+  assert.match(main, /on\('did-fail-load'/);
+  assert.match(main, /ipcMain\.handle\('cloudbox:retry', e => \{\s*if \(!isLocalConfigIpc\(e\)\)/);
+  assert.match(preload, /retry: \(\) => ipcRenderer\.invoke\('cloudbox:retry'\)/);
+});

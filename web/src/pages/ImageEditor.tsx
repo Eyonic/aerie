@@ -1,12 +1,16 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
 import { cx, formatRelative } from '../lib/utils';
 import { toast, useAuth } from '../lib/store';
 import { voice } from '../lib/voice';
-import { Spinner, EmptyState, Modal, Badge } from '../components/ui';
+import { Spinner, EmptyState, Modal, Badge, PageHeader, railStyle } from '../components/ui';
+import { TONE } from '../lib/tones';
 import type { FileEntry, GeneratedImage } from '../lib/model';
+import { useBackToClose } from '../lib/back-close';
+import { copyBaseName, cropArea, freeFileName, trimHistory } from '../lib/image-edit';
 import {
   clearImageRecoveryDraft, loadImageRecoveryDraft, saveImageRecoveryDraft, type ImageRecoveryDraft,
 } from '../lib/image-recovery';
@@ -49,6 +53,13 @@ const ADJ0: Adjustments = {
   temperature: 0, tint: 0, hue: 0, sharpen: 0, blur: 0, vignette: 0,
 };
 const HISTORY_CAP = 14;
+// One undo step of a 12 megapixel photo takes about 48 MB, so phones also need a memory limit.
+const HISTORY_BYTES = (((navigator as any).deviceMemory || 4) <= 4 ? 256 : 640) * 1024 * 1024;
+const snapBytes = (s: Snapshot) => s.w * s.h * 4 * s.layers.length;
+/** How full a slider is, for any range. */
+const fillOf = (value: number, min: number, max: number) => railStyle(((value - min) / (max - min)) * 100);
+// The chosen one of two or three buttons, like .chip-on.
+const CHOSEN = '!bg-white !text-ink-950 !border-white';
 const SWATCHES = ['#ffffff', '#000000', '#6366f1', '#ec4899', '#22d3ee', '#f59e0b', '#10b981', '#ef4444'];
 
 // ---------------------------------------------------------------------------
@@ -61,6 +72,16 @@ function newCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
 }
 function parentDir(path: string): string { const i = path.lastIndexOf('/'); return i <= 0 ? '/' : path.slice(0, i); }
+// A ?src= hand-off is an API URL (/api/files/raw?path=%2Fa%2Fcat.png): the
+// image's name lives in its `path` query parameter, not in the URL path.
+function sourceName(url: string): string {
+  try {
+    const inner = new URL(url, window.location.origin).searchParams.get('path');
+    if (inner) return baseName(inner);
+  } catch { /* fall through */ }
+  return baseName(url);
+}
+
 function baseName(path: string): string {
   const clean = path.split('?')[0].replace(/\/$/, '');
   const i = clean.lastIndexOf('/');
@@ -104,7 +125,8 @@ export default function ImageEditor() {
   const accountId = useAuth(state => state.user?.id || 0);
   const path = params.get('path') || '';
   const src = params.get('src') || '';
-  const recoveryKey = path || src;
+  const [uploadKey, setUploadKey] = useState('');
+  const recoveryKey = uploadKey || path || src;
 
   // ---- canvases / refs ----
   const viewRef = useRef<HTMLCanvasElement>(null);      // composited display
@@ -123,6 +145,7 @@ export default function ImageEditor() {
   const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recoveryGenerationRef = useRef(0);
   const recoveryWrittenRef = useRef(false);
+  const pendingRecoveryRef = useRef<(() => void) | null>(null);
 
   const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinch = useRef<{ dist: number; zoom: number; mx: number; my: number; px: number; py: number } | null>(null);
@@ -135,6 +158,7 @@ export default function ImageEditor() {
   // ---- state ----
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [dims, setDims] = useState({ w: 0, h: 0 });
   const [srcName, setSrcName] = useState('untitled');
   const [, forceTick] = useState(0);
@@ -182,9 +206,10 @@ export default function ImageEditor() {
   const [saveDir, setSaveDir] = useState('/Edited');
   const [saving, setSaving] = useState(false);
   const [freeRot, setFreeRot] = useState(0);
+  useBackToClose(!!sheet, () => setSheet(null));
   // On mobile the editor root fills from its live top offset down to the viewport bottom, so
   // the canvas takes the available height instead of leaving dead space above the fixed tool
-  // bar. Measured live so it's correct regardless of the (wrapping) insecure-context banner.
+  // bar. Measured live so it's correct.
   const [mobileH, setMobileH] = useState<number | null>(null);
 
   const dirty = adjDirty(adj);
@@ -232,7 +257,7 @@ export default function ImageEditor() {
 
   const markProjectChanged = () => {
     currentStateIdRef.current = ++nextStateIdRef.current;
-    setProjectVersion(currentStateIdRef.current);
+    setProjectVersion(v => v + 1);
   };
   const markProjectSaved = () => {
     savedStateIdRef.current = currentStateIdRef.current;
@@ -245,7 +270,7 @@ export default function ImageEditor() {
 
   // ---- history ----
   const snapshot = (): Snapshot => ({
-    w: dims.w, h: dims.h, activeId, stateId: currentStateIdRef.current,
+    w: layersRef.current[0]?.canvas.width ?? dims.w, h: layersRef.current[0]?.canvas.height ?? dims.h, activeId, stateId: currentStateIdRef.current,
     layers: layersRef.current.map(L => ({
       id: L.id, name: L.name, visible: L.visible, opacity: L.opacity, blend: L.blend,
       data: L.canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, L.canvas.width, L.canvas.height),
@@ -254,11 +279,17 @@ export default function ImageEditor() {
   const pushHistory = () => {
     try {
       historyRef.current.push(snapshot());
-      if (historyRef.current.length > HISTORY_CAP) historyRef.current.shift();
+      trimHistory(historyRef.current, HISTORY_CAP, HISTORY_BYTES, snapBytes);
       redoRef.current = [];
     } catch { /* tainted */ }
   };
   const restoreSnap = (s: Snapshot) => {
+    const view = viewRef.current;
+    if (view && (view.width !== s.w || view.height !== s.h)) {
+      syncSurfaces(s.w, s.h);
+      setCrop(null);
+      requestAnimationFrame(() => fit(s.w, s.h));
+    }
     layersRef.current = s.layers.map(l => {
       const c = newCanvas(s.w, s.h);
       c.getContext('2d')!.putImageData(l.data, 0, 0);
@@ -270,23 +301,25 @@ export default function ImageEditor() {
     nextStateIdRef.current = Math.max(nextStateIdRef.current, s.stateId);
     setProjectVersion(v => v + 1);
     setAdj(ADJ0);
-    requestAnimationFrame(renderComposite);
     bump();
   };
   const undo = () => {
+    // Slider changes that are not applied yet are the newest step.
+    if (dirty) bakeAdjustments(true);
     if (historyRef.current.length < 1) return;
     redoRef.current.push(snapshot());
     const s = historyRef.current.pop()!;
     restoreSnap(s);
   };
   const redo = () => {
+    if (dirty) return; // a new slider change would be lost
     const s = redoRef.current.pop();
     if (!s) return;
     historyRef.current.push(snapshot());
     restoreSnap(s);
   };
-  const canUndo = historyRef.current.length > 0;
-  const canRedo = redoRef.current.length > 0;
+  const canUndo = dirty || historyRef.current.length > 0;
+  const canRedo = !dirty && redoRef.current.length > 0;
 
   const syncSurfaces = (w: number, h: number) => {
     [maskRef.current, overlayRef.current].forEach(c => { if (c) { c.width = w; c.height = h; } });
@@ -338,20 +371,22 @@ export default function ImageEditor() {
   }, [loaded]);
 
   const loadFromUrl = (url: string, revokeAfter = false) => {
-    setLoading(true);
+    setLoading(true); setLoadFailed(false);
     const img = new Image();
     img.onload = () => { placeImage(img); setLoading(false); setLoaded(true); if (revokeAfter) URL.revokeObjectURL(url); };
-    img.onerror = () => { setLoading(false); if (revokeAfter) URL.revokeObjectURL(url); toast('Could not load image', 'error'); };
+    img.onerror = () => { setLoading(false); setLoadFailed(true); if (revokeAfter) URL.revokeObjectURL(url); toast('Could not open this picture', 'error', 'It may have been moved or deleted, or it is a type this browser cannot show.'); };
     img.src = url;
   };
   const loadFromFile = (file: File) => {
     if (!file.type.startsWith('image/')) { toast('Please choose an image file', 'warning'); return; }
     const url = URL.createObjectURL(file);
     setSrcName(stripExt(file.name) || 'image');
+    setUploadKey(`upload:${file.name}:${file.size}`);
     loadFromUrl(url, true);
   };
   const loadExternal = async (url: string) => {
     setLoading(true);
+    setSrcName(stripExt(sourceName(url)) || 'photo');
     // Same-origin API paths (e.g. /api/images/file/...) are token-protected — attach it.
     const authed = url.startsWith('/') ? api.url(url) : url;
     try {
@@ -359,15 +394,14 @@ export default function ImageEditor() {
       if (!res.ok) throw new Error(String(res.status));
       const blob = await res.blob();
       const obj = URL.createObjectURL(blob);
-      setSrcName(stripExt(baseName(url)) || 'photo');
       loadFromUrl(obj, true);
     } catch {
-      setSrcName(stripExt(baseName(url)) || 'photo');
       loadFromUrl(authed, false);
     }
   };
 
   useEffect(() => {
+    setUploadKey(''); setLoadFailed(false);
     if (path) { setSrcName(stripExt(baseName(path)) || 'image'); loadFromUrl(api.files.rawUrl(path)); }
     else if (src) { loadExternal(src); }
     else { setLoaded(false); }
@@ -383,9 +417,9 @@ export default function ImageEditor() {
   }, []);
 
   useEffect(() => {
-    if (path || src || loaded) return;
+    if (loaded || ((path || src) && !loadFailed)) return;
     api.files.recent(60).then(list => setRecentImgs(list.filter(f => f.kind === 'image'))).catch(() => setRecentImgs([]));
-  }, [path, src, loaded]);
+  }, [path, src, loaded, loadFailed]);
 
   // Persist a flattened PNG after edits settle. The working layer history stays
   // in memory; the recovery copy's purpose is to prevent total loss after a
@@ -393,6 +427,7 @@ export default function ImageEditor() {
   useEffect(() => {
     const generation = ++recoveryGenerationRef.current;
     if (recoveryTimerRef.current) clearTimeout(recoveryTimerRef.current);
+    pendingRecoveryRef.current = null;
     if (!accountId || !recoveryKey || !loaded) return;
     if (!projectDirty) {
       setRecoveryState('idle');
@@ -403,7 +438,8 @@ export default function ImageEditor() {
       return;
     }
     setRecoveryState('saving');
-    recoveryTimerRef.current = setTimeout(() => {
+    const write = () => {
+      pendingRecoveryRef.current = null;
       const canvas = flatten(true);
       canvas.toBlob(blob => {
         if (!blob || generation !== recoveryGenerationRef.current) return;
@@ -411,12 +447,17 @@ export default function ImageEditor() {
           .then(() => { if (generation === recoveryGenerationRef.current) { recoveryWrittenRef.current = true; setRecoveryState('saved'); } })
           .catch(() => { if (generation === recoveryGenerationRef.current) setRecoveryState('unavailable'); });
       }, 'image/png');
-    }, 1200);
+    };
+    pendingRecoveryRef.current = write;
+    recoveryTimerRef.current = setTimeout(write, 1200);
     return () => { if (recoveryTimerRef.current) clearTimeout(recoveryTimerRef.current); };
     // projectVersion is the commit signal for canvas/layer mutations; adj covers
     // live adjustment previews that have not yet been baked into a layer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectVersion, adj, loaded, accountId, recoveryKey]);
+
+  // Back can leave the page before that delay is over: write the copy right away.
+  useEffect(() => () => pendingRecoveryRef.current?.(), []);
 
   useEffect(() => {
     if (!projectDirty) return;
@@ -452,10 +493,19 @@ export default function ImageEditor() {
   };
 
   const performClose = () => ((path || src) ? nav(-1) : setLoaded(false));
+  // The dialog has its own entry in the browser history. Going back before that
+  // entry is gone would only undo the dialog and leave the editor open.
+  const leaveAnyway = () => {
+    let left = false;
+    const leave = () => { if (!left) { left = true; performClose(); } };
+    window.addEventListener('popstate', () => setTimeout(leave, 0), { once: true });
+    setTimeout(leave, 400);
+    setCloseConfirm(false);
+  };
   const requestClose = () => projectDirty ? setCloseConfirm(true) : performClose();
 
   // recomposite on meaningful change
-  useEffect(() => { renderComposite(); /* eslint-disable-next-line */ }, [adj, activeId, dims.w, dims.h]);
+  useEffect(() => { renderComposite(); /* eslint-disable-next-line */ }, [adj, activeId, dims.w, dims.h, projectVersion]);
 
   // Size the editor root to the available viewport height on mobile (desktop uses the CSS
   // height). This fills the canvas down to just above the fixed tool bar with no dead space.
@@ -485,9 +535,9 @@ export default function ImageEditor() {
   // ---- keyboard ----
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (textBox || !loaded) return;
+      if (textBox || !loaded || saveOpen || closeConfirm || recoveryDraft) return;
       const el = e.target as HTMLElement;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return;
+      if (el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['range', 'checkbox', 'color'].includes((el as HTMLInputElement).type)))) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
@@ -498,8 +548,7 @@ export default function ImageEditor() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [textBox, loaded, activeId]);
+  });
 
   // ---- coordinate mapping (rect reflects zoom+pan CSS) ----
   const toDoc = (clientX: number, clientY: number) => {
@@ -548,6 +597,9 @@ export default function ImageEditor() {
   // ---- pointer handling (draw + pinch) ----
   const onDown = (e: React.PointerEvent) => {
     if (!loaded) return;
+    // The empty space around the picture counts too: a crop can start past the edge and a pinch fits.
+    const onPicture = e.target === viewRef.current;
+    if (!onPicture && (e.target !== stageRef.current || tool === 'text')) return;
     // Text tool: place a caret WITHOUT capturing the pointer. Pointer capture routes the
     // follow-up compatibility `click` to the (non-focusable) canvas, which blurs the just-
     // mounted text input — onBlur then commits an empty box and unmounts it (the "flash").
@@ -560,8 +612,10 @@ export default function ImageEditor() {
     (e.target as Element).setPointerCapture?.(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.current.size === 2) {
-      // begin pinch
+      // begin pinch: take back what the first finger already did
+      if (drawing.current && (tool === 'brush' || tool === 'eraser')) cancelStroke();
       drawing.current = false;
+      if (tool === 'move') { moveDelta.current = { x: 0, y: 0 }; renderComposite(); }
       const pts: { x: number; y: number }[] = Array.from(pointers.current.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       pinch.current = { dist, zoom, mx: (pts[0].x + pts[1].x) / 2, my: (pts[0].y + pts[1].y) / 2, px: pan.x, py: pan.y };
@@ -569,6 +623,7 @@ export default function ImageEditor() {
       return;
     }
     if (pointers.current.size > 2) return;
+    if (!onPicture && tool !== 'crop') return;
     const p = toDoc(e.clientX, e.clientY);
     if (tool === 'eyedropper') {
       const view = viewRef.current!; const d = view.getContext('2d')!.getImageData(clamp(p.x, 0, dims.w - 1), clamp(p.y, 0, dims.h - 1), 1, 1).data;
@@ -578,10 +633,14 @@ export default function ImageEditor() {
     drawing.current = true; lastPt.current = p; gestureStart.current = p; moveDelta.current = { x: 0, y: 0 };
     if (tool === 'brush') { pushHistory(); strokeSeg(p, p); renderComposite(); }
     else if (tool === 'eraser') { pushHistory(); strokeSeg(p, p, true); renderComposite(); }
-    else if (tool === 'mask') { maskSeg(p, p); }
-    else if (tool === 'crop') setCrop({ x: p.x, y: p.y, w: 0, h: 0 });
-    else if (tool === 'shape' || tool === 'gradient') { /* preview on move */ }
-    else if (tool === 'move') pushHistory();
+    // the other tools start on the first movement, so a tap or a pinch leaves no trace
+  };
+  const cancelStroke = () => {
+    if (historyRef.current[historyRef.current.length - 1]?.stateId !== currentStateIdRef.current) return;
+    const before = historyRef.current.pop();
+    const data = before?.layers.find(l => l.id === activeLayer()?.id)?.data;
+    if (data) activeCtx()?.putImageData(data, 0, 0);
+    renderComposite(); bump();
   };
 
   const onMove = (e: React.PointerEvent) => {
@@ -604,10 +663,7 @@ export default function ImageEditor() {
     else if (tool === 'mask') maskSeg(last, p);
     else if (tool === 'move') { moveDelta.current = { x: p.x - gestureStart.current!.x, y: p.y - gestureStart.current!.y }; renderComposite(); }
     else if (tool === 'crop' && gestureStart.current) {
-      const s = gestureStart.current;
-      let w = p.x - s.x, h = p.y - s.y;
-      if (cropAspect) { const aw = Math.abs(w); h = (aw / cropAspect) * Math.sign(h || 1); w = aw * Math.sign(w || 1); }
-      setCrop({ x: Math.min(s.x, s.x + w), y: Math.min(s.y, s.y + h), w: Math.abs(w), h: Math.abs(h) });
+      setCrop(cropArea(gestureStart.current, p, cropAspect, dims.w, dims.h));
     } else if ((tool === 'shape' || tool === 'gradient') && gestureStart.current) {
       const o = overlayRef.current!; const og = o.getContext('2d')!;
       og.clearRect(0, 0, o.width, o.height);
@@ -622,7 +678,8 @@ export default function ImageEditor() {
     if (pointers.current.size < 2) pinch.current = null;
     if (!drawing.current) return;
     const p = lastPt.current;
-    if ((tool === 'shape' || tool === 'gradient') && gestureStart.current && p) {
+    if (tool === 'mask' && p && p === gestureStart.current) maskSeg(p, p);
+    if ((tool === 'shape' || tool === 'gradient') && gestureStart.current && p && p !== gestureStart.current) {
       const g = activeCtx();
       if (g) {
         pushHistory();
@@ -633,6 +690,7 @@ export default function ImageEditor() {
     } else if (tool === 'move' && (moveDelta.current.x || moveDelta.current.y)) {
       const L = activeLayer();
       if (L) {
+        pushHistory();
         const tmp = newCanvas(L.canvas.width, L.canvas.height);
         tmp.getContext('2d')!.drawImage(L.canvas, moveDelta.current.x, moveDelta.current.y);
         const g = L.canvas.getContext('2d')!; g.clearRect(0, 0, L.canvas.width, L.canvas.height); g.drawImage(tmp, 0, 0);
@@ -680,7 +738,7 @@ export default function ImageEditor() {
   };
 
   // ---- adjustments / filters bake (active layer) ----
-  const bakeAdjustments = () => {
+  const bakeAdjustments = (quiet = false) => {
     if (!dirty) return;
     const L = activeLayer(); if (!L) return;
     pushHistory();
@@ -709,7 +767,7 @@ export default function ImageEditor() {
       g.save(); g.globalCompositeOperation = 'source-over'; g.fillStyle = grd; g.fillRect(0, 0, w, h); g.restore();
     }
     setAdj(ADJ0); renderComposite(); markProjectChanged(); bump();
-    toast('Adjustments applied', 'success', 'Undo to revert');
+    if (!quiet) toast('Adjustments applied', 'success', 'Undo to revert');
   };
   const applyPreset = (name: string, filter: string, vignette = 0) => {
     const L = activeLayer(); if (!L) return;
@@ -800,7 +858,7 @@ export default function ImageEditor() {
     if (!aiAvailable) { toast('Image engine offline', 'warning', 'Start it in AI Image Studio.'); return; }
     if (mode === 'inpaint' && !maskHasPaint()) { toast('Paint a mask over the area first', 'warning'); setTool('mask'); setSheet(null); return; }
     if (!prompt.trim()) { toast('Describe the change first', 'warning', 'Type what should appear in the painted area.'); return; }
-    if (dirty) bakeAdjustments();
+    if (dirty) bakeAdjustments(true);
     setAiBusy(true); setAiResult(null);
     try {
       const init = flatten(false);
@@ -884,7 +942,7 @@ export default function ImageEditor() {
 
   // ---- export / save ----
   const exportDownload = () => {
-    if (dirty) bakeAdjustments();
+    if (dirty) bakeAdjustments(true);
     try {
       const a = document.createElement('a');
       a.href = flatten(false).toDataURL('image/png');
@@ -896,43 +954,58 @@ export default function ImageEditor() {
   const openSave = () => { setSaveName(`${srcName}-edited`); setSaveOpen(true); };
   const ensureDir = async (dir: string) => {
     if (!dir || dir === '/') return;
+    await ensureDir(parentDir(dir));
     try { await api.files.mkdir(parentDir(dir), baseName(dir)); } catch { /* exists */ }
   };
+  const namesIn = async (dir: string, base: string) => {
+    const names: string[] = [];
+    for (let offset = 0, total = 1; offset < total; offset += 200) {
+      const page = await api.files.list(dir, 'name', 'asc', { offset, limit: 200, query: base });
+      total = page.total ?? 0;
+      names.push(...page.entries.map(entry => entry.name));
+    }
+    return names;
+  };
   const doSave = async () => {
-    if (dirty) bakeAdjustments();
+    if (dirty) bakeAdjustments(true);
     setSaving(true);
+    const savedState = currentStateIdRef.current;
     try {
       const blob: Blob = await new Promise((resolve, reject) => flatten(false).toBlob(b => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png'));
-      const dir = saveDir.trim() || '/';
-      const fname = `${saveName.trim() || `${srcName}-edited`}.png`;
-      await ensureDir(dir);
+      const dir = '/' + saveDir.split('/').map(part => part.trim()).filter(Boolean).join('/');
+      const base = copyBaseName(saveName, `${srcName}-edited`);
+      const taken = await namesIn(dir, base).catch(async () => { await ensureDir(dir); return namesIn(dir, base); });
+      const fname = freeFileName(base, 'png', taken);
       await api.files.upload(dir, [new File([blob], fname, { type: 'image/png' })]);
       toast('Saved to Files', 'success', `${dir === '/' ? '' : dir}/${fname}`);
-      markProjectSaved();
+      // The dialog can be closed during a slow upload: later edits are not in this copy.
+      if (currentStateIdRef.current === savedState) markProjectSaved();
       setSaveOpen(false);
     } catch (err: any) {
-      toast('Save failed', 'error', err?.message || 'Could not export (image may be cross-origin)');
+      toast('Not saved', 'error', err?.message ? `${err.message}. Your changes are still here, try again.` : 'Your changes are still here, try again.');
     } finally { setSaving(false); }
   };
 
   const displayW = dims.w * zoom;
   const displayH = dims.h * zoom;
 
+  if (!loaded && (path || src) && !loadFailed) {
+    return (
+      <div className="grid place-items-center gap-3 py-24 text-sm muted" role="status">
+        <Spinner size={26} /> Opening {srcName}…
+      </div>
+    );
+  }
+
   // ================= OPEN STATE =================
   if (!loaded) {
     return (
       <div className="animate-fade-in">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-11 h-11 rounded-2xl bg-brand-500/15 grid place-items-center text-brand-400"><Icon.Crop size={22} /></div>
-          <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">Image Editor</h1>
-            <p className="muted text-sm">Layers, retouching, filters and AI inpainting.</p>
-          </div>
-        </div>
+        <PageHeader title="AI Retouch" subtitle="Layers, retouching, filters and AI inpainting." icon={<NavIcon.Crop size={26} />} />
 
         <div className="card p-5 sm:p-8 max-w-4xl">
           <div className="flex flex-col items-center text-center py-4 sm:py-6">
-            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-brand-500/25 to-accent-pink/20 grid place-items-center text-brand-300 mb-4">
+            <div className="w-16 h-16 rounded-2xl bg-ink-700 grid place-items-center text-brand-500 mb-4">
               <Icon.Image size={30} />
             </div>
             <h2 className="text-lg font-semibold text-white">Open an image to start editing</h2>
@@ -956,9 +1029,9 @@ export default function ImageEditor() {
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5 sm:gap-3">
                 {recentImgs.slice(0, 18).map(f => (
-                  <button key={f.id} onClick={() => setParams({ path: f.path })} className="group text-left">
+                  <button key={f.id} onClick={() => (f.path === path ? loadFromUrl(api.files.rawUrl(path)) : setParams({ path: f.path }))} className="group text-left">
                     <div className="aspect-square rounded-xl overflow-hidden bg-ink-800 card-hover">
-                      <img src={api.files.thumbUrl(f.path)} loading="lazy"
+                      <img src={api.files.thumbUrl(f.path)} loading="lazy" alt="" onError={e => { e.currentTarget.style.visibility = 'hidden'; }}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
                     </div>
                     <p className="text-xs text-slate-300 truncate mt-1.5">{f.name}</p>
@@ -997,11 +1070,11 @@ export default function ImageEditor() {
         <span className="text-xs text-slate-400 tabular-nums">{brushColor}</span>
       </div>
       <div className="flex items-center gap-2 flex-wrap">
-        <input type="color" value={brushColor} onChange={e => setBrushColor(e.target.value)}
-          className="w-9 h-9 rounded-lg bg-transparent cursor-pointer border border-white/10" />
+        <input type="color" aria-label="Pick any color" value={brushColor} onChange={e => setBrushColor(e.target.value)}
+          className="w-9 h-9 rounded-lg bg-transparent cursor-pointer border border-edge" />
         {SWATCHES.map(c => (
-          <button key={c} onClick={() => setBrushColor(c)}
-            className={cx('w-7 h-7 rounded-md border', brushColor === c ? 'ring-2 ring-brand-400 border-transparent' : 'border-white/10')}
+          <button key={c} onClick={() => setBrushColor(c)} aria-label={`Color ${c}`} aria-pressed={brushColor === c}
+            className={cx('w-7 h-7 rounded-md border', brushColor === c ? 'ring-2 ring-white ring-offset-2 ring-offset-ink-850 border-transparent' : 'border-edge')}
             style={{ background: c }} />
         ))}
       </div>
@@ -1020,7 +1093,7 @@ export default function ImageEditor() {
           <div className="grid grid-cols-3 gap-2 mb-2">
             {(['rect', 'ellipse', 'line'] as ShapeKind[]).map(k => (
               <button key={k} onClick={() => setShapeKind(k)}
-                className={cx('btn-secondary !py-1.5 text-xs justify-center capitalize', shapeKind === k && 'ring-1 ring-brand-400 text-white')}>{k}</button>
+                className={cx('btn-secondary !py-1.5 text-xs justify-center capitalize', shapeKind === k && CHOSEN)}>{k}</button>
             ))}
           </div>
           {shapeKind !== 'line' && (
@@ -1033,19 +1106,19 @@ export default function ImageEditor() {
       {tool === 'text' ? (
         <label className="block">
           <span className="text-xs muted">Font size · {fontSize}px</span>
-          <input type="range" min={12} max={240} value={fontSize} onChange={e => setFontSize(+e.target.value)} className="w-full accent-brand-500 mt-1" />
+          <input type="range" min={12} max={240} value={fontSize} onChange={e => setFontSize(+e.target.value)} className="cb-range aerie-player-hit w-full" style={fillOf(fontSize, 12, 240)} />
           <span className="text-[11px] text-slate-500">Tap the canvas, type, press Enter to place.</span>
         </label>
       ) : (
         <>
           <label className="block">
             <span className="text-xs muted">Size · {brushSize}px</span>
-            <input type="range" min={2} max={200} value={brushSize} onChange={e => setBrushSize(+e.target.value)} className="w-full accent-brand-500 mt-1" />
+            <input type="range" min={2} max={200} value={brushSize} onChange={e => setBrushSize(+e.target.value)} className="cb-range aerie-player-hit w-full" style={fillOf(brushSize, 2, 200)} />
           </label>
           {tool !== 'mask' && (
             <label className="block">
               <span className="text-xs muted">Opacity · {Math.round(brushOpacity * 100)}%</span>
-              <input type="range" min={5} max={100} value={Math.round(brushOpacity * 100)} onChange={e => setBrushOpacity(+e.target.value / 100)} className="w-full accent-brand-500 mt-1" />
+              <input type="range" min={5} max={100} value={Math.round(brushOpacity * 100)} onChange={e => setBrushOpacity(+e.target.value / 100)} className="cb-range aerie-player-hit w-full" style={fillOf(Math.round(brushOpacity * 100), 5, 100)} />
             </label>
           )}
         </>
@@ -1063,9 +1136,9 @@ export default function ImageEditor() {
         {[...layersRef.current].reverse().map(L => (
           <div key={L.id}
             className={cx('rounded-xl p-2 flex flex-wrap items-center gap-2 border transition-colors cursor-pointer',
-              activeId === L.id ? 'bg-brand-500/15 border-brand-400/40' : 'bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.06]')}
+              activeId === L.id ? 'bg-ink-700 border-brand-500' : 'bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.06]')}
             onClick={() => { setActiveId(L.id); renderComposite(); bump(); }}>
-            <button className="icon-btn !w-7 !h-7 shrink-0" title={L.visible ? 'Hide' : 'Show'}
+            <button className="icon-btn !w-9 !h-9 lg:!w-7 lg:!h-7 shrink-0" title={L.visible ? 'Hide' : 'Show'}
               onClick={e => { e.stopPropagation(); setLayer(L.id, { visible: !L.visible }); }}>
               <Icon.Eye size={14} className={cx(!L.visible && 'opacity-30')} />
             </button>
@@ -1074,24 +1147,24 @@ export default function ImageEditor() {
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-xs text-white truncate">{L.name}</p>
-              <input type="range" min={0} max={100} value={Math.round(L.opacity * 100)}
+              <input type="range" aria-label={`Opacity of ${L.name}`} min={0} max={100} value={Math.round(L.opacity * 100)}
                 onClick={e => e.stopPropagation()}
                 onFocus={pushHistory}
                 onChange={e => setLayer(L.id, { opacity: +e.target.value / 100 }, false)}
-                className="w-full accent-brand-500 h-1" />
+                className="cb-range aerie-player-hit w-full" style={fillOf(Math.round(L.opacity * 100), 0, 100)} />
             </div>
             <div className="flex flex-col shrink-0">
-              <button className="text-slate-500 hover:text-white" title="Move up" onClick={e => { e.stopPropagation(); moveLayer(L.id, 1); }}><Icon.ChevronDown size={13} className="-scale-y-100" /></button>
-              <button className="text-slate-500 hover:text-white" title="Move down" onClick={e => { e.stopPropagation(); moveLayer(L.id, -1); }}><Icon.ChevronDown size={13} /></button>
+              <button className="w-8 h-7 lg:w-5 lg:h-4 grid place-items-center text-slate-500 hover:text-white" title="Move up" onClick={e => { e.stopPropagation(); moveLayer(L.id, 1); }}><Icon.ChevronDown size={13} className="-scale-y-100" /></button>
+              <button className="w-8 h-7 lg:w-5 lg:h-4 grid place-items-center text-slate-500 hover:text-white" title="Move down" onClick={e => { e.stopPropagation(); moveLayer(L.id, -1); }}><Icon.ChevronDown size={13} /></button>
             </div>
-            <button className="icon-btn !w-7 !h-7 shrink-0" title="Duplicate" onClick={e => { e.stopPropagation(); duplicateLayer(L.id); }}><Icon.Copy size={13} /></button>
-            <button className="icon-btn !w-7 !h-7 shrink-0 text-accent-red" title="Delete" onClick={e => { e.stopPropagation(); deleteLayer(L.id); }}><Icon.Trash size={13} /></button>
+            <button className="icon-btn !w-9 !h-9 lg:!w-7 lg:!h-7 shrink-0" title="Duplicate" onClick={e => { e.stopPropagation(); duplicateLayer(L.id); }}><Icon.Copy size={13} /></button>
+            <button className="icon-btn !w-9 !h-9 lg:!w-7 lg:!h-7 shrink-0 text-accent-red" title="Delete" onClick={e => { e.stopPropagation(); deleteLayer(L.id); }}><Icon.Trash size={13} /></button>
             {activeId === L.id && (
               <label className="basis-full flex items-center gap-2 mt-0.5" onClick={e => e.stopPropagation()}>
-                <span className="text-[10px] uppercase tracking-wide text-slate-500 shrink-0">Blend</span>
+                <span className="text-xs text-slate-500 shrink-0">Blend</span>
                 <select value={L.blend}
                   onChange={e => setLayer(L.id, { blend: e.target.value as Blend })}
-                  className="flex-1 min-w-0 bg-ink-800 border border-white/10 rounded-md text-[11px] text-slate-200 pl-2 pr-6 py-1 outline-none focus:border-brand-400 cursor-pointer">
+                  className="flex-1 min-w-0 bg-ink-900 border border-edge rounded-md text-[11px] text-slate-200 pl-2 pr-6 py-1 outline-none focus:border-white cursor-pointer">
                   {BLENDS.map(bl => <option key={bl.id} value={bl.id}>{bl.label}</option>)}
                 </select>
               </label>
@@ -1113,7 +1186,7 @@ export default function ImageEditor() {
       </div>
       <label className="block">
         <div className="flex justify-between text-xs mb-1"><span className="muted">Free rotate</span><span className="text-slate-400 tabular-nums">{freeRot}°</span></div>
-        <input type="range" min={-45} max={45} value={freeRot} onChange={e => setFreeRot(+e.target.value)} className="w-full accent-brand-500" />
+        <input type="range" min={-45} max={45} value={freeRot} onChange={e => setFreeRot(+e.target.value)} className="cb-range aerie-player-hit w-full" style={fillOf(freeRot, -45, 45)} />
       </label>
       <div className="flex gap-2 mt-2">
         <button className="btn-secondary flex-1 !py-1.5 text-xs disabled:opacity-40" disabled={!freeRot} onClick={applyFreeRotate}><Icon.Check size={14} /> Apply</button>
@@ -1125,7 +1198,7 @@ export default function ImageEditor() {
           <div className="flex flex-wrap gap-1.5">
             {([['Free', null], ['1:1', 1], ['4:3', 4 / 3], ['16:9', 16 / 9]] as [string, number | null][]).map(([lbl, r]) => (
               <button key={lbl} onClick={() => setCropAspect(r)}
-                className={cx('chip !py-1 text-xs', cropAspect === r && 'ring-1 ring-brand-400 text-white')}>{lbl}</button>
+                className={cx('chip !py-1 text-xs', cropAspect === r && 'chip-on')}>{lbl}</button>
             ))}
           </div>
         </div>
@@ -1148,12 +1221,12 @@ export default function ImageEditor() {
         {ADJ_ROWS.map(([label, key, min, max]) => (
           <label key={key} className="block mb-2.5">
             <div className="flex justify-between text-xs mb-1"><span className="muted">{label}</span><span className="text-slate-400 tabular-nums">{adj[key]}</span></div>
-            <input type="range" min={min} max={max} value={adj[key]} onChange={e => setAdj({ ...adj, [key]: +e.target.value })} className="w-full accent-brand-500" />
+            <input type="range" min={min} max={max} value={adj[key]} onChange={e => setAdj({ ...adj, [key]: +e.target.value })} className="cb-range aerie-player-hit w-full" style={fillOf(adj[key], min, max)} />
           </label>
         ))}
       </div>
       <div className="flex gap-2 mt-1">
-        <button className="btn-secondary flex-1 !py-1.5 text-xs disabled:opacity-40" disabled={!dirty} onClick={bakeAdjustments}><Icon.Check size={14} /> Apply</button>
+        <button className="btn-secondary flex-1 !py-1.5 text-xs disabled:opacity-40" disabled={!dirty} onClick={() => bakeAdjustments()}><Icon.Check size={14} /> Apply</button>
         <button className="btn-ghost !py-1.5 text-xs disabled:opacity-40" disabled={!dirty} onClick={() => setAdj(ADJ0)}>Reset</button>
       </div>
     </div>
@@ -1173,9 +1246,9 @@ export default function ImageEditor() {
       <div className="grid grid-cols-3 gap-2">
         {PRESETS.map(([name, f, v]) => (
           <button key={name} onClick={() => applyPreset(name, f, v)}
-            className="rounded-xl overflow-hidden bg-ink-800 border border-white/[0.06] hover:border-brand-400/40 transition-colors p-0">
-            <div className="aspect-square grid place-items-center bg-gradient-to-br from-brand-500/20 to-accent-pink/10" style={{ filter: f }}>
-              <Icon.Image size={20} className="text-slate-300" />
+            className="rounded-xl overflow-hidden bg-ink-800 border border-white/[0.06] hover:border-edge transition-colors p-0">
+            <div className="aspect-square grid place-items-center bg-brand-800" style={{ filter: f }}>
+              <Icon.Image size={20} className="text-white" />
             </div>
             <p className="text-[11px] text-slate-300 py-1 text-center">{name}</p>
           </button>
@@ -1187,18 +1260,18 @@ export default function ImageEditor() {
   const AiPanel = (
     <div className="card p-4">
       <div className="flex items-center justify-between mb-3">
-        <h3 className="section-title flex items-center gap-1.5"><Icon.Sparkles size={15} className="text-accent-purple" /> AI Studio</h3>
+        <h3 className="section-title flex items-center gap-1.5"><Icon.Sparkles size={15} className="text-brand-500" /> AI Studio</h3>
         {aiAvailable === null ? <Spinner size={12} /> : aiAvailable ? <Badge color="green">Online</Badge> : <Badge color="slate">Offline</Badge>}
       </div>
       <div className={cx('space-y-3', !aiAvailable && 'opacity-50 pointer-events-none select-none')}>
         <div className="grid grid-cols-2 gap-2">
-          <button onClick={() => setAiMode('inpaint')} className={cx('btn-secondary !py-1.5 text-xs justify-center', aiMode === 'inpaint' && 'ring-1 ring-brand-400 text-white')}>Inpaint</button>
-          <button onClick={() => setAiMode('variation')} className={cx('btn-secondary !py-1.5 text-xs justify-center', aiMode === 'variation' && 'ring-1 ring-brand-400 text-white')}>Variation</button>
+          <button onClick={() => setAiMode('inpaint')} className={cx('btn-secondary !py-1.5 text-xs justify-center', aiMode === 'inpaint' && CHOSEN)}>Inpaint</button>
+          <button onClick={() => setAiMode('variation')} className={cx('btn-secondary !py-1.5 text-xs justify-center', aiMode === 'variation' && CHOSEN)}>Variation</button>
         </div>
         {aiMode === 'inpaint' && (
           <>
-            <p className="text-xs muted leading-relaxed">Pick the <span className="text-accent-pink">AI Mask</span> tool, paint over an object, then describe the change.</p>
-            <button onClick={() => { setTool('mask'); setSheet(null); }} className={cx('w-full btn-secondary !py-1.5 text-xs', tool === 'mask' && 'ring-1 ring-brand-400')}><Icon.Edit size={14} /> Paint mask</button>
+            <p className="text-xs muted leading-relaxed">Pick the <span className="text-brand-400">AI Mask</span> tool, paint over an object, then describe the change.</p>
+            <button onClick={() => { setTool('mask'); setSheet(null); }} className={cx('w-full btn-secondary !py-1.5 text-xs', tool === 'mask' && 'control-on')}><Icon.Edit size={14} /> Paint mask</button>
           </>
         )}
         <div className="relative">
@@ -1207,14 +1280,14 @@ export default function ImageEditor() {
             className="input !py-2 text-sm resize-none w-full pr-10" />
           <button onClick={talk} disabled={transcribing} title={listening ? 'Stop' : 'Dictate'}
             className={cx('absolute right-1.5 bottom-1.5 w-8 h-8 rounded-lg grid place-items-center transition-colors',
-              listening ? 'bg-accent-red text-white animate-pulse' : 'text-slate-400 hover:text-white hover:bg-white/[0.08]')}>
+              listening ? 'bg-accent-red text-ink-950 animate-pulse' : 'text-slate-400 hover:text-white hover:bg-white/[0.08]')}>
             {transcribing ? <Spinner size={14} /> : <Icon.Volume size={16} />}
           </button>
         </div>
         {listening && <p className="text-[11px] text-accent-red text-center">Listening… tap the mic again to stop</p>}
         {transcribing && <p className="text-[11px] text-slate-500 text-center flex items-center justify-center gap-1.5"><Spinner size={11} /> Transcribing…</p>}
         {gpuBusy && <p className="text-[11px] text-accent-amber flex items-center gap-1.5"><Icon.Warning size={13} /> GPU is busy generating music — image edits may queue.</p>}
-        <button onClick={() => { void runAi(); }} disabled={aiBusy} className="btn-primary w-full !py-2 disabled:opacity-60">
+        <button onClick={() => { void runAi(); }} disabled={aiBusy} className="btn-primary w-full !py-2 ">
           {aiBusy ? <><Spinner size={14} /> Generating…</> : <><Icon.Sparkles size={15} /> {aiMode === 'inpaint' ? 'Inpaint' : 'Generate variation'}</>}
         </button>
         {aiBusy && <p className="text-[11px] text-slate-500 text-center">Krea2 usually takes 15–30s…</p>}
@@ -1250,7 +1323,7 @@ export default function ImageEditor() {
             <div className="flex flex-wrap gap-1.5">
               {([['Free', null], ['1:1', 1], ['4:3', 4 / 3], ['16:9', 16 / 9]] as [string, number | null][]).map(([lbl, r]) => (
                 <button key={lbl} onClick={() => setCropAspect(r)}
-                  className={cx('chip !py-1 text-xs', cropAspect === r && 'ring-1 ring-brand-400 text-white')}>{lbl}</button>
+                  className={cx('chip !py-1 text-xs', cropAspect === r && 'chip-on')}>{lbl}</button>
               ))}
             </div>
           </div>
@@ -1319,7 +1392,7 @@ export default function ImageEditor() {
             {zoomControls}
           </div>
           <button className="btn-secondary shrink-0" onClick={exportDownload} title="Download PNG"><Icon.Download size={16} /><span className="hidden sm:inline"> Export</span></button>
-          <button className="btn-primary shrink-0" onClick={openSave}><Icon.Cloud size={16} /><span className="hidden sm:inline"> Save copy</span></button>
+          <button className="btn-primary shrink-0" aria-label="Save copy" onClick={openSave}><Icon.Cloud size={16} /><span className="hidden sm:inline"> Save copy</span></button>
         </div>
         {/* mobile second row so the filename gets full width above */}
         <div className="flex sm:hidden items-center gap-2 mt-2">
@@ -1336,7 +1409,7 @@ export default function ImageEditor() {
             <button key={t.id} onClick={() => { setTool(t.id); if (t.id !== 'crop') setCrop(null); if (t.id === 'mask') setAiMode('inpaint'); }}
               title={t.label}
               className={cx('w-11 h-11 rounded-xl grid place-items-center transition-colors shrink-0',
-                tool === t.id ? 'bg-brand-500 text-white shadow-glow' : 'text-slate-400 hover:bg-white/[0.06] hover:text-white')}>
+                tool === t.id ? 'control-on bg-ink-700' : 'text-slate-400 hover:bg-ink-700 hover:text-white')}>
               {t.icon}
             </button>
           ))}
@@ -1344,13 +1417,13 @@ export default function ImageEditor() {
 
         {/* Canvas stage */}
         <div ref={stageRef}
+          onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={onUp}
           className="flex-1 rounded-2xl relative overflow-hidden grid place-items-center min-h-[260px] lg:min-h-0 order-1 lg:order-2 touch-none"
-          style={{ background: 'repeating-conic-gradient(#1a1a24 0% 25%, #12121a 0% 50%) 50% / 22px 22px' }}>
+          style={{ background: `repeating-conic-gradient(${TONE.panel} 0% 25%, ${TONE.ink} 0% 50%) 50% / 22px 22px` }}>
           {loading && <div className="absolute inset-0 grid place-items-center bg-ink-950/40 z-20"><Spinner size={28} /></div>}
 
           <div className="relative shadow-float" style={{ width: displayW, height: displayH, transform: `translate(${pan.x}px, ${pan.y}px)` }}>
             <canvas ref={viewRef}
-              onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={onUp}
               onMouseDown={e => { if (tool === 'text') e.preventDefault(); }}
               className={cx('block touch-none select-none', cursorClass)}
               style={{ width: displayW, height: displayH }} />
@@ -1369,7 +1442,7 @@ export default function ImageEditor() {
             {crop && crop.w > 0 && (
               <div className="absolute border-2 border-brand-400 bg-brand-400/10 pointer-events-none"
                 style={{ left: crop.x * zoom, top: crop.y * zoom, width: crop.w * zoom, height: crop.h * zoom }}>
-                <span className="absolute -top-6 left-0 text-[11px] bg-brand-500 text-white px-1.5 py-0.5 rounded">{Math.round(crop.w)}×{Math.round(crop.h)}</span>
+                <span className="absolute -top-6 left-0 text-[11px] bg-brand-500 text-ink-950 font-semibold px-1.5 py-0.5 rounded">{Math.round(crop.w)}×{Math.round(crop.h)}</span>
               </div>
             )}
             {textBox && (
@@ -1407,10 +1480,10 @@ export default function ImageEditor() {
               ) : (
                 <div className="glass-strong rounded-2xl px-3 py-2.5 shadow-float">
                   <div className="flex items-center gap-2 mb-2">
-                    <Icon.Sparkles size={14} className="text-accent-purple shrink-0" />
+                    <Icon.Sparkles size={14} className="text-brand-500 shrink-0" />
                     <span className="text-xs text-slate-300 font-medium truncate">Paint over an area, then describe what should appear there</span>
                     <div className="ml-auto flex items-center gap-1.5 shrink-0">
-                      <input type="range" min={8} max={140} value={brushSize} onChange={e => setBrushSize(+e.target.value)} className="cb-range w-14 sm:w-20" title="Brush size" />
+                      <input type="range" min={8} max={140} value={brushSize} onChange={e => setBrushSize(+e.target.value)} className="cb-range w-14 sm:w-20" style={fillOf(brushSize, 8, 140)} title="Brush size" />
                       <button className="btn-ghost !py-1 !px-2 text-xs" onClick={() => { clearMask(); bump(); }}>Clear</button>
                     </div>
                   </div>
@@ -1442,7 +1515,7 @@ export default function ImageEditor() {
       <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 glass-strong border-t border-white/[0.06] px-2 py-2 flex items-center gap-1 justify-around" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.5rem)' }}>
         {([['tool', 'Tool', <Icon.Settings size={18} />], ['layers', 'Layers', <Icon.Copy size={18} />], ['adjust', 'Adjust', <Icon.Bolt size={18} />], ['filters', 'Filters', <Icon.Filter size={18} />], ['ai', 'AI', <Icon.Sparkles size={18} />]] as [Sheet, string, React.ReactNode][]).map(([id, label, ic]) => (
           <button key={label} onClick={() => setSheet(id)} className="flex flex-col items-center gap-0.5 text-slate-400 hover:text-white px-2 py-1">
-            <span className={cx('grid place-items-center w-9 h-9 rounded-xl', id === 'ai' && 'text-accent-purple')}>{ic}</span>
+            <span className={cx('grid place-items-center w-9 h-9 rounded-xl', id === 'ai' && 'text-brand-400')}>{ic}</span>
             <span className="text-[10px]">{label}</span>
           </button>
         ))}
@@ -1451,11 +1524,11 @@ export default function ImageEditor() {
       {/* Mobile bottom sheet */}
       {sheet && (
         <div className="lg:hidden fixed inset-0 z-40 flex items-end" onClick={() => setSheet(null)}>
-          <div className="absolute inset-0 bg-ink-950/60 backdrop-blur-sm animate-fade-in" />
+          <div className="absolute inset-0 bg-ink-950/80 animate-fade-in" />
           <div className="relative w-full glass-strong rounded-t-2xl border-t border-white/10 max-h-[80vh] overflow-y-auto animate-scale-in p-4 pb-8" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-3 sticky -top-4 -mx-4 px-4 pt-4 -mt-4 pb-2 bg-ink-900/80 backdrop-blur">
+            <div className="flex items-center justify-between mb-3 sticky z-10 -top-4 -mx-4 px-4 pt-4 -mt-4 pb-2 bg-ink-850">
               <h3 className="text-white font-semibold">{sheet && sheetTitle[sheet]}</h3>
-              <button className="icon-btn" onClick={() => setSheet(null)}><Icon.Close size={18} /></button>
+              <button className="icon-btn" aria-label="Close" onClick={() => setSheet(null)}><Icon.Close size={18} /></button>
             </div>
             <div className="space-y-4">{sheetBody}</div>
           </div>
@@ -1476,10 +1549,10 @@ export default function ImageEditor() {
         </div>
       </Modal>
 
-      <Modal open={closeConfirm} onClose={() => setCloseConfirm(false)} title="Leave Image Editor?" size="sm"
+      <Modal open={closeConfirm} onClose={() => setCloseConfirm(false)} title="Leave AI Retouch?" size="sm"
         footer={<>
           <button className="btn-secondary" onClick={() => setCloseConfirm(false)}>Keep editing</button>
-          <button className="btn-danger" onClick={() => { setCloseConfirm(false); performClose(); }}>Leave editor</button>
+          <button className="btn-danger" onClick={leaveAnyway}>Leave editor</button>
         </>}>
         <p className="text-sm text-slate-300">
           You have unsaved image changes. {accountId && recoveryKey && recoveryState === 'saved'
@@ -1505,7 +1578,7 @@ export default function ImageEditor() {
             <span className="text-xs muted">Destination folder</span>
             <input className="input mt-1" value={saveDir} onChange={e => setSaveDir(e.target.value)} placeholder="/Edited" />
           </label>
-          <p className="text-xs text-slate-500 flex items-center gap-1.5"><Icon.Info size={13} /> Flattens all layers to a PNG at {dims.w}×{dims.h}. The folder is created if it doesn't exist.</p>
+          <p className="text-xs text-slate-500 flex items-start gap-1.5"><Icon.Info size={13} className="shrink-0 mt-0.5" /> Flattens all layers to a PNG at {dims.w}×{dims.h}. Your original stays as it is, and an earlier copy with the same name is kept too.</p>
         </div>
       </Modal>
     </div>

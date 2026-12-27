@@ -586,15 +586,31 @@ export function audit(userId: number | null, username: string, action: string, t
   } catch { /* non-fatal */ }
 }
 
-export function notify(userId: number, title: string, body: string, level = 'info', link?: string) {
+export interface NotifyMeta {
+  /** Off-app push category (services/push-policy.ts). Omitted → bell only. */
+  category?: 'requests' | 'shares' | 'jobs' | 'photos' | 'system' | 'account';
+  /** false keeps it in the bell even when the category would push. */
+  push?: boolean;
+  /** Who caused it; the user's own actions are never pushed back to them. */
+  actorId?: number | null;
+}
+export interface NotifyEvent extends NotifyMeta { id: string; userId: number; title: string; body: string; level: string; link: string | null }
+const notifyHooks: ((event: NotifyEvent) => void)[] = [];
+/** services/push.ts listens here; hooks run synchronously and must not throw. */
+export function onNotify(hook: (event: NotifyEvent) => void) { notifyHooks.push(hook); }
+
+export function notify(userId: number, title: string, body: string, level = 'info', link?: string, meta: NotifyMeta = {}) {
   const id = 'n_' + crypto.randomUUID();
   const ts = new Date().toISOString();
-  db.prepare('INSERT INTO notifications (id,user_id,title,body,level,link) VALUES (?,?,?,?,?,?)')
-    .run(id, userId, title, body, level, link ?? null);
+  db.prepare('INSERT INTO notifications (id,user_id,title,body,level,link,category) VALUES (?,?,?,?,?,?,?)')
+    .run(id, userId, title, body, level, link ?? null, meta.category ?? null);
   db.prepare(`DELETE FROM notifications WHERE user_id=? AND rowid NOT IN
     (SELECT rowid FROM notifications WHERE user_id=? ORDER BY ts DESC,rowid DESC LIMIT 1000)`)
     .run(userId, userId);
+  for (const hook of notifyHooks) {
+    try { hook({ ...meta, id, userId, title, body, level, link: link ?? null }); } catch { /* push is best-effort */ }
+  }
   // Push live to any connected clients (SSE) — best-effort, never throws.
-  import('../services/events.js').then(ev => ev.emit(userId, { type: 'notification', id, ts, title, body, level, link: link ?? null, read: false }))
+  import('../services/events.js').then(ev => ev.emit(userId, { type: 'notification', id, ts, title, body, level, link: link ?? null, read: false, category: meta.category ?? null }))
     .catch(() => { /* events module optional */ });
 }

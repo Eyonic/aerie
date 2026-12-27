@@ -12,6 +12,13 @@ export type EpisodeSessionProgress = {
   runtimeTicks: number;
 };
 
+/** Length of the whole film while a device plays it. A device that does not know the length
+ * must not make the place where it started look like the end. */
+export function castTotalSeconds(deviceDuration: number | null | undefined, offsetSec: number, runtimeTicks?: number): number {
+  const known = Number(deviceDuration);
+  return Number.isFinite(known) && known > 0 ? known + offsetSec : Number(runtimeTicks || 0) / 1e7;
+}
+
 export function isFinishedCastState(state: { playerState?: string; idleReason?: string } | null | undefined): boolean {
   return state?.playerState === 'IDLE' && state.idleReason === 'FINISHED';
 }

@@ -66,3 +66,24 @@ describe('credential-free video playback plans', () => {
     }, 2)?.id).toBe('1080p');
   });
 });
+
+describe('auto-quality device limits', () => {
+  it('uses the long screen edge for width so a portrait phone does not force a downscale', async () => {
+    const { displayPlaybackLimits } = await import('../src/lib/video-playback-plan');
+    const phone = displayPlaybackLimits(412, 915, 2.625);
+    expect(phone.maxWidth).toBe(2402);
+    expect(phone.maxHeight).toBeGreaterThanOrEqual(1080);
+    expect(displayPlaybackLimits(915, 412, 2.625)).toEqual(phone);
+    expect(displayPlaybackLimits(1920, 1080, 1)).toEqual({ maxWidth: 1920, maxHeight: 1080 });
+  });
+
+  it('never caps Auto on the browser bandwidth estimate, only on Data Saver', async () => {
+    const { autoBitrateCap, SAVE_DATA_BITRATE } = await import('../src/lib/video-playback-plan');
+    expect(autoBitrateCap({ downlink: 1.55 } as any)).toBeUndefined();
+    expect(autoBitrateCap({ downlink: 10 } as any)).toBeUndefined();
+    expect(autoBitrateCap(undefined)).toBeUndefined();
+    expect(autoBitrateCap(null)).toBeUndefined();
+    expect(autoBitrateCap({ saveData: true, downlink: 10 } as any)).toBe(SAVE_DATA_BITRATE);
+    expect(autoBitrateCap({ saveData: false })).toBeUndefined();
+  });
+});

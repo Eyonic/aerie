@@ -40,9 +40,9 @@ public final class SyncFolderPolicyTest {
     }
 
     @Test public void endpointNormalizationPreservesReverseProxyPathsAndDeduplicates() {
-        assertEquals(Arrays.asList("https://example.test/aerie", "http://192.168.1.11:8200"),
+        assertEquals(Arrays.asList("https://example.test/aerie", "http://192.168.0.10:8200"),
                 ServerEndpointResolver.ordered(" HTTPS://Example.Test:443/aerie/ ",
-                        "https://example.test/aerie", "http://192.168.1.11:8200"));
+                        "https://example.test/aerie", "http://192.168.0.10:8200"));
         assertNull(ServerEndpointResolver.normalize("https://user@example.test"));
         assertNull(ServerEndpointResolver.normalize("https://example.test/?secret=x"));
         assertNull(ServerEndpointResolver.normalize("https://example.test/%2e./admin"));

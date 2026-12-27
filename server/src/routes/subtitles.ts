@@ -56,6 +56,7 @@ r.post('/translate', async (req: AuthedRequest, res, next) => {
   try {
     const { itemId, source, lang } = req.body || {};
     if (!itemId || !source) return res.status(400).json({ error: 'itemId_source_required' });
+    if (!subs.isSubtitleSource(String(itemId), source)) return res.status(400).json({ error: 'invalid_source' });
     await subs.authorizeSubtitleItem(req.user!.id, String(itemId));
     const preferences = getTranslationPreferences(req.user!.id);
     const targetLanguage = configuredTranslationTarget(req.user!.id, lang || preferences.languages[0]);
@@ -72,6 +73,7 @@ r.post('/sync', async (req: AuthedRequest, res, next) => {
   try {
     const { itemId, source } = req.body || {};
     if (!itemId || !source) return res.status(400).json({ error: 'itemId_source_required' });
+    if (!subs.isSubtitleSource(String(itemId), source)) return res.status(400).json({ error: 'invalid_source' });
     await subs.authorizeSubtitleItem(req.user!.id, String(itemId));
     res.json({ jobId: subs.syncSubtitles(String(itemId), source, req.user!.id) });
   } catch (error) { next(error); }
@@ -81,6 +83,7 @@ r.post('/cleanup', async (req: AuthedRequest, res, next) => {
   try {
     const { itemId, source } = req.body || {};
     if (!itemId || !source) return res.status(400).json({ error: 'itemId_source_required' });
+    if (!subs.isSubtitleSource(String(itemId), source)) return res.status(400).json({ error: 'invalid_source' });
     await subs.authorizeSubtitleItem(req.user!.id, String(itemId));
     res.json({ subtitle: await subs.cleanSubtitles(String(itemId), source, req.user!.id) });
   } catch (e) { next(e); }

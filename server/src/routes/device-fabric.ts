@@ -88,8 +88,31 @@ function mapMessage(row: any) {
 function sendLive(deviceId: string, event: any) {
   const clients = live.get(deviceId);
   if (!clients) return;
-  const data = `data: ${JSON.stringify(event)}\n\n`;
-  for (const response of clients) { try { response.write(data); } catch { /* disconnect cleanup follows */ } }
+  for (const response of clients) { try { response.write(frame(response, event)); } catch { /* disconnect cleanup follows */ } }
+}
+
+// Combined streams (/api/events/stream) share one connection with
+// notifications, so fabric frames on them carry an SSE event name.
+const multiplexed = new WeakSet<Response>();
+function frame(res: Response, event: any) {
+  return `${multiplexed.has(res) ? 'event: device-fabric\n' : ''}data: ${JSON.stringify(event)}\n\n`;
+}
+
+/** Register `res` as a live stream for the caller's device, replay pending messages; returns the unregister callback. */
+export function attachDeviceStream(req: AuthedRequest, res: Response, multiplex = false): () => void {
+  const identity = currentDevice(req);
+  let clients = live.get(identity.id);
+  if (!clients) { clients = new Set(); live.set(identity.id, clients); }
+  clients.add(res);
+  if (multiplex) multiplexed.add(res);
+  res.write(frame(res, { type: 'ready', deviceId: identity.id }));
+  for (const message of pending(req.user!.id, identity.id)) res.write(frame(res, { type: 'message', message }));
+  return () => {
+    const set = live.get(identity.id);
+    if (!set) return;
+    set.delete(res);
+    if (!set.size) live.delete(identity.id);
+  };
 }
 
 /** End durable-device SSE fast paths during a graceful process shutdown. */
@@ -126,6 +149,15 @@ r.post('/presence', (req: AuthedRequest, res) => {
   res.json({ deviceId: identity.id, trusted: identity.trusted, expiresAt: expires(PRESENCE_SECONDS), messages });
 });
 
+// Best-effort "tab closed" signal so the device does not linger as online for PRESENCE_SECONDS.
+// Tabs of one browser session share a device id: while another tab still holds a stream, stay online.
+r.post('/presence/offline', (req: AuthedRequest, res) => {
+  const identity = currentDevice(req);
+  const others = (live.get(identity.id)?.size ?? 0) > 1;
+  if (!others) db.prepare('DELETE FROM device_presence WHERE device_id=? AND user_id=?').run(identity.id, req.user!.id);
+  res.json({ ok: true, offline: !others });
+});
+
 r.get('/devices', (req: AuthedRequest, res) => {
   const current = currentDevice(req);
   const rows = db.prepare(`SELECT p.*,td.public_key publicKey,td.public_key_fingerprint fingerprint,
@@ -141,16 +173,11 @@ r.get('/devices', (req: AuthedRequest, res) => {
 });
 
 r.get('/events', (req: AuthedRequest, res) => {
-  const identity = currentDevice(req);
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
-  let clients = live.get(identity.id);
-  if (!clients) { clients = new Set(); live.set(identity.id, clients); }
-  clients.add(res);
-  res.write(`data: ${JSON.stringify({ type: 'ready', deviceId: identity.id })}\n\n`);
-  for (const message of pending(req.user!.id, identity.id)) res.write(`data: ${JSON.stringify({ type: 'message', message })}\n\n`);
+  const detach = attachDeviceStream(req, res);
   const keepalive = setInterval(() => { try { res.write(': keepalive\n\n'); } catch { /* close */ } }, 25_000);
   keepalive.unref?.();
   let cleaned = false;
@@ -158,8 +185,7 @@ r.get('/events', (req: AuthedRequest, res) => {
     if (cleaned) return;
     cleaned = true;
     clearInterval(keepalive);
-    clients!.delete(res);
-    if (!clients!.size) live.delete(identity.id);
+    detach();
   };
   req.once('close', cleanup);
   res.once('close', cleanup);
@@ -193,6 +219,9 @@ r.post('/messages', (req: AuthedRequest, res) => {
   // and a small token-free media queue; the original object is never stored.
   const id = randomId('msg');
   const ttl = kind === 'handoff' ? 300 : 60;
+  // Only the latest handoff counts; an older one must not pop up after it was answered.
+  if (kind === 'handoff') db.prepare(`UPDATE device_messages SET acknowledged_at=datetime('now')
+    WHERE user_id=? AND target_device_id=? AND kind='handoff' AND acknowledged_at IS NULL`).run(req.user!.id, target);
   db.prepare(`INSERT INTO device_messages
     (id,user_id,source_device_id,target_device_id,kind,payload,expires_at) VALUES (?,?,?,?,?,?,?)`)
     .run(id, req.user!.id, source.id, target, kind, payload, expires(ttl));

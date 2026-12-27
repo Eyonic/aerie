@@ -14,6 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { type AuthedRequest, authMiddleware, requireFeature, rowToUser } from '../lib/auth.js';
 import { config } from '../config.js';
+import { isClientAbort } from '../lib/client-abort.js';
 import { db, audit } from '../lib/db.js';
 import * as storage from '../services/storage.js';
 import * as writes from '../services/storage-write.js';
@@ -21,6 +22,7 @@ import { adminPolicy, assertFileAllowed } from '../services/policy.js';
 import { reconcileBase, withSyncLock } from '../services/sync-fabric.js';
 import { markFileCatalogStale } from '../services/file-catalog.js';
 import { parseUploadByteLength } from '../services/upload-ingress.js';
+import { neutraliseUserContent } from '../lib/safe-send.js';
 
 export const webdavRouter = Router();
 const manage = Router();
@@ -86,7 +88,8 @@ function virtualPath(req: AuthedRequest): string {
 }
 
 function xml(value: string) {
-  return value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]!));
+  // One file name with a control character would make the whole listing invalid XML.
+  return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, ' ').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]!));
 }
 
 function href(vpath: string, directory: boolean) {
@@ -200,9 +203,11 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     const responses = [await propResponse(req.user!.username, vpath)];
     const depth = String(req.headers.depth || '1');
     if (st.isDirectory() && depth !== '0') {
-      for (const name of await fsp.readdir(real)) {
-        if (name.startsWith('.')) continue;
-        try { responses.push(await propResponse(req.user!.username, path.posix.join(vpath, name))); } catch { /* raced */ }
+      const names = (await fsp.readdir(real)).filter(name => !name.startsWith('.'));
+      for (let index = 0; index < names.length; index += 32) {
+        const batch = await Promise.all(names.slice(index, index + 32).map(name =>
+          propResponse(req.user!.username, path.posix.join(vpath, name)).catch(() => '' /* raced */)));
+        responses.push(...batch);
       }
     }
     res.status(207).type('application/xml; charset=utf-8').send(
@@ -220,12 +225,27 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     res.setHeader('ETag', etag(st));
     res.setHeader('Last-Modified', st.mtime.toUTCString());
     res.type(String(mime.lookup(real) || 'application/octet-stream'));
-    const range = String(req.headers.range || '');
+    // A browser session cookie authenticates /dav as well, so stored markup must be
+    // as inert here as it is on /api/files/raw.
+    neutraliseUserContent(res, real);
+    // Resuming a download of a file that changed meanwhile must start over;
+    // joining two versions gives a broken file.
+    const ifRange = String(req.headers['if-range'] || '').trim();
+    const unchanged = !ifRange || ifRange === etag(st)
+      || Math.floor(st.mtimeMs / 1000) * 1000 === Date.parse(ifRange);
+    const range = unchanged ? String(req.headers.range || '') : '';
     let start = 0, end = st.size - 1;
     const match = /^bytes=(\d*)-(\d*)$/.exec(range);
     if (match) {
-      start = match[1] ? Number(match[1]) : Math.max(0, st.size - Number(match[2] || 0));
-      end = match[2] ? Math.min(st.size - 1, Number(match[2])) : st.size - 1;
+      if (match[1]) {
+        start = Number(match[1]);
+        end = match[2] ? Math.min(st.size - 1, Number(match[2])) : st.size - 1;
+      } else {
+        // bytes=-N is the LAST N bytes; N=0 (or a bare "bytes=-") is unsatisfiable.
+        const suffix = Number(match[2] || 0);
+        start = suffix > 0 ? Math.max(0, st.size - suffix) : st.size;
+        end = st.size - 1;
+      }
       if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= st.size) {
         res.setHeader('Content-Range', `bytes */${st.size}`); return res.status(416).end();
       }
@@ -233,8 +253,9 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     }
     res.setHeader('Content-Length', String(Math.max(0, end - start + 1)));
     if (req.method === 'HEAD' || st.size === 0) return res.end();
-    fs.createReadStream(real, { start, end }).on('error', next).pipe(res);
-  })().catch((e: any) => { if (e?.code === 'ENOENT') return res.status(404).end(); next(e); });
+    // pipeline closes the file when the client stops halfway; pipe() left it open.
+    await pipeline(fs.createReadStream(real, { start, end }), res);
+  })().catch((e: any) => { if (isClientAbort(e)) return; if (e?.code === 'ENOENT') return res.status(404).end(); next(e); });
 });
 
 webdavRouter.use((req: AuthedRequest, res, next) => {
@@ -256,7 +277,9 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     const explicit = parseUploadByteLength(req.headers['x-aerie-upload-length'], 'invalid_upload_length');
     const contentLength = parseUploadByteLength(req.headers['content-length'], 'invalid_content_length');
     const maxBytes = adminPolicy().maxUploadBytes;
-    const declared = explicit ?? contentLength ?? maxBytes;
+    // macOS Finder uploads chunked and names the size only in its own header.
+    const finderLength = parseUploadByteLength(req.headers['x-expected-entity-length'], 'invalid_upload_length');
+    const declared = explicit ?? contentLength ?? finderLength ?? maxBytes;
     assertFileAllowed(path.posix.basename(vpath), declared);
     // Reserve before the first body byte reaches disk. Undeclared chunked PUTs
     // reserve the whole policy ceiling and are released as soon as the request
@@ -305,7 +328,12 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     if (vpath === '/') return res.status(405).end();
     assertLockToken(req, vpath);
     try { await fsp.mkdir(await storage.resolveAsync(req.user!.username, vpath)); }
-    catch (e: any) { if (e?.code === 'EEXIST') return res.status(405).end(); throw e; }
+    catch (e: any) {
+      if (e?.code === 'EEXIST') return res.status(405).end();
+      // RFC 4918: a missing intermediate collection is a conflict, not "not found".
+      if (e?.code === 'ENOENT') return res.status(409).end();
+      throw e;
+    }
     await journalDriveMutation(req, [vpath]);
     markFileCatalogStale(req.user!.id);
     audit(req.user!.id, req.user!.username, 'drive_folder_created', vpath, req.ip);
@@ -319,6 +347,9 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
     const vpath = virtualPath(req);
     if (vpath === '/') return res.status(403).end();
     assertLockToken(req, vpath);
+    // storage.trash() is idempotent for a missing path; DAV clients need the 404.
+    try { await fsp.lstat(await storage.resolveAsync(req.user!.username, vpath)); }
+    catch (e: any) { if (e?.code === 'ENOENT') return res.status(404).end(); throw e; }
     await storage.trash(req.user!.username, req.user!.id, vpath);
     await journalDriveMutation(req, [vpath]);
     markFileCatalogStale(req.user!.id);
@@ -354,7 +385,12 @@ webdavRouter.use((req: AuthedRequest, res, next) => {
 webdavRouter.use((req: AuthedRequest, res, next) => {
   if (req.method !== 'LOCK') return next();
   const key = `${req.user!.id}:${virtualPath(req)}`;
-  const token = `opaquelocktoken:${crypto.randomUUID()}`;
+  // A second LOCK without the current token used to mint a new token and
+  // silently steal the lock; presenting the token refreshes it instead.
+  const held = locks.get(key);
+  const presented = `${String(req.headers.if || '')} ${String(req.headers['lock-token'] || '')}`;
+  if (held && held.expires > Date.now() && !presented.includes(held.token)) return res.status(423).end();
+  const token = held && held.expires > Date.now() ? held.token : `opaquelocktoken:${crypto.randomUUID()}`;
   const timeout = Math.min(3600, Math.max(60, Number(String(req.headers.timeout || '').match(/Second-(\d+)/)?.[1]) || 900));
   locks.set(key, { token, expires: Date.now() + timeout * 1000, owner: req.user!.username });
   res.setHeader('Lock-Token', `<${token}>`);

@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { NavIcon } from '../lib/navIcons';
 import { Icon } from '../lib/icons';
 import { cx, formatRelative } from '../lib/utils';
 import { toast, useAuth } from '../lib/store';
 import { PageHeader, EmptyState, Spinner, Badge, Modal, ProgressBar } from '../components/ui';
 import { MusicResult, MusicRequest } from '../lib/model';
+import AudiobookRequests from './requests/AudiobookRequests';
+import SeasonPicker from './requests/SeasonPicker';
 import {
   loadRequestDismissed,
   loadRequestMeta,
@@ -28,24 +31,20 @@ type Result = {
   backdropUrl?: string;
   rating?: number;
   status?: number; // jellyseerr media status: 1 unknown,2 pending,3 processing,4 partial,5 available
+  jellyfinMediaId?: string;
 };
 
 type MyRequest = {
   id: number;
-  status: number; // 1 pending approval, 2 approved, 3 declined
+  status: number; // 1 pending approval, 2 approved, 3 declined, 4 failed, 5 completed
   mediaType: string;
   title: string;
   tmdbId?: number;
   posterUrl?: string;
   mediaStatus?: number;
   createdAt?: string;
-};
-
-type ForYou = {
-  movies: (Result & { why?: string })[];
-  tv: (Result & { why?: string })[];
-  artists: (MusicResult & { why?: string })[];
-  reason?: string;
+  jellyfinMediaId?: string;
+  downloadPercent?: number;
 };
 
 // ---- Media status → availability helpers ----
@@ -54,12 +53,15 @@ type Avail = { kind: 'request' | 'requested' | 'processing' | 'partial' | 'avail
 function availFor(status?: number): Avail {
   switch (status) {
     case 5: return { kind: 'available', label: 'In library', color: 'green' };
-    case 4: return { kind: 'partial', label: 'Partial', color: 'cyan' };
-    case 3: return { kind: 'processing', label: 'Processing', color: 'cyan' };
+    case 4: return { kind: 'partial', label: 'Partly in library', color: 'cyan' };
+    case 3: return { kind: 'processing', label: 'On its way', color: 'cyan' };
     case 2: return { kind: 'requested', label: 'Requested', color: 'amber' };
     default: return { kind: 'request', label: 'Request', color: 'slate' };
   }
 }
+
+/** One colour per state, wherever a card or dialog names it. */
+const AVAIL_TEXT: Record<Avail['color'], string> = { green: 'text-accent-green', amber: 'text-accent-amber', cyan: 'text-accent-cyan', slate: 'text-slate-300' };
 
 // Search results that map to these are already in the library and playable.
 const isWatchable = (status?: number) => status === 5 || status === 4;
@@ -70,7 +72,9 @@ const isWatchable = (status?: number) => status === 5 || status === 4;
 type Meta = RequestMeta;
 const metaKey = (mediaType: string, tmdbId?: number) => `${mediaType}:${tmdbId ?? '?'}`;
 const isRawId = (t?: string) => !t || /^#\d+$/.test(t.trim());
-const normTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const dedupeResults = (list: Result[]) => [...new Map(list.map(r => [`${r.mediaType}:${r.tmdbId}`, r] as const)).values()];
+// Accents do not count, and letters of any script do: a Japanese title must not become empty and match another.
+const normTitle = (s: string) => s.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 // ---- My-request state: combine request.status (approval) with mediaStatus (availability) ----
 type Tone = 'pending' | 'processing' | 'available' | 'declined';
@@ -83,15 +87,35 @@ type ReqState = {
   progress: number; // 0..100 for the progress bar feel
 };
 
-function reqState(req: MyRequest): ReqState {
+export function reqState(req: MyRequest): ReqState {
   // Declined trumps everything.
-  if (req.status === 3) return { tone: 'declined', label: 'Declined', detail: 'Request was declined', color: 'red', icon: 'close', progress: 0 };
+  if (req.status === 3) return { tone: 'declined', label: 'Declined', detail: 'This one was turned down', color: 'red', icon: 'close', progress: 0 };
   const ms = req.mediaStatus;
   if (ms === 5) return { tone: 'available', label: 'In your library', detail: 'Ready to watch', color: 'green', icon: 'check', progress: 100 };
-  if (ms === 4) return { tone: 'available', label: 'Partially available', detail: 'Some episodes ready', color: 'green', icon: 'check', progress: 66 };
-  if (ms === 3) return { tone: 'processing', label: 'Downloading', detail: 'In progress', color: 'cyan', icon: 'download', progress: 45 };
-  if (req.status === 2) return { tone: 'processing', label: 'Approved', detail: 'Queued for download', color: 'cyan', icon: 'download', progress: 20 };
-  return { tone: 'pending', label: 'Pending approval', detail: 'Awaiting approval', color: 'amber', icon: 'clock', progress: 8 };
+  if (ms === 4) return { tone: 'available', label: 'Partly in library', detail: 'Some episodes ready', color: 'green', icon: 'check', progress: 66 };
+  if (ms === 7 && req.status !== 1) return { tone: 'declined', label: 'No longer here', detail: 'Removed from the library', color: 'red', icon: 'close', progress: 0 };
+  if (req.status === 4) return { tone: 'declined', label: 'Did not work', detail: 'The download could not start', color: 'red', icon: 'close', progress: 0 };
+  if (req.downloadPercent !== undefined) {
+    return { tone: 'processing', label: 'Downloading', detail: `${req.downloadPercent}% done`, color: 'cyan', icon: 'download', progress: Math.max(3, req.downloadPercent) };
+  }
+  // Approved, but not known to be downloading: it may not be found or even released yet.
+  if (ms === 3 || req.status === 2 || req.status === 5) return { tone: 'processing', label: 'On its way', detail: 'Approved, comes by itself', color: 'cyan', icon: 'clock', progress: 20 };
+  return { tone: 'pending', label: 'Waiting for a yes', detail: 'An admin still has to approve it', color: 'amber', icon: 'clock', progress: 8 };
+}
+
+/** One card per title: asking for a series season by season makes several requests for it. */
+export function groupRequests(requests: MyRequest[]): (MyRequest & { ids: number[] })[] {
+  const groups = new Map<string, MyRequest & { ids: number[] }>();
+  for (const req of requests) {
+    const key = req.tmdbId ? metaKey(req.mediaType, req.tmdbId) : `id:${req.id}`;
+    const known = groups.get(key);
+    if (!known) { groups.set(key, { ...req, ids: [req.id] }); continue; }
+    const ids = [...known.ids, req.id];
+    // The newest comes first; one that was turned down gives way to one that was not.
+    const better = reqState(known).tone === 'declined' && reqState(req).tone !== 'declined';
+    groups.set(key, { ...(better ? req : known), ids });
+  }
+  return [...groups.values()];
 }
 
 function StateIcon({ icon, size = 14, className }: { icon: ReqState['icon']; size?: number; className?: string }) {
@@ -116,8 +140,8 @@ function Poster({ url, title, className }: { url?: string; title: string; classN
   const src = url ? api.requests.imageUrl(url) : '';
   if (!src || err) {
     return (
-      <div className={cx('w-full h-full grid place-items-center bg-gradient-to-br from-ink-800 to-ink-900 text-slate-600 p-2 text-center', className)}>
-        <span className="text-xs font-medium text-slate-500 line-clamp-3">{title}</span>
+      <div className={cx('w-full h-full grid place-items-center bg-ink-700 text-slate-600 p-2 text-center', className)}>
+        <span className="font-title text-sm font-bold text-slate-300 line-clamp-3">{title}</span>
       </div>
     );
   }
@@ -140,31 +164,29 @@ function ResultCard({
   const canRequest = avail.kind === 'request';
   const watchable = isWatchable(effStatus);
   return (
-    <div className="group card-hover overflow-hidden rounded-xl bg-ink-850 flex flex-col">
-      <button onClick={onOpen} className="relative block w-full aspect-[2/3] overflow-hidden text-left">
+    <div className="group overflow-hidden rounded-xl bg-ink-850 transition-colors hover:bg-ink-700 flex flex-col">
+      <button onClick={onOpen} className="relative block w-full aspect-[2/3] overflow-hidden text-left ring-inside">
         <Poster url={item.posterUrl} title={item.title} className="transition-transform duration-500 group-hover:scale-105" />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+        <div className="absolute inset-0 bg-ink-950/50 opacity-0 group-hover:opacity-100 transition-opacity" />
         {/* type + rating chips */}
-        <div className="absolute top-2 left-2 flex items-center gap-1">
-          <span className="chip !py-0.5 !px-2 text-[10px] bg-black/60 border-white/10 backdrop-blur-sm gap-1">
-            {item.mediaType === 'movie' ? <Icon.Movie size={11} /> : <Icon.TV size={11} />}
-            {item.mediaType === 'movie' ? 'Movie' : 'TV'}
-          </span>
+        <div className="absolute top-0 left-0 h-6 px-2 flex items-center gap-1 rounded-br-xl bg-ink-950 text-[11px] font-semibold text-white">
+          {item.mediaType === 'movie' ? <Icon.Movie size={11} /> : <Icon.TV size={11} />}
+          {item.mediaType === 'movie' ? 'Movie' : 'TV'}
         </div>
         {!!item.rating && (
-          <div className="absolute top-2 right-2 chip !py-0.5 !px-2 text-[10px] bg-black/60 border-white/10 backdrop-blur-sm text-accent-amber gap-0.5">
-            <Icon.Star size={10} /> {item.rating.toFixed(1)}
+          <div className="absolute top-0 right-0 h-6 px-2 flex items-center gap-1 rounded-bl-xl bg-ink-950 text-xs font-bold text-white">
+            <Icon.Star size={11} filled /> {item.rating.toFixed(1)}
           </div>
         )}
         {!canRequest && (
-          <div className="absolute bottom-2 left-2">
-            <Badge color={avail.color}>{avail.kind === 'available' ? '✓ ' : ''}{avail.label}</Badge>
+          <div className={cx('absolute bottom-0 left-0 h-6 px-2 flex items-center rounded-tr-xl bg-ink-950 text-[11px] font-semibold', AVAIL_TEXT[avail.color])}>
+            {avail.kind === 'available' ? '✓ ' : ''}{avail.label}
           </div>
         )}
       </button>
       <div className="p-2.5 flex flex-col gap-2 flex-1">
         <div className="min-w-0">
-          <p className="text-sm font-medium text-white leading-tight line-clamp-2">{item.title}</p>
+          <p className="text-sm font-semibold text-white leading-tight line-clamp-2">{item.title}</p>
           {item.year && <p className="text-[11px] muted mt-0.5">{item.year}</p>}
         </div>
         {canRequest ? (
@@ -183,7 +205,7 @@ function ResultCard({
             <Icon.Play size={13} /> Watch
           </button>
         ) : (
-          <div className="mt-auto flex items-center justify-center gap-1.5 min-h-[40px] text-xs font-medium text-accent-amber">
+          <div className={cx('mt-auto flex items-center justify-center gap-1.5 min-h-[40px] text-xs font-medium', AVAIL_TEXT[avail.color])}>
             <Icon.Clock size={14} /> {avail.label}
           </div>
         )}
@@ -198,10 +220,10 @@ function GridSkeleton({ count = 12 }: { count?: number }) {
     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
       {Array.from({ length: count }).map((_, i) => (
         <div key={i} className="rounded-xl bg-ink-850 overflow-hidden">
-          <div className="aspect-[2/3] bg-white/[0.05] animate-pulse" />
+          <div className="aspect-[2/3] bg-ink-700 animate-pulse" />
           <div className="p-2.5 space-y-2">
-            <div className="h-3 w-3/4 rounded bg-white/[0.05] animate-pulse" />
-            <div className="h-8 w-full rounded bg-white/[0.04] animate-pulse" />
+            <div className="h-3 w-3/4 rounded bg-ink-700 animate-pulse" />
+            <div className="h-8 w-full rounded bg-ink-700 animate-pulse" />
           </div>
         </div>
       ))}
@@ -209,7 +231,7 @@ function GridSkeleton({ count = 12 }: { count?: number }) {
   );
 }
 
-// ---- Music: artist image with a graceful gradient + music-icon fallback ----
+// ---- Music: artist image with a plain tile + music-icon fallback ----
 // posterUrl is a same-origin /api/requests/image proxy path (the server allowlists
 // the fanart.tv/coverartarchive hosts) — load it via imageUrl() like movie posters
 // so the auth token is attached and browsers never hotlink external hosts.
@@ -218,7 +240,7 @@ function ArtistImage({ url, name }: { url?: string; name: string }) {
   const src = url ? api.requests.imageUrl(url) : '';
   if (!src || err) {
     return (
-      <div className="w-full h-full grid place-items-center bg-gradient-to-br from-brand-900/50 to-ink-900 text-brand-300/40">
+      <div className="w-full h-full grid place-items-center bg-ink-700 text-slate-600">
         <Icon.Music size={30} />
       </div>
     );
@@ -236,19 +258,19 @@ function MusicCard({ artist, busy, requested, label, onRequest }: {
 }) {
   const subtitle = [artist.type, artist.disambiguation].filter(Boolean).join(' • ');
   return (
-    <div className="group card-hover overflow-hidden rounded-xl bg-ink-850 flex flex-col">
+    <div className="group overflow-hidden rounded-xl bg-ink-850 transition-colors hover:bg-ink-700 flex flex-col">
       <div className="relative w-full aspect-square overflow-hidden">
         <ArtistImage url={artist.posterUrl} name={artist.name} />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+        <div className="absolute inset-0 bg-ink-950/50 opacity-0 group-hover:opacity-100 transition-opacity" />
         {requested && (
-          <div className="absolute bottom-2 left-2">
+          <div className="absolute bottom-2 left-2 flex rounded bg-ink-950">
             <Badge color="green">✓ {label}</Badge>
           </div>
         )}
       </div>
       <div className="p-2.5 flex flex-col gap-2 flex-1">
         <div className="min-w-0">
-          <p className="text-sm font-medium text-white leading-tight line-clamp-2">{artist.name}</p>
+          <p className="text-sm font-semibold text-white leading-tight line-clamp-2">{artist.name}</p>
           {subtitle && <p className="text-[11px] muted mt-0.5 line-clamp-1">{subtitle}</p>}
         </div>
         {requested ? (
@@ -269,6 +291,19 @@ function MusicCard({ artist, busy, requested, label, onRequest }: {
   );
 }
 
+/** A block that says what does not work right now, with a way to try again. */
+function Trouble({ title, text, onRetry, busy }: { title: string; text: string; onRetry: () => void; busy?: boolean }) {
+  return (
+    <div role="status" className="card p-6 mb-10 text-center">
+      <p className="text-white font-semibold">{title}</p>
+      <p className="muted text-sm mt-1 max-w-md mx-auto [text-wrap:balance]">{text}</p>
+      <button onClick={onRetry} disabled={busy} className="btn-secondary mt-4 gap-2 min-h-[44px] disabled:opacity-60">
+        {busy ? <Spinner size={14} /> : <Icon.Refresh size={15} />} Try again
+      </button>
+    </div>
+  );
+}
+
 export default function Requests() {
   const navigate = useNavigate();
   const accountId = useAuth(state => state.user?.id ?? null);
@@ -281,6 +316,13 @@ export default function Requests() {
   const debounced = useDebounced(query.trim(), 350);
   const [results, setResults] = useState<Result[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const [searchedFor, setSearchedFor] = useState(''); // the words `results` belong to
+  const [searchTry, setSearchTry] = useState(0);
+  const [statusError, setStatusError] = useState(false);
+  const [staticLoading, setStaticLoading] = useState(true);
+  const [mineError, setMineError] = useState(false);
+  const alive = useRef(true);
 
   const [trending, setTrending] = useState<Result[]>([]);
   const [myRequests, setMyRequests] = useState<MyRequest[]>([]);
@@ -288,6 +330,7 @@ export default function Requests() {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [overrides, setOverrides] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<Result | null>(null);
+  const [sent, setSent] = useState(0); // requests made here: the season list reloads after one
   const loadLocalState = () => ({
     meta: loadRequestMeta(accountId),
     dismissed: new Set(loadRequestDismissed(accountId)),
@@ -304,7 +347,27 @@ export default function Requests() {
   const inputRef = useRef<HTMLInputElement>(null);
 
   // ---- Music mode (Lidarr-backed) ----
-  const [mode, setMode] = useState<'movies' | 'music'>('movies');
+  // The tab lives in ?mode= (movies is the default and leaves the URL clean) so
+  // a reload, Back or a shared /requests?mode=music link returns to it.
+  const [modeParams, setModeParams] = useSearchParams();
+  const wantedMode = modeParams.get('mode');
+  const [mode, setModeState] = useState<'movies' | 'music' | 'books'>(wantedMode === 'music' || wantedMode === 'books' ? wantedMode : 'movies');
+  const setMode = (next: 'movies' | 'music' | 'books') => {
+    setModeState(next);
+    setModeParams(previous => {
+      const params = new URLSearchParams(previous);
+      if (next === 'movies') params.delete('mode'); else params.set('mode', next);
+      return params;
+    }, { replace: true });
+  };
+  // A ?mode= link followed while already on the page (e.g. a notification).
+  useEffect(() => {
+    setModeState(wantedMode === 'music' || wantedMode === 'books' ? wantedMode : 'movies');
+  }, [wantedMode]);
+  // ---- Audiobook mode (AudioBook Bay + bookarr); hidden for members without audiobooks ----
+  const [booksConfigured, setBooksConfigured] = useState(false);
+  const [booksOnline, setBooksOnline] = useState(false);
+  const [booksCanRequest, setBooksCanRequest] = useState(false);
   const [musicConfigured, setMusicConfigured] = useState(false);
   const [musicOnline, setMusicOnline] = useState(false);
   const [musicQuery, setMusicQuery] = useState('');
@@ -314,18 +377,21 @@ export default function Requests() {
   const [musicBusy, setMusicBusy] = useState<Set<string>>(new Set());
   const [musicRequested, setMusicRequested] = useState<Set<string>>(new Set());
   const [musicError, setMusicError] = useState(false);
+  const [musicTry, setMusicTry] = useState(0);
+  const [musicMineError, setMusicMineError] = useState(false);
   const [musicTrending, setMusicTrending] = useState<MusicResult[]>([]);
   const [musicMine, setMusicMine] = useState<MusicRequest[]>([]);
   const [musicStaticLoading, setMusicStaticLoading] = useState(true);
-  const [forYou, setForYou] = useState<ForYou | null>(null);
-  const [forYouLoading, setForYouLoading] = useState(true);
-  const [surpriseBusy, setSurpriseBusy] = useState(false);
+
+  const loadMusicMine = () => api.requests.musicMine()
+    .then(m => { setMusicMine(m || []); setMusicMineError(false); setMusicOnline(true); })
+    .catch(() => setMusicMineError(true));
 
   // Trending chart + my music requests (shown when the music search is empty).
   const loadMusicStatic = () => {
     Promise.allSettled([
       api.requests.musicTrending().then(t => setMusicTrending(t || [])),
-      api.requests.musicMine().then(m => setMusicMine(m || [])),
+      loadMusicMine(),
     ]).then(() => setMusicStaticLoading(false));
   };
   const musicSearchReq = useRef(0);
@@ -366,40 +432,29 @@ export default function Requests() {
     };
   };
 
-  const loadStatic = async () => {
-    const [tr, mine] = await Promise.all([
-      api.requests.trending().catch(() => [] as Result[]),
-      api.requests.list().catch(() => [] as MyRequest[]),
-    ]);
-    setTrending(tr || []);
-    setMyRequests(mine || []);
-    cacheMeta(tr || []);
-  };
+  const loadMine = () => api.requests.list()
+    .then(m => { setMyRequests(m || []); setMineError(false); return true; })
+    .catch(() => { setMineError(true); return false; });
 
-  const loadForYou = async () => {
-    setForYouLoading(true);
-    try {
-      const s = await api.autorequest.suggestions();
-      setForYou({
-        movies: (s.movies || []).map((x: any) => ({ ...x, id: x.tmdbId, status: 0 })),
-        tv: (s.tv || []).map((x: any) => ({ ...x, id: x.tmdbId, status: 0 })),
-        artists: (s.artists || []).map((x: any) => ({ ...x, foreignArtistId: '', status: 'none' as const })),
-        reason: s.reason,
-      });
-      cacheMeta([...(s.movies || []), ...(s.tv || [])]);
-    } catch {
-      setForYou(null);
-    } finally {
-      setForYouLoading(false);
-    }
+  const loadStatic = async () => {
+    setStaticLoading(true);
+    await Promise.all([
+      api.requests.trending().then((tr: Result[]) => {
+        const list = dedupeResults(tr || []);
+        setTrending(list);
+        cacheMeta(list);
+      }).catch(() => {}),
+      loadMine(),
+    ]);
+    if (alive.current) setStaticLoading(false);
   };
 
   // Hide a submitted request from the local list (jellyseerr exposes no cancel endpoint).
-  const dismiss = (id: number) => {
+  const dismiss = (ids: number[]) => {
     setLocalSnapshot(previous => {
       const current = switchScopedSnapshot(previous, localScopeKey, loadLocalState);
       const dismissed = new Set(current.value.dismissed);
-      dismissed.add(id);
+      for (const id of ids) dismissed.add(id);
       saveRequestDismissed(accountId, dismissed);
       return { scopeKey: localScopeKey, value: { ...current.value, dismissed } };
     });
@@ -407,68 +462,90 @@ export default function Requests() {
   };
 
   // Deep-link straight to a specific library title when possible, else fall back to the library.
-  const openInLibrary = async (title: string | undefined, mediaType: string) => {
-    const fallback = () => navigate(mediaType === 'movie' ? '/movies' : '/tv');
+  const openInLibrary = async (title: string | undefined, mediaType: string, libraryId?: string, year?: string) => {
+    const page = mediaType === 'movie' ? '/movies' : '/tv';
+    if (libraryId) { navigate(`${page}?item=${encodeURIComponent(libraryId)}`); return; }
+    const fallback = () => navigate(page);
     if (!title) return fallback();
     try {
       const results = await api.media.search(title);
-      const pool = results.filter(m => mediaType === 'movie' ? m.type === 'Movie' : (m.type === 'Series' || m.type === 'Episode'));
-      const list = pool.length ? pool : results;
       const n = normTitle(title);
-      const match = list.find(m => normTitle(m.name) === n)
-        || list.find(m => { const mn = normTitle(m.name); return mn.includes(n) || n.includes(mn); })
-        || list[0];
-      if (match) { navigate(`${match.type === 'Movie' ? '/movies' : '/tv'}?item=${match.id}`); return; }
+      // Only the title itself: another film that looks like it is worse than the full list.
+      const same = results.filter(m => m.type === (mediaType === 'movie' ? 'Movie' : 'Series') && !!n && normTitle(m.name) === n);
+      const match = same.find(m => year && String(m.year) === year) || same[0];
+      if (match) { navigate(`${page}?item=${match.id}`); return; }
     } catch { /* fall through */ }
     fallback();
   };
 
-  // Initial load
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      setLoading(true);
-      try {
-        const st = await api.requests.status();
-        if (cancelled) return;
-        loadForYou();
-        // Music state first: Lidarr is independent of Jellyseerr, so the Music tab
-        // must survive Jellyseerr being unconfigured or down.
-        setMusicConfigured(!!st?.music?.configured);
-        setMusicOnline(!!st?.music?.online);
-        if (st?.music?.configured) loadMusicStatic();
-        if (!st?.configured) {
-          setConfigured(false);
-          if (st?.music?.configured) setMode('music');
-          setLoading(false);
-          return;
-        }
-        setConfigured(true);
-        setOnline(!!st.online);
-        await loadStatic();
-      } catch {
-        if (!cancelled) setConfigured(false);
-      } finally {
-        if (!cancelled) setLoading(false);
+  // Initial load, and "Try again" when the services could not be reached.
+  const load = async () => {
+    setLoading(true);
+    try {
+      const st = await api.requests.status();
+      if (!alive.current) return;
+      setStatusError(false);
+      // Music state first: Lidarr is independent of Jellyseerr, so the Music tab
+      // must survive Jellyseerr being unconfigured or down.
+      setMusicConfigured(!!st?.music?.configured);
+      setMusicOnline(!!st?.music?.online);
+      setBooksConfigured(!!st?.books?.configured);
+      setBooksOnline(!!(st?.books?.live ?? st?.books?.online));
+      setBooksCanRequest(!!st?.books?.requests);
+      // A ?mode= link to a kind this account cannot use falls back to the default tab.
+      if ((wantedMode === 'books' && !st?.books?.configured) || (wantedMode === 'music' && !st?.music?.configured)) setMode('movies');
+      if (st?.music?.configured) loadMusicStatic();
+      if (!st?.configured) {
+        setConfigured(false);
+        if (wantedMode === 'books' && st?.books?.configured) setMode('books');
+        else if (st?.music?.configured) setMode('music');
+        else if (st?.books?.configured) setMode('books');
+        setLoading(false);
+        return;
       }
-    })();
-    return () => { cancelled = true; };
-  }, []);
+      setConfigured(true);
+      setOnline(!!st.online);
+      void loadStatic();
+    } catch {
+      if (alive.current) setStatusError(true);
+    } finally {
+      if (alive.current) setLoading(false);
+    }
+  };
+  useEffect(() => {
+    alive.current = true;
+    void load();
+    return () => { alive.current = false; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Offline: ask again, and only when the service answers fetch the rest.
+  const [checking, setChecking] = useState(false);
+  const recheck = async () => {
+    setChecking(true);
+    try {
+      const st = await api.requests.status();
+      if (!alive.current) return;
+      setOnline(!!st?.online);
+      if (st?.online) { setSearchTry(n => n + 1); await loadStatic(); }
+    } catch { /* still away */ }
+    finally { if (alive.current) setChecking(false); }
+  };
 
   // Live polling of my requests so statuses update without a reload.
   useEffect(() => {
-    if (!configured) return;
+    if (!configured || loading || statusError) return;
     const t = setInterval(() => {
-      api.requests.list().then(m => setMyRequests(m || [])).catch(() => {});
+      if (document.hidden) return;
+      if (online) void loadMine(); else void recheck();
     }, 20000);
     return () => clearInterval(t);
-  }, [configured]);
+  }, [configured, loading, statusError, online]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Same for music: download progress moves as Lidarr grabs albums.
   useEffect(() => {
     if (!musicConfigured) return;
     const t = setInterval(() => {
-      api.requests.musicMine().then(m => setMusicMine(m || [])).catch(() => {});
+      if (!document.hidden) void loadMusicMine();
     }, 20000);
     return () => clearInterval(t);
   }, [musicConfigured]);
@@ -476,14 +553,14 @@ export default function Requests() {
   // Debounced search
   useEffect(() => {
     if (!configured) return;
-    if (!debounced) { searchReq.current++; setResults([]); setSearching(false); return; }
+    if (!debounced) { searchReq.current++; setResults([]); setSearching(false); setSearchError(false); setSearchedFor(''); return; }
     const id = ++searchReq.current;
     setSearching(true);
     api.requests.search(debounced)
-      .then(res => { if (id === searchReq.current) { setResults(res || []); cacheMeta(res || []); } })
-      .catch(() => { if (id === searchReq.current) setResults([]); })
-      .finally(() => { if (id === searchReq.current) setSearching(false); });
-  }, [debounced, configured]);
+      .then(res => { if (id === searchReq.current) { const list = dedupeResults(res || []); setResults(list); cacheMeta(list); setSearchError(false); } })
+      .catch(() => { if (id === searchReq.current) { setResults([]); setSearchError(true); } })
+      .finally(() => { if (id === searchReq.current) { setSearching(false); setSearchedFor(debounced); } });
+  }, [debounced, configured, searchTry]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Debounced artist search (music mode)
   useEffect(() => {
@@ -492,31 +569,30 @@ export default function Requests() {
     const id = ++musicSearchReq.current;
     setMusicSearching(true);
     api.requests.musicSearch(musicDebounced)
-      .then(res => { if (id === musicSearchReq.current) { setMusicResults(res || []); setMusicError(false); } })
+      .then(res => { if (id === musicSearchReq.current) { setMusicResults(res || []); setMusicError(false); setMusicOnline(true); } })
       .catch(() => { if (id === musicSearchReq.current) { setMusicResults([]); setMusicError(true); setMusicOnline(false); } })
       .finally(() => { if (id === musicSearchReq.current) setMusicSearching(false); });
-  }, [musicDebounced, musicConfigured]);
+  }, [musicDebounced, musicConfigured, musicTry]);
 
-  const doRequest = async (item: Result) => {
+  // `seasons` (TV only): "1,3" from the season picker; default all seasons.
+  const doRequest = async (item: Result, seasons?: string) => {
     const k = keyFor(item);
     if (busy.has(k)) return;
     setBusy(prev => new Set(prev).add(k));
     cacheMeta([item]); // remember its title/poster so "My requests" can render it
     try {
-      if (item.mediaType === 'movie') await api.requests.create('movie', item.tmdbId);
-      else await api.requests.create('tv', item.tmdbId, 'all');
-      setOverrides(prev => ({ ...prev, [k]: 2 })); // mark as requested/pending
-      toast(`Requested “${item.title}”`, 'success', 'You will be notified when it is available.');
+      const res = item.mediaType === 'movie' ? await api.requests.create('movie', item.tmdbId)
+        : await api.requests.create('tv', item.tmdbId, seasons || 'all');
+      // What is already here of a series can still be watched; a double request may be here or on its way already.
+      const keep = item.status === 4 || (res?.already && (item.status === 3 || item.status === 5));
+      setOverrides(prev => ({ ...prev, [k]: keep ? item.status! : 2 }));
+      setSent(n => n + 1);
+      if (res?.already) toast('Already requested', 'info', `Somebody already asked for “${item.title}”, or it is in the library.`);
+      else toast(`Requested “${item.title}”`, 'success', 'You will be notified when it is available.');
       // refresh my requests in the background
-      api.requests.list().then(m => setMyRequests(m || [])).catch(() => {});
-    } catch (e: any) {
-      const msg = String(e?.message || '');
-      if (/already exists|409/i.test(msg)) {
-        setOverrides(prev => ({ ...prev, [k]: 2 }));
-        toast('Already requested', 'info', 'This title is already in the request queue.');
-      } else {
-        toast('Request failed', 'error', msg || 'Could not submit request.');
-      }
+      void loadMine();
+    } catch {
+      toast('That did not work', 'error', `“${item.title}” was not requested. Try again in a few minutes.`);
     } finally {
       setBusy(prev => { const n = new Set(prev); n.delete(k); return n; });
     }
@@ -545,38 +621,14 @@ export default function Requests() {
           res.already ? 'info' : 'success',
           res.name || artist.name,
         );
-        api.requests.musicMine().then(m => setMusicMine(m || [])).catch(() => {});
+        void loadMusicMine();
       } else {
-        toast('Request failed', 'error', 'Could not add this artist to your library.');
+        toast('That did not work', 'error', `${artist.name} was not requested. Try again in a few minutes.`);
       }
-    } catch (e: any) {
-      toast('Request failed', 'error', String(e?.message || 'Could not add this artist to your library.'));
+    } catch {
+      toast('That did not work', 'error', `${artist.name} was not requested. Try again in a few minutes.`);
     } finally {
       setMusicBusy(prev => { const n = new Set(prev); n.delete(id); return n; });
-    }
-  };
-
-  const surpriseMe = async () => {
-    if (surpriseBusy) return;
-    setSurpriseBusy(true);
-    try {
-      const res = await api.autorequest.run();
-      if (res.requested) {
-        toast(`Added “${res.requested.title}”`, 'success', res.requested.why || 'Picked from your history.');
-        loadForYou();
-        api.requests.list().then(m => setMyRequests(m || [])).catch(() => {});
-        api.requests.musicMine().then(m => setMusicMine(m || [])).catch(() => {});
-      } else if (res.capped) {
-        toast("You've hit this week's limit", 'warning', 'Auto-adds are limited to 3 in a rolling 7 days.');
-      } else if (res.noHistory) {
-        toast('Watch a few things first so we can learn your taste', 'info');
-      } else {
-        toast('No new match found', 'info', 'Everything suggested was already in your library or request queue.');
-      }
-    } catch (e: any) {
-      toast('Surprise me failed', 'error', String(e?.message || 'Could not add a recommendation.'));
-    } finally {
-      setSurpriseBusy(false);
     }
   };
 
@@ -600,7 +652,7 @@ export default function Requests() {
 
   const overrideFor = (r: Result) => overrides[keyFor(r)];
 
-  const visibleRequests = useMemo(() => myRequests.filter(r => !dismissed.has(r.id)), [myRequests, dismissed]);
+  const visibleRequests = useMemo(() => groupRequests(myRequests.filter(r => !dismissed.has(r.id))), [myRequests, dismissed]);
 
   const summary = useMemo(() => {
     let pending = 0, processing = 0, available = 0;
@@ -614,28 +666,37 @@ export default function Requests() {
   }, [visibleRequests]);
 
   const showTrending = !debounced;
-  const modeOnline = mode === 'music' ? musicOnline : online;
-  const forYouItems = forYou ? [...forYou.movies, ...forYou.tv] : [];
-  const showForYou = !!forYou && (forYouItems.length > 0 || forYou.artists.length > 0 || forYou.reason === 'no history yet');
+  const modeOnline = mode === 'music' ? musicOnline : mode === 'books' ? booksOnline : online;
+  const modes = ([['movies', configured], ['music', musicConfigured], ['books', booksConfigured]] as const)
+    .filter(([, on]) => on).map(([m]) => m);
 
   if (loading) {
     return (
       <div className="animate-fade-in">
-        <PageHeader title="Request Movies & TV" subtitle="Search and request titles for your library" icon={<Icon.Plus size={22} />} />
-        <div className="h-14 rounded-2xl bg-white/[0.04] animate-pulse mb-8" />
+        <PageHeader title="Request Movies & TV" subtitle="Search and request titles for your library" icon={<NavIcon.PlusRequest size={26} />} />
+        <div className="h-14 rounded-2xl bg-ink-850 animate-pulse mb-8" />
         <GridSkeleton />
       </div>
     );
   }
 
-  if (!configured && !musicConfigured) {
+  if (statusError) {
     return (
       <div className="animate-fade-in">
-        <PageHeader title="Request Movies & TV" subtitle="Search and request titles for your library" icon={<Icon.Plus size={22} />} />
+        <PageHeader title="Request Movies & TV" subtitle="Search and request titles for your library" icon={<NavIcon.PlusRequest size={26} />} />
+        <Trouble title="Requests could not be loaded" text="Aerie did not answer. Check your connection and try again." onRetry={() => void load()} />
+      </div>
+    );
+  }
+
+  if (!configured && !musicConfigured && !booksConfigured) {
+    return (
+      <div className="animate-fade-in">
+        <PageHeader title="Request Movies & TV" subtitle="Search and request titles for your library" icon={<NavIcon.PlusRequest size={26} />} />
         <EmptyState
           icon={<Icon.Sparkles size={30} />}
-          title="Requests not configured"
-          subtitle="Connect a Jellyseerr server in Settings to search and request movies and TV shows for your library."
+          title="Requests are not set up yet"
+          subtitle="An admin can turn them on by connecting Jellyseerr in Settings."
         />
       </div>
     );
@@ -644,90 +705,48 @@ export default function Requests() {
   return (
     <div className="animate-fade-in">
       <PageHeader
-        title={mode === 'music' ? 'Request Music' : 'Request Movies & TV'}
-        subtitle={mode === 'music' ? 'Search for an artist to add their music to your library' : 'Search TMDB and add titles to your library'}
-        icon={mode === 'music' ? <Icon.Music size={22} /> : <Icon.Plus size={22} />}
+        title={mode === 'music' ? 'Request Music' : mode === 'books' ? 'Request Audiobooks' : 'Request Movies & TV'}
+        subtitle={mode === 'music' ? 'Search for an artist to add their music to your library'
+          : mode === 'books' ? 'Browse by category or search, and it lands in Audiobooks'
+            : 'Search for a title and ask for it to be added'}
+        icon={mode === 'music' ? <NavIcon.Music size={26} /> : mode === 'books' ? <NavIcon.Book size={26} /> : <NavIcon.PlusRequest size={26} />}
         actions={
           <span className={cx('chip gap-1.5 text-xs', modeOnline ? 'text-accent-green' : 'text-slate-400')}>
             <span className={cx('w-2 h-2 rounded-full', modeOnline ? 'bg-accent-green' : 'bg-slate-500')} />
-            {modeOnline ? 'Online' : 'Offline'}
+            {modeOnline ? 'Online' : mode === 'books' && booksConfigured ? 'Feed offline' : 'Offline'}
           </span>
         }
       />
 
-      {/* ---- Mode switcher (Movies & TV / Music) — only when both modes work ---- */}
-      {musicConfigured && configured && (
-        <div className="flex mb-6">
-          <div role="tablist" aria-label="Request type" className="inline-flex items-center gap-1 p-1 rounded-xl bg-ink-850 border border-white/[0.06]">
-            {(['movies', 'music'] as const).map(m => (
+      {/* ---- Mode switcher (Movies & TV / Music / Audiobooks) — only when 2+ modes work ---- */}
+      {modes.length > 1 && (
+        <div className="flex mb-6 overflow-x-auto">
+          <div role="tablist" aria-label="Request type" className="inline-flex items-center gap-1 p-1 rounded-xl bg-ink-850 border border-ink-600">
+            {modes.map(m => (
               <button
                 key={m}
                 role="tab"
                 aria-selected={mode === m}
                 onClick={() => setMode(m)}
                 className={cx(
-                  'inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-all min-h-[40px]',
-                  mode === m ? 'bg-brand-600 text-white shadow-[0_4px_16px_-4px_rgba(99,102,241,0.6)]' : 'text-slate-400 hover:text-white',
+                  'inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap transition-colors min-h-[40px]',
+                  mode === m ? 'bg-white text-ink-950' : 'text-slate-300 hover:text-white hover:bg-ink-700',
                 )}
               >
-                {m === 'music' ? <Icon.Music size={16} /> : <Icon.Movie size={16} />}
-                {m === 'music' ? 'Music' : 'Movies & TV'}
+                {m === 'music' ? <Icon.Music size={16} /> : m === 'books' ? <Icon.Book size={16} /> : <Icon.Movie size={16} />}
+                {m === 'music' ? 'Music' : m === 'books' ? 'Audiobooks' : 'Movies & TV'}
               </button>
             ))}
           </div>
         </div>
       )}
 
-      {(forYouLoading || showForYou) && (
-        <div className="mb-8">
-          <div className="flex items-center gap-3 mb-4 flex-wrap">
-            <div className="flex items-center gap-2">
-              <Icon.Sparkles size={18} className="text-brand-400" />
-              <h2 className="section-title !mb-0">Recommended for you</h2>
-            </div>
-            <button
-              onClick={surpriseMe}
-              disabled={surpriseBusy}
-              className="btn-secondary !py-2 !px-3 text-xs gap-1.5 ml-auto disabled:opacity-60"
-            >
-              {surpriseBusy ? <Spinner size={14} /> : <><Icon.Sparkles size={14} /> Surprise me →</>}
-            </button>
-          </div>
-          {forYouLoading ? (
-            <GridSkeleton count={6} />
-          ) : forYou?.reason === 'no history yet' ? (
-            <div className="card p-5 text-sm muted">Watch a few movies, shows, or music tracks first so Aerie can learn your taste.</div>
-          ) : (
-            <div className="space-y-5">
-              {forYouItems.length > 0 && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-                  {forYouItems.map(r => (
-                    <ResultCard
-                      key={`fy-${r.mediaType}-${r.tmdbId}`}
-                      item={r}
-                      busy={busy.has(keyFor(r))}
-                      overrideStatus={overrideFor(r)}
-                      onOpen={() => setSelected(r)}
-                      onRequest={() => doRequest(r)}
-                      onWatch={() => openInLibrary(r.title, r.mediaType)}
-                    />
-                  ))}
-                </div>
-              )}
-              {forYou?.artists.length > 0 && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-                  {forYou.artists.map(musicCard)}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {mode === 'movies' ? (
+      {mode === 'books' ? (
+        <AudiobookRequests canRequest={booksCanRequest} onOnline={setBooksOnline} />
+      ) : mode === 'movies' ? (
       <>
       {/* ---- Search bar ---- */}
-      <div className="sticky top-0 z-20 -mx-1 px-1 py-2 mb-6 bg-ink-950/80 backdrop-blur-md">
+      <div className="sticky top-0 z-20 -mx-1 px-1 py-2 mb-6 bg-ink-950">
         <div className="relative">
           <div className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none">
             {searching ? <Spinner size={18} /> : <Icon.Search size={20} />}
@@ -755,10 +774,13 @@ export default function Requests() {
       {/* ---- Search results ---- */}
       {!showTrending && (
         <div className="mb-10">
-          {searching && results.length === 0 ? (
+          {results.length === 0 && (searching || searchedFor !== debounced) ? (
             <GridSkeleton />
+          ) : searchError ? (
+            <Trouble title="The search did not work" text="Movies and TV shows can't be searched right now. This is not about your words: try again in a moment."
+              onRetry={() => setSearchTry(n => n + 1)} />
           ) : results.length === 0 ? (
-            <EmptyState icon={<Icon.Search size={28} />} title="No results" subtitle={`Nothing found for “${debounced}”. Try another title.`} />
+            <EmptyState icon={<Icon.Search size={28} />} title="No results" subtitle={`Nothing found for “${debounced}”. Check the spelling, or try fewer words or the original title.`} />
           ) : (
             <>
               <div className="flex items-baseline justify-between mb-4">
@@ -774,7 +796,7 @@ export default function Requests() {
                     overrideStatus={overrideFor(r)}
                     onOpen={() => setSelected(r)}
                     onRequest={() => doRequest(r)}
-                    onWatch={() => openInLibrary(r.title, r.mediaType)}
+                    onWatch={() => openInLibrary(r.title, r.mediaType, r.jellyfinMediaId, r.year)}
                   />
                 ))}
               </div>
@@ -783,11 +805,18 @@ export default function Requests() {
         </div>
       )}
 
+      {/* ---- Service away / still loading (empty search) ---- */}
+      {showTrending && !online && (
+        <Trouble title="Requests are away for a moment" text="Movies and TV shows can't be requested right now. What you asked for before is safe, and this page comes back by itself."
+          onRetry={() => void recheck()} busy={checking} />
+      )}
+      {showTrending && online && staticLoading && trending.length === 0 && <div className="mb-10"><GridSkeleton count={6} /></div>}
+
       {/* ---- Trending (empty search) ---- */}
       {showTrending && trending.length > 0 && (
         <div className="mb-10">
           <div className="flex items-center gap-2 mb-4">
-            <Icon.Bolt size={18} className="text-accent-amber" />
+            <Icon.Bolt size={18} className="text-brand-500" />
             <h2 className="section-title !mb-0">Trending now</h2>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
@@ -799,7 +828,7 @@ export default function Requests() {
                 overrideStatus={overrideFor(r)}
                 onOpen={() => setSelected(r)}
                 onRequest={() => doRequest(r)}
-                onWatch={() => openInLibrary(r.title, r.mediaType)}
+                onWatch={() => openInLibrary(r.title, r.mediaType, r.jellyfinMediaId, r.year)}
               />
             ))}
           </div>
@@ -807,32 +836,36 @@ export default function Requests() {
       )}
 
       {/* ---- My requests ---- */}
-      {showTrending && (
+      {showTrending && (online || visibleRequests.length > 0) && (
         <div className="mb-4">
           <div className="flex items-center gap-2 mb-4 flex-wrap">
-            <Icon.Clock size={18} className="text-brand-400" />
+            <Icon.Clock size={18} className="text-brand-500" />
             <h2 className="section-title !mb-0">My requests</h2>
             {visibleRequests.length > 0 && (
               <div className="flex items-center gap-1.5 ml-auto flex-wrap">
                 {summary.pending > 0 && (
                   <span className="chip !py-0.5 !px-2 text-[11px] gap-1 text-accent-amber">
-                    <span className="w-1.5 h-1.5 rounded-full bg-accent-amber" />{summary.pending} pending
+                    <span className="w-1.5 h-1.5 rounded-full bg-accent-amber" />{summary.pending} waiting
                   </span>
                 )}
                 {summary.processing > 0 && (
                   <span className="chip !py-0.5 !px-2 text-[11px] gap-1 text-accent-cyan">
-                    <span className="w-1.5 h-1.5 rounded-full bg-accent-cyan" />{summary.processing} downloading
+                    <span className="w-1.5 h-1.5 rounded-full bg-accent-cyan" />{summary.processing} on the way
                   </span>
                 )}
                 {summary.available > 0 && (
                   <span className="chip !py-0.5 !px-2 text-[11px] gap-1 text-accent-green">
-                    <span className="w-1.5 h-1.5 rounded-full bg-accent-green" />{summary.available} available
+                    <span className="w-1.5 h-1.5 rounded-full bg-accent-green" />{summary.available} ready
                   </span>
                 )}
               </div>
             )}
           </div>
-          {visibleRequests.length === 0 ? (
+          {visibleRequests.length === 0 && mineError ? (
+            <Trouble title="Your requests could not be loaded" text="They are safe, only the list did not come through." onRetry={() => void loadMine()} />
+          ) : visibleRequests.length === 0 && staticLoading ? (
+            <div className="h-24 rounded-xl bg-ink-850 animate-pulse" />
+          ) : visibleRequests.length === 0 ? (
             <div className="card p-8 text-center">
               <p className="muted text-sm">You haven't requested anything yet. Search above to add movies and shows.</p>
             </div>
@@ -844,14 +877,14 @@ export default function Requests() {
                 const watchable = s.tone === 'available';
                 return (
                   <div key={req.id} className="card p-3 flex gap-3">
-                    <div className="w-14 h-[84px] shrink-0 rounded-lg overflow-hidden bg-ink-800">
+                    <div className="w-14 h-[84px] shrink-0 rounded-lg overflow-hidden bg-ink-700">
                       <Poster url={e.posterUrl} title={e.displayTitle} />
                     </div>
                     <div className="flex-1 min-w-0 flex flex-col">
                       <div className="flex items-start gap-2">
-                        <p className="text-sm font-medium text-white leading-tight line-clamp-2 flex-1">{e.displayTitle}</p>
+                        <p className="text-sm font-semibold text-white leading-tight line-clamp-2 flex-1">{e.displayTitle}</p>
                         <button
-                          onClick={() => dismiss(req.id)}
+                          onClick={() => dismiss(req.ids)}
                           className="icon-btn !p-1 -mr-1 -mt-0.5 shrink-0 text-slate-500 hover:text-white"
                           aria-label={`Remove ${e.displayTitle} from your list`}
                           title="Remove from list"
@@ -879,11 +912,11 @@ export default function Requests() {
                       )}
                       <div className="flex items-center gap-2 mt-auto pt-1.5">
                         <p className="text-[11px] muted truncate flex-1">
-                          {req.createdAt ? formatRelative(req.createdAt) : ''}
+                          {[s.detail, req.createdAt ? formatRelative(req.createdAt) : ''].filter(Boolean).join(' · ')}
                         </p>
                         {watchable && (
                           <button
-                            onClick={() => openInLibrary(e.resolvedName, req.mediaType)}
+                            onClick={() => openInLibrary(e.resolvedName, req.mediaType, req.jellyfinMediaId)}
                             className="btn-ghost !py-1 !px-2 text-[11px] gap-1 text-accent-green shrink-0"
                           >
                             <Icon.Play size={11} /> Watch
@@ -902,7 +935,7 @@ export default function Requests() {
       ) : (
         <div className="animate-fade-in">
           {/* ---- Music search bar ---- */}
-          <div className="sticky top-0 z-20 -mx-1 px-1 py-2 mb-6 bg-ink-950/80 backdrop-blur-md">
+          <div className="sticky top-0 z-20 -mx-1 px-1 py-2 mb-6 bg-ink-950">
             <div className="relative">
               <div className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none">
                 {musicSearching ? <Spinner size={18} /> : <Icon.Search size={20} />}
@@ -942,7 +975,7 @@ export default function Requests() {
                 {musicTrending.length > 0 && (
                   <div className="mb-10">
                     <div className="flex items-center gap-2 mb-4">
-                      <Icon.Bolt size={18} className="text-accent-amber" />
+                      <Icon.Bolt size={18} className="text-brand-500" />
                       <h2 className="section-title !mb-0">Trending now</h2>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
@@ -952,29 +985,34 @@ export default function Requests() {
                 )}
                 <div className="mb-4">
                   <div className="flex items-center gap-2 mb-4">
-                    <Icon.Clock size={18} className="text-brand-400" />
+                    <Icon.Clock size={18} className="text-brand-500" />
                     <h2 className="section-title !mb-0">My requests</h2>
                   </div>
-                  {musicMine.length === 0 ? (
+                  {musicMine.length === 0 && musicMineError ? (
+                    <Trouble title="Your requests could not be loaded" text="They are safe, only the list did not come through." onRetry={() => void loadMusicMine()} />
+                  ) : musicMine.length === 0 ? (
                     <div className="card p-8 text-center">
                       <p className="muted text-sm">You haven't requested any music yet. Search above or pick a trending artist.</p>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {musicMine.map(mr => {
-                        const s = mr.status;
+                        // Server: requested | downloading | available (maybe partial) | stalled | removed.
+                        const s = mr.status as MusicRequest['status'] | 'stalled';
+                        const partial = (mr as { partial?: boolean }).partial === true;
                         const badge = s === 'available' ? { color: 'green' as const, icon: 'check' as const, label: 'In library' }
-                          : s === 'downloading' ? { color: 'cyan' as const, icon: 'download' as const, label: `Downloading ${mr.percent}%` }
+                          : s === 'downloading' ? { color: 'cyan' as const, icon: 'download' as const, label: 'Downloading' }
                           : s === 'removed' ? { color: 'slate' as const, icon: 'close' as const, label: 'Removed' }
+                          : s === 'stalled' ? { color: 'amber' as const, icon: 'clock' as const, label: 'Nothing found yet' }
                           : { color: 'amber' as const, icon: 'clock' as const, label: 'Searching' };
                         return (
                           <div key={mr.foreignArtistId || mr.name} className="card p-3 flex gap-3">
-                            <div className="w-14 h-14 shrink-0 rounded-lg overflow-hidden bg-ink-800">
+                            <div className="w-14 h-14 shrink-0 rounded-lg overflow-hidden bg-ink-700">
                               <ArtistImage url={mr.posterUrl} name={mr.name} />
                             </div>
                             <div className="flex-1 min-w-0 flex flex-col">
                               <div className="flex items-start gap-2">
-                                <p className="text-sm font-medium text-white leading-tight line-clamp-1 flex-1">{mr.name}</p>
+                                <p className="text-sm font-semibold text-white leading-tight line-clamp-1 flex-1">{mr.name}</p>
                                 <Badge color={badge.color}>
                                   <StateIcon icon={badge.icon} size={11} />
                                   {badge.label}
@@ -989,11 +1027,12 @@ export default function Requests() {
                               )}
                               <div className="flex items-center gap-2 mt-auto pt-1.5">
                                 <p className="text-[11px] muted truncate flex-1">
-                                  {mr.createdAt ? formatRelative(mr.createdAt) : ''}
+                                  {[mr.createdAt ? formatRelative(mr.createdAt) : '', partial && mr.percent > 0 ? `${mr.percent}% of discography` : '']
+                                    .filter(Boolean).join(' · ')}
                                 </p>
                                 {s === 'available' && (
                                   <button
-                                    onClick={() => navigate('/music')}
+                                    onClick={() => navigate(`/music?tab=artists&q=${encodeURIComponent(mr.name)}`)}
                                     className="btn-ghost !py-1 !px-2 text-[11px] gap-1 text-accent-green shrink-0"
                                   >
                                     <Icon.Play size={11} /> Listen
@@ -1014,11 +1053,8 @@ export default function Requests() {
               <Spinner size={32} />
             </div>
           ) : musicError ? (
-            <EmptyState
-              icon={<Icon.Music size={28} />}
-              title="Music search is unavailable"
-              subtitle="Could not reach the music server (Lidarr). Check that it is running, then search again."
-            />
+            <Trouble title="The search did not work" text="Artists can't be searched right now. This is not about your words: try again in a moment."
+              onRetry={() => setMusicTry(n => n + 1)} />
           ) : musicResults.length === 0 ? (
             <EmptyState
               icon={<Icon.Search size={28} />}
@@ -1040,39 +1076,44 @@ export default function Requests() {
       )}
 
       {/* ---- Detail modal ---- */}
-      <Modal open={!!selected} onClose={() => setSelected(null)} size="lg">
+      <Modal open={!!selected} onClose={() => setSelected(null)} size="lg" bleed>
         {selected && (() => {
           const avail = availFor(overrideFor(selected) ?? selected.status);
           const k = keyFor(selected);
           return (
             <div className="-m-5">
-              <div className="relative h-44 sm:h-56 overflow-hidden rounded-t-2xl bg-ink-800">
+              <div className="relative h-44 sm:h-56 overflow-hidden rounded-t-2xl bg-ink-700">
                 {selected.backdropUrl || selected.posterUrl
                   ? <img src={api.requests.imageUrl((selected.backdropUrl || selected.posterUrl)!)} alt="" className="w-full h-full object-cover" />
-                  : <div className="w-full h-full bg-gradient-to-br from-brand-900 to-ink-900" />}
-                <div className="absolute inset-0 bg-gradient-to-t from-ink-900 via-ink-900/40 to-transparent" />
-                <button onClick={() => setSelected(null)} className="absolute top-3 right-3 icon-btn bg-black/50 backdrop-blur-sm"><Icon.Close size={18} /></button>
+                  : <div className="w-full h-full bg-ink-700" />}
+                <button aria-label="Close" onClick={() => setSelected(null)} className="absolute top-3 right-3 icon-btn !w-11 !h-11 bg-ink-950 text-white"><Icon.Close size={18} /></button>
               </div>
               <div className="px-5 sm:px-6 pb-6 -mt-16 relative flex gap-4">
-                <div className="w-24 sm:w-32 shrink-0 rounded-xl overflow-hidden shadow-float bg-ink-800 aspect-[2/3]">
+                <div className="w-24 sm:w-32 shrink-0 self-start rounded-xl overflow-hidden ring-[5px] ring-ink-850 bg-ink-700 aspect-[2/3]">
                   <Poster url={selected.posterUrl} title={selected.title} />
                 </div>
                 <div className="flex-1 min-w-0 pt-16 sm:pt-20">
-                  <h2 className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-tight">{selected.title}</h2>
+                  <h2 className="text-2xl sm:text-3xl font-bold text-white leading-tight">{selected.title}</h2>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-2 text-sm text-slate-300">
                     <span className="chip !py-0.5 !px-2 text-[11px] gap-1">
                       {selected.mediaType === 'movie' ? <Icon.Movie size={11} /> : <Icon.TV size={11} />}
                       {selected.mediaType === 'movie' ? 'Movie' : 'TV Series'}
                     </span>
                     {selected.year && <span>{selected.year}</span>}
-                    {!!selected.rating && <span className="text-accent-amber gap-0.5 inline-flex items-center"><Icon.Star size={12} /> {selected.rating.toFixed(1)}</span>}
+                    {!!selected.rating && <span className="font-bold text-white gap-1.5 inline-flex items-center"><Icon.Star size={13} filled /> {selected.rating.toFixed(1)}</span>}
                   </div>
                 </div>
               </div>
               <div className="px-5 sm:px-6 pb-6 -mt-2">
                 {selected.overview && <p className="text-slate-300 text-sm leading-relaxed">{selected.overview}</p>}
+                {/* TV: pick seasons (also lets a partly available series request the rest). */}
+                {selected.mediaType === 'tv' && (overrideFor(selected) ?? selected.status) !== 5 && (overrideFor(selected) ?? selected.status) !== 2 && (
+                  <div className="mt-5">
+                    <SeasonPicker key={sent} tmdbId={selected.tmdbId} busy={busy.has(k)} onRequest={seasons => doRequest(selected, seasons)} />
+                  </div>
+                )}
                 <div className="mt-5 flex flex-wrap gap-3">
-                  {avail.kind === 'request' ? (
+                  {avail.kind === 'request' && selected.mediaType === 'tv' ? null : avail.kind === 'request' ? (
                     <button
                       onClick={() => doRequest(selected)}
                       disabled={busy.has(k)}
@@ -1083,14 +1124,14 @@ export default function Requests() {
                     </button>
                   ) : isWatchable(overrideFor(selected) ?? selected.status) ? (
                     <button
-                      onClick={() => openInLibrary(selected.title, selected.mediaType)}
+                      onClick={() => openInLibrary(selected.title, selected.mediaType, selected.jellyfinMediaId, selected.year)}
                       className="btn-primary !px-6 !py-3 gap-2"
                     >
                       <Icon.Play size={16} /> Watch now
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2 text-sm font-medium text-slate-300 px-4 py-3 rounded-xl bg-white/[0.04]">
-                      <Icon.Clock size={18} className="text-accent-amber" />
+                    <div className="flex items-center gap-2 text-sm font-medium text-slate-300 px-4 py-3 rounded-xl bg-ink-700">
+                      <Icon.Clock size={18} className={AVAIL_TEXT[avail.color]} />
                       {avail.label}
                     </div>
                   )}

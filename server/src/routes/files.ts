@@ -6,6 +6,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { type AuthedRequest } from '../lib/auth.js';
 import { db, audit, notify } from '../lib/db.js';
+import { notifyUploaded } from '../services/upload-notice.js';
 import { config } from '../config.js';
 import * as storage from '../services/storage.js';
 import { cachedWebp, imageWidth } from '../services/image-cache.js';
@@ -13,17 +14,19 @@ import { videoFrame } from '../services/video-thumbnail.js';
 import * as writes from '../services/storage-write.js';
 import { assertFileAllowed } from '../services/policy.js';
 import { validateFileName, validateVirtualPath } from '../lib/validation.js';
-import { ensureFileCatalog, fileCatalogUsage, listFileCatalog, markFileCatalogStale, toFileEntry } from '../services/file-catalog.js';
+import { ensureFileCatalog, fileCatalogInvalidatedAt, fileCatalogUsage, listFileCatalog, markFileCatalogStale, removeFileCatalogPath, toFileEntry } from '../services/file-catalog.js';
 import {
   boundedDiskStorage, claimUploadIngress, releaseIngress, reserveUploadIngress, withUploadIngressCleanup,
 } from '../services/upload-ingress.js';
 import { KeyedLock } from '../lib/keyed-lock.js';
+import { attachmentHeader, neutraliseUserContent } from '../lib/safe-send.js';
+import { FILE_DOWNLOAD_TTL_MS, mintFileDownloadTicket, storeDownloadCopy } from '../services/file-download.js';
 
 const r = Router();
 // temp dir lives under FILES_ROOT so the final move is a same-mount rename
 const uploadTmp = path.join(config.filesRoot, '.uploads-tmp');
 fs.mkdirSync(uploadTmp, { recursive: true });
-const upload = multer({ storage: boundedDiskStorage(uploadTmp), limits: {
+const upload = multer({ storage: boundedDiskStorage(uploadTmp), defParamCharset: 'utf8', limits: {
   files: 1000, fields: 1100, parts: 2101, fieldNameSize: 100, fieldSize: 16 * 1024,
 } });
 const VIDEO_THUMB_EXT = /\.(mp4|mov|m4v|webm|mkv|avi|wmv|flv|mpg|mpeg|3gp|ogv|ts)$/i;
@@ -32,6 +35,36 @@ const resumableLocks = new KeyedLock();
 function u(req: AuthedRequest) { return req.user!; }
 function vpath(value: unknown, allowRoot = false) {
   return validateVirtualPath(String(value ?? '/'), { allowRoot });
+}
+/** Files hides names that start with a dot, so making one looks like losing it. */
+function visibleName(value: unknown): string {
+  const name = validateFileName(value);
+  if (name.startsWith('.')) throw Object.assign(new Error('name_cannot_start_with_a_dot'), { status: 400 });
+  return name;
+}
+/** Check every target first, so a clash never leaves half of the selection moved. */
+async function assertTargetsFree(req: AuthedRequest, paths: string[], toDir: string, action: 'move' | 'copy'): Promise<void> {
+  const seen = new Set<string>();
+  for (const p of paths) {
+    const target = path.posix.join(toDir, path.posix.basename(p));
+    if (target === p || target.startsWith(p + '/')) throw Object.assign(new Error(`invalid_${action}_destination`), { status: 400 });
+    await storage.statRealAsync(u(req).username, p);
+    const taken = await fsp.lstat(await storage.resolveAsync(u(req).username, target)).then(() => true, () => false);
+    if (taken || seen.has(target)) throw Object.assign(new Error('already_exists'), { status: 409 });
+    seen.add(target);
+  }
+}
+/** Old Windows text files are not UTF-8; reading them as UTF-8 and saving would
+ * replace every accented letter for good. */
+function decodeText(bytes: Buffer): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch {
+    // Binary, or UTF-8 with a stray bad byte: keep reading it as UTF-8.
+    const loose = bytes.toString('utf8');
+    return bytes.includes(0) || /[^\x00-\x7f\ufffd]/.test(loose) ? loose : new TextDecoder('windows-1252').decode(bytes);
+  }
 }
 function selectedPaths(value: unknown): string[] {
   if (!Array.isArray(value) || !value.length || value.length > 1000) {
@@ -47,9 +80,19 @@ r.get('/list', async (req: AuthedRequest, res, next) => {
     const p = vpath(req.query.path ?? '/', true);
     const listing = await storage.listAsync(u(req).username, u(req).id, p, {
       sort: req.query.sort as string, dir: req.query.dir as any,
+      limit: req.query.limit === undefined ? undefined : Math.min(200, Math.max(1, Number(req.query.limit) || 100)),
+      offset: Math.max(0, Math.floor(Number(req.query.offset) || 0)), query: String(req.query.q || '').slice(0, 200),
     });
     res.json(listing);
   } catch (e) { next(e); }
+});
+
+r.get('/entry', async (req: AuthedRequest, res, next) => {
+  try {
+    const p = vpath(req.query.path);
+    const real = await storage.resolveAsync(u(req).username, p);
+    res.json(await storage.entryForAsync(u(req).username, u(req).id, real));
+  } catch (error) { next(error); }
 });
 
 // Recent files (across the tree)
@@ -109,9 +152,19 @@ r.post('/star', async (req: AuthedRequest, res, next) => {
 r.get('/usage', async (req: AuthedRequest, res, next) => {
   try {
     const user = u(req);
-    await ensureFileCatalog(user);
-    const usage = { ...fileCatalogUsage(user.id), quotaBytes: user.storageQuotaBytes };
-    usage.usedBytes = await writes.chargedUsageBytes(user);
+    // A write invalidates the catalog; wait only briefly for the rebuild (cold
+    // catalogs are awaited by ensureFileCatalog) — the next visit is current.
+    const refresh = ensureFileCatalog(user, { waitForRefresh: true });
+    refresh.catch(() => {});
+    await Promise.race([refresh, new Promise(resolve => setTimeout(resolve, 400))]);
+    const usage: Record<string, unknown> = { ...fileCatalogUsage(user.id), quotaBytes: user.storageQuotaBytes };
+    // The charged total (incl. versions/trash/Time Machine) is a slow tree walk:
+    // serve the cached figure and refresh it in the background.
+    const charged = await writes.displayUsageBytes(user, {
+      invalidatedAtMs: fileCatalogInvalidatedAt(user.id), fallbackBytes: Number(usage.usedBytes) || 0,
+    });
+    usage.usedBytes = charged.bytes;
+    usage.usageStale = charged.stale;
     res.json(usage);
   } catch (e) { next(e); }
 });
@@ -119,9 +172,19 @@ r.get('/usage', async (req: AuthedRequest, res, next) => {
 r.post('/mkdir', async (req: AuthedRequest, res, next) => {
   try {
     const parent = vpath(req.body?.path ?? '/', true);
-    const name = validateFileName(req.body?.name);
+    const name = visibleName(req.body?.name);
     const destination = path.posix.join(parent, name);
-    await fsp.mkdir(await storage.resolveAsync(u(req).username, destination));
+    const abs = await storage.resolveAsync(u(req).username, destination);
+    try {
+      await fsp.mkdir(abs);
+    } catch (e: any) {
+      // "Make sure this folder exists" callers (Studio saves) pass existOk: an
+      // existing folder is then a plain success rather than a 409 in the console.
+      if (e?.code === 'EEXIST' && req.body?.existOk === true && (await fsp.stat(abs).catch(() => null))?.isDirectory()) {
+        return res.json({ ok: true, path: destination, existed: true });
+      }
+      throw e;
+    }
     markFileCatalogStale(u(req).id);
     audit(u(req).id, u(req).username, 'mkdir', destination);
     res.status(201).json({ ok: true, path: destination });
@@ -131,7 +194,7 @@ r.post('/mkdir', async (req: AuthedRequest, res, next) => {
 r.post('/rename', async (req: AuthedRequest, res, next) => {
   try {
     const p = vpath(req.body?.path);
-    const newName = validateFileName(req.body?.newName);
+    const newName = visibleName(req.body?.newName);
     const dest = path.posix.join(path.posix.dirname(p), newName);
     await writes.movePathAtomic({ user: u(req), from: p, to: dest });
     audit(u(req).id, u(req).username, 'rename', `${p} -> ${dest}`);
@@ -146,6 +209,7 @@ r.post('/move', async (req: AuthedRequest, res, next) => {
     if (!(await fsp.stat(await storage.resolveAsync(u(req).username, toDir))).isDirectory()) {
       throw Object.assign(new Error('destination_not_folder'), { status: 400 });
     }
+    await assertTargetsFree(req, paths, toDir, 'move');
     for (const p of paths) {
       await writes.movePathAtomic({ user: u(req), from: p, to: path.posix.join(toDir, path.posix.basename(p)) });
     }
@@ -161,6 +225,7 @@ r.post('/copy', async (req: AuthedRequest, res, next) => {
     if (!(await fsp.stat(await storage.resolveAsync(u(req).username, toDir))).isDirectory()) {
       throw Object.assign(new Error('destination_not_folder'), { status: 400 });
     }
+    await assertTargetsFree(req, paths, toDir, 'copy');
     for (const p of paths) {
       const dest = path.posix.join(toDir, path.posix.basename(p));
       await writes.copyPathAtomic({ user: u(req), from: p, to: dest });
@@ -176,6 +241,7 @@ r.post('/delete', async (req: AuthedRequest, res, next) => {
     const paths = selectedPaths(req.body?.paths);
     for (const p of paths) {
       await storage.trash(u(req).username, u(req).id, p);
+      removeFileCatalogPath(u(req).id, p);
     }
     markFileCatalogStale(u(req).id);
     audit(u(req).id, u(req).username, 'delete', `${paths.length} items`);
@@ -195,22 +261,28 @@ r.post('/trash/restore', async (req: AuthedRequest, res, next) => {
   try {
     const id = String(req.body?.id || '');
     if (!/^t_[a-f0-9-]{36}$/i.test(id)) return res.status(400).json({ error: 'invalid_id' });
-    await writes.restoreTrashAtomic(u(req), id);
+    const restored = await writes.restoreTrashAtomic(u(req), id);
     audit(u(req).id, u(req).username, 'trash_restored', id, req.ip);
-    res.json({ ok: true });
+    res.json({ ok: true, path: restored.path });
   } catch (e) { next(e); }
 });
 
 r.post('/trash/purge', async (req: AuthedRequest, res, next) => {
   try {
-    const { id } = req.body || {};
+    const id = req.body?.id;
+    // Only a request without any id empties the whole trash.
+    if (id !== undefined && (typeof id !== 'string' || !id)) return res.status(400).json({ error: 'invalid_id' });
+    let failed = 0;
     const rows = id
       ? [db.prepare('SELECT * FROM trash WHERE id=? AND user_id=?').get(id, u(req).id)]
       : db.prepare('SELECT * FROM trash WHERE user_id=?').all(u(req).id);
     for (const t of rows.filter(Boolean) as any[]) {
-      try { await fsp.rm(t.trashed_path, { recursive: true, force: true }); } catch { /* */ }
+      try { await fsp.rm(t.trashed_path, { recursive: true, force: true }); }
+      catch { failed++; continue; } // still listed, so it can be tried again
       db.prepare('DELETE FROM trash WHERE id=?').run(t.id);
     }
+    writes.invalidateChargedUsage(u(req).id);
+    if (failed) return res.status(500).json({ error: 'trash_not_fully_emptied' });
     res.json({ ok: true });
   } catch (e) { next(e); }
 });
@@ -221,8 +293,44 @@ r.get('/raw', async (req: AuthedRequest, res, next) => {
     const p = vpath(req.query.path);
     const { real, stat } = await storage.statRealAsync(u(req).username, p);
     if (stat.isDirectory()) return res.status(400).json({ error: 'is_folder' });
-    if (req.query.download) res.setHeader('Content-Disposition', `attachment; filename="${path.basename(p)}"`);
+    if (req.query.download) attachmentHeader(res, p);
+    neutraliseUserContent(res, p);
     res.sendFile(real);
+  } catch (e) { next(e); }
+});
+
+// ---- Save a file to the device through the phone's own download manager ----
+// The Android app hands downloads to the phone's browser, which has no Aerie
+// session. This mints a link that carries its own authority for this one file
+// (see services/file-download.ts); the public side is routes/file-download.ts.
+r.post('/download-link', async (req: AuthedRequest, res, next) => {
+  try {
+    const p = vpath(req.body?.path);
+    const { stat } = await storage.statRealAsync(u(req).username, p);
+    if (!stat.isFile()) return res.status(400).json({ error: 'is_folder' });
+    const filename = path.basename(p);
+    const ticket = mintFileDownloadTicket(p, u(req).id);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      url: `/api/files/dl/${ticket}/${encodeURIComponent(filename)}`,
+      filename,
+      sizeBytes: stat.size,
+      expiresInSec: Math.floor(FILE_DOWNLOAD_TTL_MS / 1000),
+    });
+  } catch (e) { next(e); }
+});
+
+// The same for something the page made itself (an export, an edited picture):
+// the body is the file, `name` what it should be called on the phone.
+r.post('/download-copy', async (req: AuthedRequest, res, next) => {
+  try {
+    const filename = validateFileName(req.query.name);
+    const { ticket, sizeBytes } = await storeDownloadCopy(req, filename, u(req).id);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      url: `/api/files/dl/${ticket}/${encodeURIComponent(filename)}`,
+      filename, sizeBytes, expiresInSec: Math.floor(FILE_DOWNLOAD_TTL_MS / 1000),
+    });
   } catch (e) { next(e); }
 });
 
@@ -232,7 +340,7 @@ r.get('/content', async (req: AuthedRequest, res, next) => {
     const p = vpath(req.query.path);
     const { real, stat } = await storage.statRealAsync(u(req).username, p);
     if (stat.size > 32 * 1024 * 1024) return res.status(413).json({ error: 'file_too_large_for_editor' });
-    const content = await fsp.readFile(real, 'utf8');
+    const content = decodeText(await fsp.readFile(real));
     const revision = writes.revisionFor(stat);
     res.setHeader('ETag', revision);
     res.json({ path: p, content, revision, modifiedAt: stat.mtime.toISOString() });
@@ -273,7 +381,7 @@ r.post('/content', async (req: AuthedRequest, res, next) => {
 r.post('/create', async (req: AuthedRequest, res, next) => {
   try {
     const parent = vpath(req.body?.path ?? '/', true);
-    const cleanName = validateFileName(req.body?.name);
+    const cleanName = visibleName(req.body?.name);
     const content = req.body?.content;
     const dest = path.posix.join(parent, cleanName);
     const data = typeof content === 'string' ? content : '';
@@ -289,10 +397,13 @@ r.get('/thumb', async (req: AuthedRequest, res, next) => {
     const p = req.query.path as string;
     const { real, stat } = await storage.statRealAsync(u(req).username, p);
     const kind = storage.kindOf(path.basename(p), false);
+    // Uploads and sync keep the client's (past) mtime, so a cache entry that is
+    // merely newer than the source may belong to a deleted predecessor at this
+    // path. Size+mtime in the key ties the entry to this exact file.
     if (kind === 'image') {
       const width = imageWidth(req.query.w, 480, 960);
       const cached = await cachedWebp({
-        namespace: 'files', key: `${u(req).id}:${p}`, source: real,
+        namespace: 'files', key: `${u(req).id}:${p}:${stat.size}:${Math.floor(stat.mtimeMs)}`, source: real,
         sourceMtimeMs: stat.mtimeMs, width, quality: 78,
       });
       res.setHeader('Content-Type', 'image/webp');
@@ -305,7 +416,7 @@ r.get('/thumb', async (req: AuthedRequest, res, next) => {
     if ((kind === 'video' || VIDEO_THUMB_EXT.test(p)) && req.query.videoFrame === '1') {
       const width = imageWidth(req.query.w, 480, 960);
       const cached = await cachedWebp({
-        namespace: 'file-videos', key: `${u(req).id}:${p}`, source: () => videoFrame(real),
+        namespace: 'file-videos', key: `${u(req).id}:${p}:${stat.size}:${Math.floor(stat.mtimeMs)}`, source: () => videoFrame(real),
         sourceMtimeMs: stat.mtimeMs, width, height: Math.round(width * 9 / 16), fit: 'cover', quality: 76,
       });
       res.setHeader('Content-Type', 'image/webp');
@@ -323,15 +434,15 @@ r.post('/upload', reserveUploadIngress, withUploadIngressCleanup(upload.array('f
   let failure: unknown;
   try {
     const reservation = claimUploadIngress(req);
-    const dest = (req.body?.path as string) || '/';
+    const dest = vpath(req.body?.path || '/', true);
     const relPaths: string[] = [].concat(req.body?.relativePaths || []);
     if (!files.length) return res.status(400).json({ error: 'missing_file' });
     for (const file of files) assertFileAllowed(file.originalname, file.size);
     const saved: string[] = [];
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      const rel = relPaths[i] || f.originalname;
-      if (!rel || String(rel).replace(/\\/g, '/').split('/').some(part => !part || part === '.' || part === '..')) {
+      const rel = String(relPaths[i] || f.originalname || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || rel.split('/').some(part => !part || part === '.' || part === '..')) {
         throw Object.assign(new Error('invalid_path'), { status: 400 });
       }
       const vdest = path.posix.join(dest, rel);
@@ -340,7 +451,7 @@ r.post('/upload', reserveUploadIngress, withUploadIngressCleanup(upload.array('f
       saved.push(vdest);
     }
     audit(u(req).id, u(req).username, 'upload', `${saved.length} files -> ${dest}`);
-    if (saved.length) notify(u(req).id, 'Upload complete', `${saved.length} file(s) uploaded to ${dest}`, 'success', '/files');
+    if (saved.length) notify(u(req).id, 'Upload complete', `${saved.length} file(s) uploaded to ${dest}`, 'success', '/files', { category: 'jobs', push: false });
     res.json({ ok: true, saved });
   } catch (e) { failure = e; }
   finally {
@@ -362,7 +473,7 @@ r.post('/upload-resumable/init', async (req: AuthedRequest, res, next) => {
     }
     const total = Math.max(0, Math.floor(Number(req.body?.size)));
     if (!Number.isFinite(total)) return res.status(400).json({ error: 'invalid_size' });
-    const parent = String(req.body?.path || '/');
+    const parent = vpath(req.body?.path || '/', true);
     const rel = String(req.body?.relativePath || req.body?.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (!rel || rel.split('/').some(p => !p || p === '.' || p === '..')) return res.status(400).json({ error: 'invalid_path' });
     const display = path.posix.join(parent, rel);
@@ -418,8 +529,9 @@ r.patch('/upload-resumable/:id', express.raw({ type: 'application/octet-stream',
       if (actual + body.length > row.total_size) return res.status(400).json({ error: 'chunk_exceeds_size' });
       await fsp.appendFile(temp, body); const received = actual + body.length;
       db.prepare("UPDATE upload_sessions SET received_size=?,updated_at=datetime('now') WHERE id=? AND status='uploading'").run(received, id);
-      if (row.reservation_id) db.prepare("UPDATE storage_reservations SET expires_at=? WHERE id=?")
-        .run(new Date(Date.now() + 2 * 3600_000).toISOString(), row.reservation_id);
+      if (row.reservation_id) db.prepare("UPDATE storage_reservations SET expires_at=?,physical_bytes=? WHERE id=?")
+        // Received bytes already show up as used disk space; hold room for the rest only.
+        .run(new Date(Date.now() + 2 * 3600_000).toISOString(), row.total_size - received, row.reservation_id);
       res.json({ uploadId: id, offset: received, complete: received === row.total_size });
     });
   } catch (e) { next(e); }
@@ -456,7 +568,7 @@ r.post('/upload-resumable/:id/complete', async (req: AuthedRequest, res, next) =
           mtimeMs: row.last_modified || undefined, versionNote: 'Resumable upload replacement' });
         db.prepare('DELETE FROM upload_sessions WHERE id=?').run(id);
         audit(u(req).id, u(req).username, 'resumable_upload', row.display_path);
-        notify(u(req).id, 'Upload complete', `${path.posix.basename(row.display_path)} uploaded`, 'success', '/files');
+        notifyUploaded(u(req).id, path.posix.basename(row.display_path));
         res.json({ ok: true, saved: [row.display_path], revision: result.revision });
       } catch (error) {
         db.prepare("UPDATE upload_sessions SET status='failed',updated_at=datetime('now') WHERE id=?").run(id);

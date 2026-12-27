@@ -5,7 +5,7 @@ const PLAYLIST_QUERY = new Set([
   'AllowAudioStreamCopy', 'AllowVideoStreamCopy', 'AudioBitrate', 'AudioChannels',
   'AudioCodec', 'AudioStreamIndex', 'BreakOnNonKeyFrames', 'EnableAutoStreamCopy',
   'MaxAudioChannels', 'MaxHeight', 'MaxStreamingBitrate', 'MaxWidth', 'MediaSourceId',
-  'MinSegments', 'PlaySessionId', 'SegmentContainer', 'TranscodingMaxAudioChannels',
+  'MinSegments', 'PlaySessionId', 'SegmentContainer', 'SubtitleMethod', 'SubtitleStreamIndex', 'TranscodingMaxAudioChannels',
   'VideoBitrate', 'VideoCodec', 'VideoStreamIndex',
   // Jellyfin currently preserves the controller's lower-camel query spelling
   // in some generated child playlists and PascalCase in others.
@@ -40,7 +40,7 @@ export function credentialFreeHlsTarget(value: string | URL, configuredBase: str
     && (parts[2] === 'master.m3u8' || parts[2] === 'main.m3u8');
   const segment = parts.length === 5
     && parts[0] === 'Videos' && parts[1] === itemId
-    && parts[2] === 'hls1' && parts[3] === 'main' && /^\d+\.ts$/.test(parts[4]);
+    && parts[2] === 'hls1' && parts[3] === 'main' && /^(?:\d+\.ts|-1\.mp4|\d+\.mp4)$/.test(parts[4]);  // stream v2: fMP4 init + segments
   if (!playlist && !segment) denied();
 
   const allowed = segment ? SEGMENT_QUERY : PLAYLIST_QUERY;
@@ -70,11 +70,13 @@ type Grant = {
   itemId: string;
   target: string;
   expiresAt: number;
+  session?: string | null;
 };
+
+const MAX_GRANTS = 100_000;
 
 export class HlsCapabilityStore {
   private grants = new Map<string, Grant>();
-  private issued = 0;
 
   constructor(
     private readonly secret: string,
@@ -84,23 +86,27 @@ export class HlsCapabilityStore {
     if (!secret || ttlMs <= 0) throw new Error('invalid_hls_capability_config');
   }
 
-  private signature(grant: Omit<Grant, 'signature'>): string {
+  private signature(grant: Omit<Grant, 'signature' | 'session'>): string {
     return crypto.createHmac('sha256', this.secret)
       .update(`aerie-hls-v1\0${grant.nonce}\0${grant.userId}\0${grant.itemId}\0${grant.expiresAt}\0${grant.target}`)
       .digest('base64url');
   }
 
+  /** Every grant lives equally long and a Map keeps insertion order, so the
+   * oldest grants are always in front. Never sort or scan the whole store here:
+   * a playlist mints thousands of grants, and doing that per grant froze the
+   * server for everyone once the store was full. */
   private prune(): void {
     const now = this.now();
-    for (const [nonce, grant] of this.grants) if (grant.expiresAt <= now) this.grants.delete(nonce);
-    if (this.grants.size < 100_000) return;
-    const oldest = [...this.grants.values()].sort((a, b) => a.expiresAt - b.expiresAt).slice(0, this.grants.size - 99_999);
-    for (const grant of oldest) this.grants.delete(grant.nonce);
+    for (const [nonce, grant] of this.grants) {
+      if (grant.expiresAt > now && this.grants.size < MAX_GRANTS) return;
+      this.grants.delete(nonce);
+    }
   }
 
   mint(userId: number, itemId: string, target: URL): string {
     if (!Number.isSafeInteger(userId) || userId <= 0) denied('hls_capability_scope_invalid');
-    if ((++this.issued & 0xff) === 0 || this.grants.size >= 100_000) this.prune();
+    this.prune();
     const unsigned = {
       nonce: crypto.randomBytes(24).toString('base64url'),
       userId,
@@ -108,9 +114,17 @@ export class HlsCapabilityStore {
       target: target.toString(),
       expiresAt: this.now() + this.ttlMs,
     };
-    const grant: Grant = { ...unsigned, signature: this.signature(unsigned) };
+    const grant: Grant = { ...unsigned, signature: this.signature(unsigned), session: target.searchParams.get('PlaySessionId') };
     this.grants.set(grant.nonce, grant);
     return `${grant.nonce}.${grant.signature}`;
+  }
+
+  /** The player let go of this session. A segment request that is still under way
+   * must not start its encoder again, and a film's thousands of grants make room. */
+  revokeSession(userId: number, session: string): void {
+    for (const [nonce, grant] of this.grants) {
+      if (grant.userId === userId && grant.session === session) this.grants.delete(nonce);
+    }
   }
 
   resolve(token: string, userId: number, itemId: string): URL {

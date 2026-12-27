@@ -46,7 +46,7 @@ function responseLanguage(value: unknown): string | undefined {
 
 // pcm = raw 16 kHz mono signed-16-bit little-endian PCM. Omitting lang asks
 // Wyoming/Whisper to detect the spoken language instead of assuming English.
-export function transcribeWithMetadata(pcm: Buffer, lang?: string): Promise<TranscriptionResult> {
+export function transcribeWithMetadata(pcm: Buffer, lang?: string, timeoutMs = 60_000): Promise<TranscriptionResult> {
   return new Promise((resolve, reject) => {
     if (!Buffer.isBuffer(pcm) || pcm.length === 0 || pcm.length > MAX_PCM_BYTES || pcm.length % 2 !== 0) {
       return reject(Object.assign(new Error('invalid_audio_size'), { status: 413, maxBytes: MAX_PCM_BYTES }));
@@ -84,7 +84,7 @@ export function transcribeWithMetadata(pcm: Buffer, lang?: string): Promise<Tran
       try { s.destroy(); } catch { /* */ }
       reject(error);
     };
-    const to = setTimeout(() => fail(new Error('whisper_timeout')), 60000);
+    const to = setTimeout(() => fail(new Error('whisper_timeout')), timeoutMs);
     const finish = (result: TranscriptionResult) => {
       if (settled) return;
       settled = true; clearTimeout(to);
